@@ -538,11 +538,68 @@ pub fn assemble_mft_entries(
         }
     }
 
+    // When excluding internal NTFS metadata, identify `$Extend` (record 11) and all its descendants
+    // (such as `$RmMetadata`, `$Txf`, `$TxfLog`, `$Deleted`, `$UsnJrnl`) plus detached orphans
+    // whose parent directory no longer exists in the MFT.
+    let mut is_valid_user_dir: HashMap<u64, bool> = HashMap::new();
+    if !options.include_ntfs_metadata {
+        is_valid_user_dir.insert(MFT_RECORD_ROOT, true);
+    }
+
+    let check_ancestor_valid =
+        |start_parent: u64,
+         base_map: &HashMap<u64, ParsedMftRecord>,
+         cache: &mut HashMap<u64, bool>|
+         -> bool {
+            if let Some(&v) = cache.get(&start_parent) {
+                return v;
+            }
+            let mut chain: Vec<u64> = Vec::with_capacity(16);
+            let mut cur = start_parent;
+            let result = loop {
+                if cur == MFT_RECORD_ROOT {
+                    break true;
+                }
+                if cur < MFT_RECORD_FIRST_USER {
+                    // Internal metadata directory such as `$Extend` (record 11).
+                    break false;
+                }
+                if let Some(&cached) = cache.get(&cur) {
+                    break cached;
+                }
+                if chain.len() >= 128 || chain.contains(&cur) {
+                    break false;
+                }
+                let Some(dir_rec) = base_map.get(&cur) else {
+                    // Parent directory record is absent/deleted -> orphan entry.
+                    break false;
+                };
+                if !dir_rec.is_directory() {
+                    break false;
+                }
+                let Some(next_p) = dir_rec
+                    .file_names
+                    .iter()
+                    .find(|f| f.namespace != NAMESPACE_DOS)
+                    .or_else(|| dir_rec.file_names.first())
+                    .map(|f| f.parent_ref.record_index())
+                else {
+                    break false;
+                };
+                chain.push(cur);
+                cur = next_p;
+            };
+            for node in chain {
+                cache.insert(node, result);
+            }
+            result
+        };
+
     let mut entries = Vec::with_capacity(base_records.len());
-    for (_, rec) in base_records {
+    for (&rec_idx, rec) in &base_records {
         if !options.include_ntfs_metadata
-            && rec.record_index < MFT_RECORD_FIRST_USER
-            && rec.record_index != MFT_RECORD_ROOT
+            && rec_idx < MFT_RECORD_FIRST_USER
+            && rec_idx != MFT_RECORD_ROOT
         {
             continue;
         }
@@ -560,8 +617,18 @@ pub fn assemble_mft_entries(
         // unless a record ONLY has a DOS name (rare legacy case).
         let has_non_dos = rec.file_names.iter().any(|f| f.namespace != NAMESPACE_DOS);
 
-        for fn_attr in rec.file_names {
+        for fn_attr in &rec.file_names {
             if !options.include_dos_short_names && has_non_dos && fn_attr.namespace == NAMESPACE_DOS
+            {
+                continue;
+            }
+            if !options.include_ntfs_metadata
+                && rec_idx != MFT_RECORD_ROOT
+                && !check_ancestor_valid(
+                    fn_attr.parent_ref.record_index(),
+                    &base_records,
+                    &mut is_valid_user_dir,
+                )
             {
                 continue;
             }
@@ -587,7 +654,7 @@ pub fn assemble_mft_entries(
             entries.push(MftEntry {
                 file_ref,
                 parent_ref: fn_attr.parent_ref,
-                name: fn_attr.name,
+                name: fn_attr.name.clone(),
                 is_dir,
                 file_attributes,
                 size,
@@ -843,6 +910,11 @@ mod tests {
         let root = FileRef::new(MFT_RECORD_ROOT, 5);
         let dir_b = FileRef::new(100, 2);
 
+        // Directory record 100 (`DirB`) under root.
+        let mut dir_b_raw = MftRecordBuilder::new(1024, 2, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY)
+            .add_file_name(root, NAMESPACE_WIN32, "DirB", 0, 100)
+            .build(0x0041);
+
         // Base record 50 has DOS short name + Win32 name + authoritative $STANDARD_INFORMATION.
         let mut base_raw = MftRecordBuilder::new(1024, 3, MFT_FLAG_IN_USE)
             .add_standard_info(1_000, 2_000, FILE_ATTR_ARCHIVE)
@@ -857,11 +929,18 @@ mod tests {
             .add_non_resident_data(4096, &[0x11, 0x01, 0x10])
             .build(0x0043);
 
-        // Metadata record 0 ($MFT) should be skipped by default.
+        // Metadata record 0 ($MFT) and `$Extend` (record 11) descendant `$RmMetadata` should be skipped by default.
         let mut meta_raw = MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE)
             .add_file_name(root, NAMESPACE_WIN32_AND_DOS, "$MFT", 0, 0)
             .build(0x0044);
+        let mut extend_child_raw =
+            MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY)
+                .add_file_name(FileRef::new(11, 1), NAMESPACE_WIN32, "$RmMetadata", 0, 0)
+                .build(0x0045);
 
+        let r_dir = parse_mft_record_in_place(&mut dir_b_raw, 100, ParseRecordOptions::default())
+            .unwrap()
+            .unwrap();
         let r0 = parse_mft_record_in_place(&mut meta_raw, 0, ParseRecordOptions::default())
             .unwrap()
             .unwrap();
@@ -871,13 +950,23 @@ mod tests {
         let r51 = parse_mft_record_in_place(&mut ext_raw, 51, ParseRecordOptions::default())
             .unwrap()
             .unwrap();
+        let r_rm =
+            parse_mft_record_in_place(&mut extend_child_raw, 25, ParseRecordOptions::default())
+                .unwrap()
+                .unwrap();
 
-        let entries = assemble_mft_entries(vec![r0, r50, r51], MftAssembleOptions::default());
-        assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|e| e.size == 4096 && e.mtime == 2_000));
-        assert!(entries.iter().any(|e| e.name == "ProgramLongName.txt" && e.parent_ref == root));
-        assert!(entries.iter().any(|e| e.name == "HardLinkAlias.txt" && e.parent_ref == dir_b));
+        let entries = assemble_mft_entries(
+            vec![r_dir, r0, r50, r51, r_rm],
+            MftAssembleOptions::default(),
+        );
+        assert_eq!(entries.len(), 3); // DirB + 2 hardlinks of record 50
+        let files: Vec<_> = entries.iter().filter(|e| !e.is_dir).collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|e| e.size == 4096 && e.mtime == 2_000));
+        assert!(files.iter().any(|e| e.name == "ProgramLongName.txt" && e.parent_ref == root));
+        assert!(files.iter().any(|e| e.name == "HardLinkAlias.txt" && e.parent_ref == dir_b));
         assert!(!entries.iter().any(|e| e.name == "PROGRA~1.TXT"));
         assert!(!entries.iter().any(|e| e.name == "$MFT"));
+        assert!(!entries.iter().any(|e| e.name == "$RmMetadata"));
     }
 }

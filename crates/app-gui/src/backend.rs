@@ -1,6 +1,7 @@
 use index_engine::{
-    GlobalEntryId, MultiVolumeEngine, QueryCancelToken, SearchOptions, SearchRow, SortColumn,
-    SortOrder, VolumeIndex, load_snapshot, save_snapshot, scan_directory_tree,
+    ExclusionRules, ExportRow, GlobalEntryId, MultiVolumeEngine, QueryCancelToken, SearchOptions,
+    SearchRow, SortColumn, SortOrder, VolumeIndex, import_efu, load_snapshot, save_snapshot,
+    scan_directory_tree,
 };
 use ipc_protocol::{DEFAULT_PIPE_NAME, IpcClient, IpcRequest, IpcResponse};
 use ntfs_core::{
@@ -9,12 +10,14 @@ use ntfs_core::{
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_APP_SEARCH_DONE: u32 = WM_APP + 1;
 pub const WM_APP_INDEX_READY: u32 = WM_APP + 2;
+pub const WM_APP_INDEX_CHANGED: u32 = WM_APP + 3;
 
 #[derive(Debug, Clone)]
 pub struct QueryParams {
@@ -56,9 +59,17 @@ impl Default for ActiveResults {
 
 #[derive(Debug, Clone)]
 pub enum ModeInfo {
-    ServiceConnected { pid: u32, volumes: u32, entries: u64 },
-    DirectNtfs { volumes: usize },
-    FolderFallback { folder: String },
+    ServiceConnected {
+        pid: u32,
+        volumes: u32,
+        entries: u64,
+    },
+    DirectNtfs {
+        volumes: usize,
+    },
+    FolderFallback {
+        folder: String,
+    },
     Initializing,
 }
 
@@ -70,7 +81,7 @@ impl ModeInfo {
             }
             Self::DirectNtfs { volumes } => format!("直读 NTFS ({volumes} 卷)"),
             Self::FolderFallback { folder } => {
-                format!("普通权限目录模式 ({folder} — 安装后台服务可搜全盘)")
+                format!("目录模式 ({folder} — 安装后台服务可搜全盘)")
             }
             Self::Initializing => "正在加载索引...".to_string(),
         }
@@ -83,46 +94,57 @@ enum WorkerCmd {
     Shutdown,
 }
 
-/// Manages background indexing, Named Pipe IPC probing, USN watchers, and off-thread search execution.
+/// Manages background indexing, Named Pipe IPC probing, USN watchers, live auto-refresh, and off-thread search.
+#[derive(Clone)]
 pub struct GuiBackend {
     local_engine: MultiVolumeEngine,
     mode: Arc<Mutex<ModeInfo>>,
     latest_results: Arc<Mutex<ActiveResults>>,
+    use_service: Arc<AtomicBool>,
     tx: Sender<WorkerCmd>,
     usn_cancel: UsnCancelHandle,
 }
 
 impl GuiBackend {
-    pub fn start(hwnd: HWND) -> Self {
+    pub fn start(hwnd: HWND, initial_exclusions: Vec<String>) -> Self {
         let local_engine = MultiVolumeEngine::new();
+        if !initial_exclusions.is_empty() {
+            local_engine.set_exclusions(ExclusionRules {
+                excluded_path_fragments: initial_exclusions.clone(),
+            });
+        }
         let mode = Arc::new(Mutex::new(ModeInfo::Initializing));
         let latest_results = Arc::new(Mutex::new(ActiveResults::default()));
+        let use_service = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
         let usn_cancel = UsnCancelHandle::new().expect("CreateEventW failed");
 
         let eng_bg = local_engine.clone();
         let mode_bg = Arc::clone(&mode);
         let res_bg = Arc::clone(&latest_results);
+        let svc_flag_bg = Arc::clone(&use_service);
         let cancel_bg = usn_cancel.clone();
+        let init_excl = initial_exclusions;
         let hwnd_raw = hwnd.0 as usize;
 
         std::thread::Builder::new()
             .name("gui-search-worker".into())
             .spawn(move || {
-                let mut use_service = false;
+                let mut is_svc = false;
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         WorkerCmd::Bootstrap { force_rescan } => {
-                            use_service = bootstrap_backend(
+                            is_svc = bootstrap_backend(
                                 &eng_bg,
                                 &mode_bg,
                                 cancel_bg.clone(),
                                 force_rescan,
+                                &init_excl,
                             );
+                            svc_flag_bg.store(is_svc, Ordering::Release);
                             post_ui(hwnd_raw, WM_APP_INDEX_READY);
                         }
                         WorkerCmd::Search { mut params, mut token } => {
-                            // Coalesce queued keystrokes: always execute only the newest search command!
                             while let Ok(next) = rx.try_recv() {
                                 match next {
                                     WorkerCmd::Search { params: p, token: t } => {
@@ -130,12 +152,14 @@ impl GuiBackend {
                                         token = t;
                                     }
                                     WorkerCmd::Bootstrap { force_rescan } => {
-                                        use_service = bootstrap_backend(
+                                        is_svc = bootstrap_backend(
                                             &eng_bg,
                                             &mode_bg,
                                             cancel_bg.clone(),
                                             force_rescan,
+                                            &init_excl,
                                         );
+                                        svc_flag_bg.store(is_svc, Ordering::Release);
                                         post_ui(hwnd_raw, WM_APP_INDEX_READY);
                                     }
                                     WorkerCmd::Shutdown => return,
@@ -145,7 +169,7 @@ impl GuiBackend {
                                 continue;
                             }
 
-                            let next_res = if use_service {
+                            let next_res = if is_svc {
                                 query_service_page(&params, 0, 256)
                             } else {
                                 let ids = eng_bg.search_ids(
@@ -183,6 +207,7 @@ impl GuiBackend {
             local_engine,
             mode,
             latest_results,
+            use_service,
             tx,
             usn_cancel,
         };
@@ -208,11 +233,163 @@ impl GuiBackend {
         self.mode.lock().clone()
     }
 
+    pub fn is_loaded(&self) -> bool {
+        !matches!(self.mode_info(), ModeInfo::Initializing)
+    }
+
     pub fn total_indexed_entries(&self) -> usize {
         match self.mode_info() {
             ModeInfo::ServiceConnected { entries, .. } => entries as usize,
             _ => self.local_engine.total_live_entries(),
         }
+    }
+
+    /// Lightweight index revision poll for real-time USN auto-refresh in the UI.
+    pub fn poll_index_version(&self) -> Option<u64> {
+        if self.use_service.load(Ordering::Acquire) {
+            let client = IpcClient::connect(DEFAULT_PIPE_NAME, 50).ok()?;
+            if let Ok(IpcResponse::IndexVersion {
+                version,
+                total_entries,
+            }) = client.request(&IpcRequest::GetIndexVersion)
+            {
+                let mut m = self.mode.lock();
+                if let ModeInfo::ServiceConnected { entries, .. } = &mut *m {
+                    *entries = total_entries;
+                }
+                return Some(version);
+            }
+            None
+        } else {
+            Some(self.local_engine.index_version())
+        }
+    }
+
+    /// Updates path exclusion rules in both the local engine and the running background service.
+    pub fn set_exclusions(&self, fragments: Vec<String>) {
+        self.local_engine.set_exclusions(ExclusionRules {
+            excluded_path_fragments: fragments.clone(),
+        });
+        if self.use_service.load(Ordering::Acquire)
+            && let Ok(client) = IpcClient::connect(DEFAULT_PIPE_NAME, 200)
+        {
+            let _ = client.request(&IpcRequest::SetExclusions { fragments });
+        }
+    }
+
+    /// Mounts an offline `.efu` file list into the active index backend.
+    pub fn load_efu(&self, path: &Path) -> Result<String, String> {
+        if self.use_service.load(Ordering::Acquire) {
+            let client = IpcClient::connect(DEFAULT_PIPE_NAME, 300).map_err(|e| e.to_string())?;
+            match client
+                .request(&IpcRequest::LoadEfu {
+                    path: path.to_string_lossy().into_owned(),
+                })
+                .map_err(|e| e.to_string())?
+            {
+                IpcResponse::Ack { message } => Ok(message),
+                IpcResponse::Error { message } => Err(message),
+                other => Err(format!("unexpected response: {other:?}")),
+            }
+        } else {
+            let idx = import_efu(path, self.local_engine.volume_count() as u8)
+                .map_err(|e| e.to_string())?;
+            let n = idx.live_len();
+            self.local_engine.upsert_volume(idx);
+            Ok(format!("已加载 {n} 条 EFU 记录"))
+        }
+    }
+
+    /// Adds a custom watched/non-NTFS folder into the active index backend.
+    pub fn add_folder(&self, path: &Path) -> Result<String, String> {
+        if self.use_service.load(Ordering::Acquire) {
+            let client = IpcClient::connect(DEFAULT_PIPE_NAME, 300).map_err(|e| e.to_string())?;
+            match client
+                .request(&IpcRequest::AddFolder {
+                    path: path.to_string_lossy().into_owned(),
+                })
+                .map_err(|e| e.to_string())?
+            {
+                IpcResponse::Ack { message } => Ok(message),
+                IpcResponse::Error { message } => Err(message),
+                other => Err(format!("unexpected response: {other:?}")),
+            }
+        } else {
+            let idx = scan_directory_tree(path, self.local_engine.volume_count() as u8, None)
+                .map_err(|e| e.to_string())?;
+            let n = idx.live_len();
+            self.local_engine.upsert_volume(idx);
+            Ok(format!("已索引目录 {}（{} 个对象）", path.display(), n))
+        }
+    }
+
+    /// Synchronous query helper used by Voidtools `WM_COPYDATA` IPC and `.efu`/`.csv`/`.txt` export.
+    pub fn sync_search(
+        &self,
+        params: &QueryParams,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<SearchRow>) {
+        if self.use_service.load(Ordering::Acquire) {
+            let req = IpcRequest::Search {
+                query: params.text.clone(),
+                sort_col: params.sort_col as u8,
+                sort_desc: params.sort_order == SortOrder::Desc,
+                offset: offset as u32,
+                limit: limit.min(50_000) as u32,
+                pinyin_enabled: params.pinyin_enabled,
+            };
+            if let Ok(client) = IpcClient::connect(DEFAULT_PIPE_NAME, 250)
+                && let Ok(IpcResponse::SearchResult {
+                    total_matches,
+                    rows,
+                    ..
+                }) = client.request(&req)
+            {
+                let out = rows
+                    .into_iter()
+                    .map(|r| SearchRow {
+                        name: r.name,
+                        parent_path: r.parent_path,
+                        full_path: r.full_path,
+                        extension: r.extension,
+                        size: r.size,
+                        mtime: r.mtime,
+                        ctime: r.ctime,
+                        is_dir: r.is_dir,
+                        file_attributes: r.file_attributes,
+                    })
+                    .collect();
+                return (total_matches as usize, out);
+            }
+            (0, Vec::new())
+        } else {
+            let res = self.local_engine.search_rows(
+                &params.text,
+                SearchOptions {
+                    offset,
+                    limit: Some(limit.min(50_000)),
+                    sort_col: params.sort_col,
+                    sort_order: params.sort_order,
+                    pinyin_enabled: params.pinyin_enabled,
+                },
+            );
+            (res.total_matches, res.rows)
+        }
+    }
+
+    pub fn fetch_rows_for_export(&self, params: &QueryParams, max_rows: usize) -> Vec<ExportRow> {
+        let (_, rows) = self.sync_search(params, 0, max_rows);
+        rows.into_iter()
+            .map(|r| ExportRow {
+                full_path: r.full_path,
+                size: r.size,
+                mtime: r.mtime,
+                ctime: r.ctime,
+                file_attributes: r.file_attributes,
+                is_dir: r.is_dir,
+            })
+            .collect()
     }
 
     /// Resolves a row by Virtual ListView index `row_idx` (handles both zero-alloc local and IPC page cache).
@@ -230,7 +407,6 @@ impl GuiBackend {
                 if row_idx >= *page_offset && row_idx < *page_offset + page_rows.len() {
                     return page_rows.get(row_idx - *page_offset).cloned();
                 }
-                // Fetch a centered 256-row page around `row_idx` from the background service over Named Pipe.
                 let new_offset = row_idx.saturating_sub(64);
                 let fetched = query_service_page(query, new_offset, 256);
                 if let ResultBacking::IpcPaged {
@@ -250,12 +426,19 @@ impl GuiBackend {
 
     pub fn diagnostics_summary(&self) -> String {
         match self.mode_info() {
-            ModeInfo::ServiceConnected { pid, volumes, entries } => {
+            ModeInfo::ServiceConnected {
+                pid,
+                volumes,
+                entries,
+            } => {
                 if let Ok(client) = IpcClient::connect_default()
-                    && let Ok(IpcResponse::Stats { volumes: vstats, .. }) =
-                        client.request(&IpcRequest::GetStats)
+                    && let Ok(IpcResponse::Stats {
+                        volumes: vstats, ..
+                    }) = client.request(&IpcRequest::GetStats)
                 {
-                    let mut out = format!("模式：后台服务 IPC (PID {pid})\n总卷数：{volumes}，总对象：{entries}\n\n");
+                    let mut out = format!(
+                        "模式：后台服务 IPC (PID {pid})\n总卷数：{volumes}，总对象：{entries}\n\n"
+                    );
                     for v in vstats {
                         out.push_str(&format!(
                             "• {}  对象数: {}  内存: {:.2} MiB  USN: {:?}\n",
@@ -292,7 +475,7 @@ impl GuiBackend {
     }
 }
 
-fn post_ui(hwnd_raw: usize, msg: u32) {
+pub fn post_ui(hwnd_raw: usize, msg: u32) {
     // SAFETY: `PostMessageW` safely queues a custom `WM_APP_*` message to the main UI thread.
     unsafe {
         let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), msg, WPARAM(0), LPARAM(0));
@@ -314,6 +497,7 @@ fn query_service_page(params: &QueryParams, offset: usize, limit: usize) -> Acti
             total_matches,
             elapsed_us,
             rows,
+            ..
         }) = client.request(&req)
     {
         let page_rows: Vec<SearchRow> = rows
@@ -322,8 +506,10 @@ fn query_service_page(params: &QueryParams, offset: usize, limit: usize) -> Acti
                 name: r.name,
                 parent_path: r.parent_path,
                 full_path: r.full_path,
+                extension: r.extension,
                 size: r.size,
                 mtime: r.mtime,
+                ctime: r.ctime,
                 is_dir: r.is_dir,
                 file_attributes: r.file_attributes,
             })
@@ -348,11 +534,16 @@ fn bootstrap_backend(
     mode: &Arc<Mutex<ModeInfo>>,
     cancel: UsnCancelHandle,
     force_rescan: bool,
+    initial_exclusions: &[String],
 ) -> bool {
-    // 1. Prefer connecting to the background `everything-svc` Windows Service (zero UAC, no UIPI!).
     if let Ok(client) = IpcClient::connect_default() {
         if force_rescan {
             let _ = client.request(&IpcRequest::RescanAll);
+        }
+        if !initial_exclusions.is_empty() {
+            let _ = client.request(&IpcRequest::SetExclusions {
+                fragments: initial_exclusions.to_vec(),
+            });
         }
         if let Ok(IpcResponse::Pong {
             service_pid,
@@ -370,7 +561,6 @@ fn bootstrap_backend(
         }
     }
 
-    // 2. Fallback: attempt direct raw NTFS `$MFT` indexing (succeeds when elevated).
     let cache_dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -450,7 +640,6 @@ fn bootstrap_backend(
         return false;
     }
 
-    // 3. Graceful non-elevated fallback: index user's profile directory so the GUI works immediately!
     let user_dir = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));

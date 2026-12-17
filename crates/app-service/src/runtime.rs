@@ -1,7 +1,8 @@
-use crate::http_server::spawn_http_server;
+use crate::etp_server::{EtpServerConfig, spawn_etp_server};
+use crate::http_server::{HttpServerConfig, spawn_http_server};
 use index_engine::{
-    MultiVolumeEngine, SearchOptions, SortColumn, SortOrder, VolumeIndex, load_snapshot,
-    save_snapshot, scan_directory_tree,
+    ExclusionRules, MultiVolumeEngine, SearchOptions, SortColumn, SortOrder, VolumeIndex,
+    import_efu, load_snapshot, save_snapshot, scan_directory_tree,
 };
 use ipc_protocol::{
     DEFAULT_PIPE_NAME, IpcClient, IpcRequest, IpcResponse, IpcRow, IpcVolumeStat,
@@ -22,7 +23,11 @@ pub struct ServiceConfig {
     pub pipe_name: String,
     pub cache_dir: PathBuf,
     pub http_bind: Option<String>,
+    pub http_auth: Option<(String, String)>,
+    pub http_download: bool,
+    pub etp_bind: Option<String>,
     pub extra_folders: Vec<PathBuf>,
+    pub efu_files: Vec<PathBuf>,
 }
 
 impl Default for ServiceConfig {
@@ -35,12 +40,16 @@ impl Default for ServiceConfig {
             pipe_name: DEFAULT_PIPE_NAME.to_string(),
             cache_dir: base.join("rust-everything").join("cache"),
             http_bind: None,
+            http_auth: None,
+            http_download: false,
+            etp_bind: None,
             extra_folders: Vec::new(),
+            efu_files: Vec::new(),
         }
     }
 }
 
-/// Core indexing + USN watcher + Named Pipe IPC + HTTP runtime shared by SCM service and console mode.
+/// Core indexing + USN watcher + Named Pipe IPC + HTTP + ETP runtime shared by SCM service and console mode.
 pub fn run_service_runtime(config: ServiceConfig, cancel: UsnCancelHandle) -> Result<(), String> {
     let _ = std::fs::create_dir_all(&config.cache_dir);
     let engine = MultiVolumeEngine::new();
@@ -82,20 +91,38 @@ pub fn run_service_runtime(config: ServiceConfig, cancel: UsnCancelHandle) -> Re
         Err(err) => tracing::warn!(error = %err, "failed to enumerate NTFS volumes"),
     }
 
-    // 2. Index any explicitly configured non-NTFS / custom folders.
+    // 2. Index any explicitly configured non-NTFS / custom folders & offline `.efu` file lists.
     for folder in &config.extra_folders {
         match scan_directory_tree(folder, engine.volume_count() as u8, None) {
             Ok(idx) => {
                 tracing::info!(folder = %folder.display(), entries = idx.live_len(), "folder indexed");
                 engine.upsert_volume(idx);
             }
-            Err(err) => tracing::warn!(folder = %folder.display(), error = %err, "folder scan failed"),
+            Err(err) => {
+                tracing::warn!(folder = %folder.display(), error = %err, "folder scan failed");
+            }
+        }
+    }
+    for efu_path in &config.efu_files {
+        match import_efu(efu_path, engine.volume_count() as u8) {
+            Ok(idx) => {
+                tracing::info!(efu = %efu_path.display(), entries = idx.live_len(), "EFU file list loaded");
+                engine.upsert_volume(idx);
+            }
+            Err(err) => {
+                tracing::warn!(efu = %efu_path.display(), error = %err, "EFU load failed");
+            }
         }
     }
 
-    // 3. Optional HTTP Web Search + JSON API server.
+    // 3. Optional HTTP Web Search + JSON API + File Download server.
     let http_handle = if let Some(ref addr) = config.http_bind {
-        match spawn_http_server(addr.clone(), engine.clone(), Arc::clone(&stop_flag)) {
+        let http_cfg = HttpServerConfig {
+            bind_addr: addr.clone(),
+            basic_auth: config.http_auth.clone(),
+            allow_download: config.http_download,
+        };
+        match spawn_http_server(http_cfg, engine.clone(), Arc::clone(&stop_flag)) {
             Ok(h) => Some(h),
             Err(e) => {
                 tracing::error!(addr = %addr, error = %e, "failed to start HTTP server");
@@ -106,7 +133,24 @@ pub fn run_service_runtime(config: ServiceConfig, cancel: UsnCancelHandle) -> Re
         None
     };
 
-    // 4. Spawn Named Pipe IPC accept loop in a dedicated thread so `cancel` can wake it cleanly.
+    // 4. Optional ETP/FTP remote query server.
+    let etp_handle = if let Some(ref addr) = config.etp_bind {
+        let etp_cfg = EtpServerConfig {
+            bind_addr: addr.clone(),
+            auth: config.http_auth.clone(),
+        };
+        match spawn_etp_server(etp_cfg, engine.clone(), Arc::clone(&stop_flag)) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                tracing::error!(addr = %addr, error = %e, "failed to start ETP server");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // 5. Spawn Named Pipe IPC accept loop in a dedicated thread so `cancel` can wake it cleanly.
     let pipe_name = config.pipe_name.clone();
     let pipe_engine = engine.clone();
     let pipe_stop = Arc::clone(&stop_flag);
@@ -138,7 +182,7 @@ pub fn run_service_runtime(config: ServiceConfig, cancel: UsnCancelHandle) -> Re
         })
         .map_err(|e| e.to_string())?;
 
-    // 5. Block until `cancel` is triggered (SCM STOP or Ctrl+C).
+    // 6. Block until `cancel` is triggered (SCM STOP or Ctrl+C).
     while !cancel.is_cancelled() {
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -152,13 +196,17 @@ pub fn run_service_runtime(config: ServiceConfig, cancel: UsnCancelHandle) -> Re
     if let Some(h) = http_handle {
         let _ = h.join();
     }
+    if let Some(h) = etp_handle {
+        let _ = h.join();
+    }
     for h in watcher_handles {
         let _ = h.join();
     }
 
-    // 6. Flush updated `.db` snapshots atomically on clean exit.
+    // 7. Flush updated `.db` snapshots atomically on clean exit.
     engine.with_all_volumes_mut(|vol| {
-        if vol.identity().volume_guid.starts_with("folder:") {
+        let guid = &vol.identity().volume_guid;
+        if guid.starts_with("folder:") || guid.starts_with("efu:") {
             return;
         }
         let db_path = cache_path_for(&config.cache_dir, vol.identity());
@@ -258,7 +306,11 @@ fn watch_ntfs_loop(
         let res = vol.watch_usn_journal(journal_id, start_usn, cancel.clone(), |next_usn, recs| {
             let changes = normalize_usn_records(&recs);
             if changes.is_empty() {
-                engine.with_volume_mut(drive, |v| v.set_usn_cursor(Some(journal_id), Some(next_usn)));
+                engine.with_all_volumes_mut(|v| {
+                    if v.identity().mount_point.eq_ignore_ascii_case(drive) {
+                        v.set_usn_cursor(Some(journal_id), Some(next_usn));
+                    }
+                });
                 return;
             }
             let hardlinks = engine
@@ -317,6 +369,11 @@ fn handle_ipc_request(
             service_pid: std::process::id(),
             total_entries: engine.total_live_entries() as u64,
             volume_count: engine.volume_count() as u32,
+            index_version: engine.index_version(),
+        },
+        IpcRequest::GetIndexVersion => IpcResponse::IndexVersion {
+            version: engine.index_version(),
+            total_entries: engine.total_live_entries() as u64,
         },
         IpcRequest::GetStats => {
             let volumes = engine
@@ -348,7 +405,7 @@ fn handle_ipc_request(
                 &query,
                 SearchOptions {
                     offset: offset as usize,
-                    limit: Some((limit as usize).min(5000)),
+                    limit: Some((limit as usize).min(50_000)),
                     sort_col: SortColumn::from_u8(sort_col),
                     sort_order: if sort_desc {
                         SortOrder::Desc
@@ -365,8 +422,10 @@ fn handle_ipc_request(
                     name: r.name,
                     parent_path: r.parent_path,
                     full_path: r.full_path,
+                    extension: r.extension,
                     size: r.size,
                     mtime: r.mtime,
+                    ctime: r.ctime,
                     is_dir: r.is_dir,
                     file_attributes: r.file_attributes,
                 })
@@ -374,6 +433,7 @@ fn handle_ipc_request(
             IpcResponse::SearchResult {
                 total_matches: res.total_matches as u64,
                 elapsed_us: res.elapsed_us,
+                index_version: res.index_version,
                 rows,
             }
         }
@@ -416,5 +476,28 @@ fn handle_ipc_request(
                 message: e.to_string(),
             },
         },
+        IpcRequest::SetExclusions { fragments } => {
+            let n = fragments.len();
+            engine.set_exclusions(ExclusionRules {
+                excluded_path_fragments: fragments,
+            });
+            IpcResponse::Ack {
+                message: format!("applied {n} exclusion rules"),
+            }
+        }
+        IpcRequest::LoadEfu { path } => {
+            match import_efu(Path::new(&path), engine.volume_count() as u8) {
+                Ok(idx) => {
+                    let n = idx.live_len();
+                    engine.upsert_volume(idx);
+                    IpcResponse::Ack {
+                        message: format!("loaded {n} EFU entries from {path}"),
+                    }
+                }
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
     }
 }

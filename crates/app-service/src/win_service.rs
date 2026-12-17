@@ -39,11 +39,20 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-pub fn install_service(http_bind: Option<&str>) -> Result<(), String> {
+pub fn install_service(cfg: &ServiceConfig) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut bin_path = format!(r#""{}" --service"#, exe.display());
-    if let Some(addr) = http_bind {
+    if let Some(ref addr) = cfg.http_bind {
         bin_path.push_str(&format!(" --http {addr}"));
+    }
+    if let Some((ref u, ref p)) = cfg.http_auth {
+        bin_path.push_str(&format!(" --http-auth {u}:{p}"));
+    }
+    if cfg.http_download {
+        bin_path.push_str(" --http-download");
+    }
+    if let Some(ref addr) = cfg.etp_bind {
+        bin_path.push_str(&format!(" --etp {addr}"));
     }
 
     let scm = ScHandleGuard(

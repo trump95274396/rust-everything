@@ -1,124 +1,296 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod dialogs;
+mod everything_ipc;
+mod file_ops;
+mod icon;
+mod preview;
 mod shell;
 mod theme;
+mod thumbnails;
 
 use crate::backend::{
-    ActiveResults, GuiBackend, QueryParams, WM_APP_INDEX_READY, WM_APP_SEARCH_DONE,
+    ActiveResults, GuiBackend, QueryParams, WM_APP_INDEX_CHANGED, WM_APP_INDEX_READY,
+    WM_APP_SEARCH_DONE, post_ui,
 };
+use crate::dialogs::{
+    show_advanced_search_dialog, show_bookmarks_dialog, show_options_dialog,
+};
+use crate::everything_ipc::EverythingIpcEndpoint;
+use crate::file_ops::{
+    cut_files_to_clipboard, delete_paths, export_results_dialog, open_efu_dialog,
+    show_rename_dialog,
+};
+use crate::icon::create_app_icon;
+use crate::preview::PreviewPane;
 use crate::shell::{
     IconCache, copy_files_to_clipboard, copy_text_to_clipboard, launch_elevated, open_path,
     reveal_in_explorer, show_explorer_context_menu, start_file_drag, system_small_image_list,
     to_wide_null,
 };
 use crate::theme::{ThemeBrushes, ThemePalette, apply_window_theme, detect_system_dark_mode};
-use index_engine::{SortColumn, SortOrder, format_filetime};
+use crate::thumbnails::{ThumbCache, ThumbGridState, WM_APP_THUMB_READY};
+use index_engine::{
+    AppConfig, BuiltInFilter, DupeMode, SearchRow, SortColumn, SortOrder, format_attributes,
+    format_filetime,
+};
 use std::ffi::c_void;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CreateFontW, DEFAULT_CHARSET, DeleteObject, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FW_NORMAL, FillRect, HFONT, InvalidateRect, SetBkColor, SetTextColor,
-    UpdateWindow,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FONT_CLIP_PRECISION,
+    FONT_OUTPUT_PRECISION, FW_NORMAL, FW_SEMIBOLD, FillRect, GetTextExtentPoint32W, HBITMAP, HDC,
+    HFONT, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Controls::{
-    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
-    CDRF_NOTIFYSUBITEMDRAW, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HDI_FORMAT, HDM_GETITEMW,
-    HDM_SETITEMW, HEADER_CONTROL_FORMAT_FLAGS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
-    INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVCFMT_LEFT,
-    LVCFMT_RIGHT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVCOLUMNW_FORMAT,
-    LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVM_GETHEADER, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
-    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_BEGINDRAG,
-    LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_SMALL, LVNI_SELECTED, NM_CUSTOMDRAW, NM_RCLICK,
-    NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, NMHDR, SB_SETTEXTW, STATUSCLASSNAMEW,
-    WC_LISTVIEWW,
+    CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT,
+    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, HIMAGELIST, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
+    ILD_TRANSPARENT, INITCOMMONCONTROLSEX, ImageList_Draw, InitCommonControlsEx,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT,
+    LVCF_WIDTH, LVCOLUMNW, LVCOLUMNW_FORMAT, LVITEMW, LVIS_FOCUSED, LVIS_SELECTED,
+    LVM_DELETECOLUMN, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
+    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_ITEMACTIVATE,
+    LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA, LVS_OWNERDRAWFIXED, LVS_REPORT, LVS_SHOWSELALWAYS,
+    LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVNI_SELECTED, MEASUREITEMSTRUCT, NM_CUSTOMDRAW,
+    NM_RCLICK, NMCUSTOMDRAW, NMLISTVIEW, NMLVKEYDOWN, NMHDR, ODS_SELECTED, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, RegisterHotKey, SetFocus, UnregisterHotKey, VK_C, VK_CONTROL,
-    VK_D, VK_DOWN, VK_ESCAPE, VK_F, VK_F5, VK_L, VK_RETURN, VK_SHIFT,
+    GetFocus, GetKeyState, MOD_ALT, MOD_CONTROL, RegisterHotKey, ReleaseCapture, SetCapture,
+    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, UnregisterHotKey, VK_B, VK_C,
+    VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F, VK_F2, VK_F5, VK_L, VK_LEFT, VK_MENU,
+    VK_P, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CW_USEDEFAULT, CheckMenuItem, CreateMenu, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GWLP_USERDATA, HMENU, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW, MB_ICONINFORMATION,
-    MB_OK, MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_NOTIFY, WM_SETFONT,
-    WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    AppendMenuW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS,
+    ES_AUTOHSCROLL, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDC_HAND, IDC_SIZEWE, IDI_APPLICATION, LoadCursorW, LoadIconW, MB_ICONINFORMATION,
+    MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MoveWindow, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTALIGN,
+    TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
+    WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 const ID_EDIT_SEARCH: usize = 1001;
 const ID_LISTVIEW: usize = 1002;
-const ID_STATUSBAR: usize = 1003;
 
+// Menu command IDs
 const IDM_FILE_OPEN: usize = 2001;
 const IDM_FILE_REVEAL: usize = 2002;
 const IDM_FILE_COPY_PATH: usize = 2003;
 const IDM_FILE_COPY_FILE: usize = 2004;
-const IDM_FILE_RESCAN: usize = 2005;
-const IDM_FILE_EXIT: usize = 2006;
+const IDM_FILE_CUT_FILE: usize = 2005;
+const IDM_FILE_RENAME: usize = 2006;
+const IDM_FILE_DELETE: usize = 2007;
+const IDM_FILE_EXPORT: usize = 2008;
+const IDM_FILE_LOAD_EFU: usize = 2009;
+const IDM_FILE_RESCAN: usize = 2010;
+const IDM_FILE_EXIT: usize = 2011;
 
-const IDM_SEARCH_PINYIN: usize = 2101;
-const IDM_SEARCH_FILES_ONLY: usize = 2102;
-const IDM_SEARCH_FOLDERS_ONLY: usize = 2103;
-const IDM_SEARCH_DUPES: usize = 2104;
-const IDM_SEARCH_HELP: usize = 2105;
+const IDM_TAB_NEW: usize = 2101;
+const IDM_TAB_CLOSE: usize = 2102;
+const IDM_SEARCH_ADV: usize = 2103;
+const IDM_SEARCH_BOOKMARKS: usize = 2104;
+const IDM_SEARCH_ADD_BM: usize = 2105;
+const IDM_SEARCH_HELP: usize = 2106;
 
-const IDM_VIEW_DARK: usize = 2201;
-const IDM_VIEW_STATS: usize = 2202;
+const IDM_VIEW_PREVIEW: usize = 2201;
+const IDM_VIEW_THUMBS: usize = 2202;
+const IDM_VIEW_DARK: usize = 2203;
+const IDM_VIEW_OPTIONS: usize = 2204;
+const IDM_VIEW_STATS: usize = 2205;
 
-const IDM_SVC_RECONNECT: usize = 2301;
+const IDM_COL_EXT: usize = 2251;
+const IDM_COL_CREATED: usize = 2252;
+const IDM_COL_ATTRS: usize = 2253;
+
+const IDM_SVC_WEB: usize = 2301;
 const IDM_SVC_ELEVATE: usize = 2302;
 
 const IDM_TRAY_SHOW: usize = 2401;
 const IDM_TRAY_EXIT: usize = 2402;
 
+const IDM_FILTER_BASE: usize = 2500; // 2500..2507 -> BuiltInFilter
+const IDM_HISTORY_BASE: usize = 2600; // 2600..2629 -> search_history
+
 const WM_APP_TRAY: u32 = WM_APP + 10;
+const WM_APP_HEADER_RCLICK: u32 = WM_APP + 11;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const HOTKEY_TOGGLE_ID: i32 = 1;
+const SPLITTER_W: i32 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PillAction {
+    Filter,
+    Pinyin,
+    Dupes,
+    ViewMode,
+    Preview,
+    Menu,
+    History,
+    ClearSearch,
+    Tab(usize),
+    TabClose(usize),
+    TabNew,
+}
+
+#[derive(Debug, Clone)]
+struct PillRect {
+    action: PillAction,
+    rect: RECT,
+    label: String,
+}
+
+struct SearchTab {
+    raw_query: String,
+    filter: BuiltInFilter,
+    dupe_mode: DupeMode,
+    sort_col: SortColumn,
+    sort_order: SortOrder,
+    results: ActiveResults,
+}
+
+impl Default for SearchTab {
+    fn default() -> Self {
+        Self {
+            raw_query: String::new(),
+            filter: BuiltInFilter::All,
+            dupe_mode: DupeMode::None,
+            sort_col: SortColumn::Name,
+            sort_order: SortOrder::Asc,
+            results: ActiveResults::default(),
+        }
+    }
+}
+
+impl SearchTab {
+    fn title(&self) -> String {
+        let q = self.raw_query.trim();
+        if q.is_empty() {
+            if self.filter == BuiltInFilter::All {
+                "全部文件".into()
+            } else {
+                self.filter.label_zh().into()
+            }
+        } else {
+            let mut s: String = q.chars().take(14).collect();
+            if q.chars().count() > 14 {
+                s.push('…');
+            }
+            s
+        }
+    }
+
+    fn effective_query_text(&self) -> String {
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        let fp = self.filter.query_prefix();
+        if !fp.is_empty() {
+            parts.push(fp);
+        }
+        match self.dupe_mode {
+            DupeMode::None => {}
+            DupeMode::Name => parts.push("dupe:"),
+            DupeMode::Size => parts.push("sizedupe:"),
+            DupeMode::DateModified => parts.push("dmdupe:"),
+        }
+        let q = self.raw_query.trim();
+        if !q.is_empty() {
+            parts.push(q);
+        }
+        parts.join(" ")
+    }
+}
 
 struct AppState {
     hwnd: HWND,
     edit_hwnd: HWND,
     list_hwnd: HWND,
-    status_hwnd: HWND,
-    menu: HMENU,
-    font: HFONT,
+    header_hwnd: HWND,
+    app_icon: HICON,
+    sys_imagelist: HIMAGELIST,
+
+    font_main: HFONT,
+    font_bold: HFONT,
+    font_small: HFONT,
+
+    config: AppConfig,
     palette: ThemePalette,
     brushes: ThemeBrushes,
     icons: IconCache,
     backend: GuiBackend,
-    results: ActiveResults,
-    sort_col: SortColumn,
-    sort_order: SortOrder,
+    thumbs: ThumbCache,
+    preview: PreviewPane,
+    thumb_grid: ThumbGridState,
+    _everything_ipc: Option<EverythingIpcEndpoint>,
+    poller_stop: Arc<AtomicBool>,
+
+    tabs: Vec<SearchTab>,
+    active_tab: usize,
+    visible_columns: Vec<SortColumn>,
     pinyin_enabled: bool,
+    thumb_mode: bool,
+    search_focused: bool,
+    suppress_edit_change: bool,
     force_exit: bool,
-    /// Persistent scratch buffer for `LVN_GETDISPINFOW` (valid until next callback).
-    disp_buf: Vec<u16>,
-    /// Current UI DPI (default 96).
+
     dpi: u32,
+    tab_bar_h: i32,
+    top_chrome_bottom: i32,
+    search_capsule_rect: RECT,
+    history_btn_rect: RECT,
+    clear_btn_rect: RECT,
+    list_area_rect: RECT,
+    splitter_rect: RECT,
+    dragging_splitter: bool,
+    pills: Vec<PillRect>,
+    hovered_pill: Option<PillAction>,
+    tracking_mouse: bool,
+    status_rect: RECT,
+
+    row_mem_dc: HDC,
+    row_mem_bmp: HBITMAP,
+    row_mem_w: i32,
+    row_mem_h: i32,
 }
 
 impl AppState {
-    fn scale(&self, px: i32) -> i32 {
+    #[inline]
+    fn s(&self, px: i32) -> i32 {
         (px * self.dpi as i32) / 96
     }
 
-    fn current_query_text(&self) -> String {
-        // SAFETY: Reads UTF-16 text from owned Edit control.
+    fn tab(&self) -> &SearchTab {
+        &self.tabs[self.active_tab]
+    }
+
+    fn tab_mut(&mut self) -> &mut SearchTab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    fn current_raw_text(&self) -> String {
         unsafe {
             let len = GetWindowTextLengthW(self.edit_hwnd);
             if len <= 0 {
@@ -130,82 +302,323 @@ impl AppState {
         }
     }
 
-    fn set_query_text(&self, text: &str) {
+    fn set_query_text_silent(&mut self, text: &str) {
+        self.suppress_edit_change = true;
         let w = to_wide_null(text);
-        // SAFETY: Updates Edit control text.
         unsafe {
             let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(w.as_ptr()));
+        }
+        self.suppress_edit_change = false;
+    }
+
+    fn set_query_text(&mut self, text: &str) {
+        self.tab_mut().raw_query = text.to_string();
+        self.set_query_text_silent(text);
+        self.invalidate_chrome();
+        self.trigger_search();
+    }
+
+    fn current_query_params(&self) -> QueryParams {
+        let t = self.tab();
+        QueryParams {
+            text: t.effective_query_text(),
+            sort_col: t.sort_col,
+            sort_order: t.sort_order,
+            pinyin_enabled: self.pinyin_enabled,
         }
     }
 
     fn trigger_search(&self) {
-        let text = self.current_query_text();
-        self.backend.request_search(QueryParams {
-            text,
-            sort_col: self.sort_col,
-            sort_order: self.sort_order,
-            pinyin_enabled: self.pinyin_enabled,
-        });
+        self.backend.request_search(self.current_query_params());
     }
 
-    fn update_layout(&self) {
+    fn record_history_if_needed(&mut self) {
+        let q = self.tab().raw_query.trim().to_string();
+        if !q.is_empty() {
+            self.config.push_history(&q);
+            let _ = self.config.save_default();
+        }
+    }
+
+    fn rebuild_visible_columns(&mut self) {
+        let mut cols = vec![
+            SortColumn::Name,
+            SortColumn::Path,
+            SortColumn::Size,
+            SortColumn::DateModified,
+        ];
+        if (self.config.extra_columns_mask & 1) != 0 {
+            cols.push(SortColumn::Extension);
+        }
+        if (self.config.extra_columns_mask & 2) != 0 {
+            cols.push(SortColumn::DateCreated);
+        }
+        if (self.config.extra_columns_mask & 4) != 0 {
+            cols.push(SortColumn::Attributes);
+        }
+        self.visible_columns = cols;
+
+        unsafe {
+            for _ in 0..10 {
+                if SendMessageW(self.list_hwnd, LVM_DELETECOLUMN, Some(WPARAM(0)), None).0 == 0 {
+                    break;
+                }
+            }
+            for (idx, &col_kind) in self.visible_columns.iter().enumerate() {
+                let (title, base_w, fmt) = col_spec(col_kind);
+                let mut w_title = to_wide_null(title);
+                let col = LVCOLUMNW {
+                    mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM,
+                    fmt,
+                    cx: self.s(base_w),
+                    pszText: PWSTR(w_title.as_mut_ptr()),
+                    iSubItem: idx as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.list_hwnd,
+                    LVM_INSERTCOLUMNW,
+                    Some(WPARAM(idx)),
+                    Some(LPARAM(&col as *const LVCOLUMNW as isize)),
+                );
+            }
+            let _ = InvalidateRect(Some(self.list_hwnd), None, false);
+            if !self.header_hwnd.is_invalid() {
+                let _ = InvalidateRect(Some(self.header_hwnd), None, false);
+            }
+        }
+    }
+
+    fn is_pill_active(&self, action: PillAction) -> bool {
+        match action {
+            PillAction::Filter => self.tab().filter != BuiltInFilter::All,
+            PillAction::Pinyin => self.pinyin_enabled,
+            PillAction::Dupes => self.tab().dupe_mode != DupeMode::None,
+            PillAction::ViewMode => self.thumb_mode,
+            PillAction::Preview => self.preview.visible,
+            PillAction::Tab(i) => i == self.active_tab,
+            _ => false,
+        }
+    }
+
+    fn update_layout(&mut self) {
         let mut rc = RECT::default();
-        // SAFETY: Queries client area of owned main window and positions child controls cleanly.
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
-            let w = (rc.right - rc.left).max(100);
-            let h = (rc.bottom - rc.top).max(100);
-            let pad = self.scale(6);
-            let edit_h = self.scale(28);
-            let status_h = self.scale(24);
-            let list_y = pad + edit_h + pad;
-            let list_h = (h - list_y - status_h).max(40);
+        }
+        let w = (rc.right - rc.left).max(480);
+        let h = (rc.bottom - rc.top).max(280);
 
-            let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
+        self.tab_bar_h = if self.tabs.len() > 1 { self.s(30) } else { 0 };
+        let toolbar_h = self.s(54);
+        self.top_chrome_bottom = self.tab_bar_h + toolbar_h;
+        let status_h = self.s(28);
+        let margin_x = self.s(14);
+        let pill_h = self.s(30);
+        let pill_y = self.tab_bar_h + (toolbar_h - pill_h) / 2;
+        let pill_gap = self.s(6);
+
+        self.pills.clear();
+
+        // 1. Optional Fluent Tab Strip (shown when >1 tabs open).
+        if self.tab_bar_h > 0 {
+            let mut tx = margin_x;
+            let tab_h = self.s(24);
+            let tab_y = self.s(4);
+            let tab_w = self.s(148).min(((w - margin_x * 2 - self.s(34)) / self.tabs.len() as i32).max(self.s(80)));
+            for i in 0..self.tabs.len() {
+                let title = self.tabs[i].title();
+                let tab_rc = RECT {
+                    left: tx,
+                    top: tab_y,
+                    right: tx + tab_w,
+                    bottom: tab_y + tab_h,
+                };
+                let close_w = self.s(18);
+                let close_rc = RECT {
+                    left: tab_rc.right - close_w - self.s(2),
+                    top: tab_y + self.s(3),
+                    right: tab_rc.right - self.s(2),
+                    bottom: tab_rc.bottom - self.s(3),
+                };
+                self.pills.push(PillRect {
+                    action: PillAction::Tab(i),
+                    rect: tab_rc,
+                    label: title,
+                });
+                self.pills.push(PillRect {
+                    action: PillAction::TabClose(i),
+                    rect: close_rc,
+                    label: "×".into(),
+                });
+                tx += tab_w + self.s(6);
+            }
+            self.pills.push(PillRect {
+                action: PillAction::TabNew,
+                rect: RECT {
+                    left: tx,
+                    top: tab_y,
+                    right: tx + self.s(26),
+                    bottom: tab_y + tab_h,
+                },
+                label: "+".into(),
+            });
+        }
+
+        // 2. Right-aligned Fluent toolbar pills.
+        let filter_lbl = format!("{} ▾", self.tab().filter.label_zh());
+        let dupe_lbl = match self.tab().dupe_mode {
+            DupeMode::None => "重复",
+            DupeMode::Name => "重名",
+            DupeMode::Size => "同大",
+            DupeMode::DateModified => "同时",
+        };
+        let specs: [(PillAction, String, i32); 6] = [
+            (PillAction::Menu, "菜单".into(), 46),
+            (PillAction::Preview, "预览".into(), 46),
+            (PillAction::ViewMode, if self.thumb_mode { "列表".into() } else { "缩略图".into() }, 54),
+            (PillAction::Dupes, dupe_lbl.into(), 46),
+            (PillAction::Pinyin, "拼音".into(), 46),
+            (PillAction::Filter, filter_lbl, 68),
+        ];
+
+        let mut right_cursor = w - margin_x;
+        let mut right_pills: Vec<PillRect> = Vec::with_capacity(6);
+        for (action, label, base_w) in specs {
+            let pw = self.s(base_w);
+            let rect = RECT {
+                left: right_cursor - pw,
+                top: pill_y,
+                right: right_cursor,
+                bottom: pill_y + pill_h,
+            };
+            right_pills.push(PillRect {
+                action,
+                rect,
+                label,
+            });
+            right_cursor = rect.left - pill_gap;
+        }
+        right_pills.reverse();
+        self.pills.extend(right_pills);
+
+        // 3. Rounded search capsule.
+        let cap_h = self.s(36);
+        let cap_y = self.tab_bar_h + (toolbar_h - cap_h) / 2;
+        let cap_right = (right_cursor - self.s(6)).max(margin_x + self.s(180));
+        self.search_capsule_rect = RECT {
+            left: margin_x,
+            top: cap_y,
+            right: cap_right,
+            bottom: cap_y + cap_h,
+        };
+
+        let btn_sz = self.s(22);
+        self.history_btn_rect = RECT {
+            left: self.search_capsule_rect.right - self.s(6) - btn_sz,
+            top: cap_y + (cap_h - btn_sz) / 2,
+            right: self.search_capsule_rect.right - self.s(6),
+            bottom: cap_y + (cap_h + btn_sz) / 2,
+        };
+        self.clear_btn_rect = RECT {
+            left: self.history_btn_rect.left - btn_sz - self.s(2),
+            top: cap_y + (cap_h - btn_sz) / 2,
+            right: self.history_btn_rect.left - self.s(2),
+            bottom: cap_y + (cap_h + btn_sz) / 2,
+        };
+
+        let edit_h = self.s(20);
+        let edit_left = self.search_capsule_rect.left + self.s(34);
+        let edit_right = self.clear_btn_rect.left - self.s(4);
+        let edit_top = cap_y + (cap_h - edit_h) / 2;
+
+        // 4. Content area: List/Thumbnail area + optional Splitter + Right Preview Pane.
+        let content_top = self.top_chrome_bottom;
+        let content_bottom = (h - status_h).max(content_top + 40);
+        self.status_rect = RECT {
+            left: 0,
+            top: content_bottom,
+            right: w,
+            bottom: h,
+        };
+
+        if self.preview.visible {
+            let max_pw = (w / 2).max(self.s(220));
+            let pw = self.s(self.preview.width).clamp(self.s(220), max_pw);
+            let split_w = self.s(SPLITTER_W).max(4);
+            let list_r = (w - pw - split_w).max(self.s(260));
+            self.list_area_rect = RECT {
+                left: 0,
+                top: content_top,
+                right: list_r,
+                bottom: content_bottom,
+            };
+            self.splitter_rect = RECT {
+                left: list_r,
+                top: content_top,
+                right: list_r + split_w,
+                bottom: content_bottom,
+            };
+            self.preview.set_rect(RECT {
+                left: list_r + split_w,
+                top: content_top,
+                right: w,
+                bottom: content_bottom,
+            });
+        } else {
+            self.list_area_rect = RECT {
+                left: 0,
+                top: content_top,
+                right: w,
+                bottom: content_bottom,
+            };
+            self.splitter_rect = RECT::default();
+            self.preview.set_rect(RECT::default());
+        }
+
+        unsafe {
+            let _ = MoveWindow(
                 self.edit_hwnd,
-                pad,
-                pad,
-                w - pad * 2,
+                edit_left,
+                edit_top,
+                (edit_right - edit_left).max(60),
                 edit_h,
                 true,
             );
-            let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
+            let _ = MoveWindow(
                 self.list_hwnd,
-                0,
-                list_y,
-                w,
-                list_h,
+                self.list_area_rect.left,
+                self.list_area_rect.top,
+                self.list_area_rect.right - self.list_area_rect.left,
+                self.list_area_rect.bottom - self.list_area_rect.top,
                 true,
             );
-            let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
-                self.status_hwnd,
-                0,
-                h - status_h,
-                w,
-                status_h,
-                true,
+            let _ = ShowWindow(
+                self.list_hwnd,
+                if self.thumb_mode { SW_HIDE } else { SW_SHOW },
             );
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
     fn apply_theme(&mut self, dark: bool) {
         self.palette = ThemePalette::for_mode(dark);
         self.brushes = ThemeBrushes::new(self.palette);
-        apply_window_theme(self.hwnd, self.list_hwnd, dark);
+        self.config.dark_mode = Some(dark);
+        apply_window_theme(self.hwnd, self.list_hwnd, self.palette);
 
-        // SAFETY: Configures ListView background & foreground colors and refreshes menu check state.
         unsafe {
             SendMessageW(
                 self.list_hwnd,
                 LVM_SETBKCOLOR,
                 None,
-                Some(LPARAM(self.palette.list_bg.0 as isize)),
+                Some(LPARAM(self.palette.surface_bg.0 as isize)),
             );
             SendMessageW(
                 self.list_hwnd,
                 LVM_SETTEXTBKCOLOR,
                 None,
-                Some(LPARAM(self.palette.list_bg.0 as isize)),
+                Some(LPARAM(self.palette.surface_bg.0 as isize)),
             );
             SendMessageW(
                 self.list_hwnd,
@@ -213,83 +626,992 @@ impl AppState {
                 None,
                 Some(LPARAM(self.palette.text_fg.0 as isize)),
             );
-            let flag = if dark { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = CheckMenuItem(self.menu, IDM_VIEW_DARK as u32, (MF_BYCOMMAND | flag).0);
+        }
+        self.update_layout();
+        unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
             let _ = InvalidateRect(Some(self.edit_hwnd), None, true);
             let _ = InvalidateRect(Some(self.list_hwnd), None, true);
+            if !self.header_hwnd.is_invalid() {
+                let _ = InvalidateRect(Some(self.header_hwnd), None, true);
+            }
         }
     }
 
-    fn update_status_bar(&self) {
-        let mode_label = self.backend.mode_info().label();
-        let total_idx = self.backend.total_indexed_entries();
-        let py_tag = if self.pinyin_enabled { "拼音:开" } else { "拼音:关" };
-        let status = format!(
-            "  {} 个匹配 / 共 {} 个对象  |  {:.2} ms  |  {}  |  {}  |  快捷键: Ctrl+Alt+F",
-            self.results.total_matches,
-            total_idx,
-            self.results.elapsed_us as f64 / 1000.0,
-            py_tag,
-            mode_label
-        );
-        let wide = to_wide_null(&status);
-        // SAFETY: Sets text on pane 0 of owned status bar.
+    fn invalidate_chrome(&self) {
+        let top_rc = RECT {
+            left: 0,
+            top: 0,
+            right: self.status_rect.right,
+            bottom: self.top_chrome_bottom,
+        };
         unsafe {
-            SendMessageW(
-                self.status_hwnd,
-                SB_SETTEXTW,
-                Some(WPARAM(0)),
-                Some(LPARAM(wide.as_ptr() as isize)),
+            let _ = InvalidateRect(Some(self.hwnd), Some(&top_rc), false);
+            let _ = InvalidateRect(Some(self.hwnd), Some(&self.status_rect), false);
+        }
+    }
+
+    fn invalidate_status(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&self.status_rect), false);
+        }
+    }
+
+    fn invalidate_content(&self) {
+        unsafe {
+            if self.thumb_mode {
+                let _ = InvalidateRect(Some(self.hwnd), Some(&self.list_area_rect), false);
+            } else {
+                let _ = InvalidateRect(Some(self.list_hwnd), None, false);
+            }
+            if self.preview.visible {
+                self.preview.invalidate(self.hwnd);
+            }
+        }
+    }
+
+    fn recreate_fonts(&mut self) {
+        unsafe {
+            for f in [self.font_main, self.font_bold, self.font_small] {
+                if !f.is_invalid() {
+                    let _ = DeleteObject(f.into());
+                }
+            }
+            self.font_main = make_font(-self.s(15), FW_NORMAL.0 as i32);
+            self.font_bold = make_font(-self.s(15), FW_SEMIBOLD.0 as i32);
+            self.font_small = make_font(-self.s(13), FW_NORMAL.0 as i32);
+
+            let wp_main = Some(WPARAM(self.font_main.0 as usize));
+            let wp_small = Some(WPARAM(self.font_small.0 as usize));
+            let lp = Some(LPARAM(1));
+            SendMessageW(self.edit_hwnd, WM_SETFONT, wp_main, lp);
+            SendMessageW(self.list_hwnd, WM_SETFONT, wp_main, lp);
+            if !self.header_hwnd.is_invalid() {
+                SendMessageW(self.header_hwnd, WM_SETFONT, wp_small, lp);
+            }
+        }
+    }
+
+    fn ensure_row_buffer(&mut self, target_dc: HDC, w: i32, h: i32) {
+        let w = w.max(1);
+        let h = h.max(1);
+        if !self.row_mem_dc.is_invalid() && self.row_mem_w >= w && self.row_mem_h >= h {
+            return;
+        }
+        unsafe {
+            if !self.row_mem_bmp.is_invalid() {
+                let _ = DeleteObject(self.row_mem_bmp.into());
+            }
+            if self.row_mem_dc.is_invalid() {
+                self.row_mem_dc = CreateCompatibleDC(Some(target_dc));
+            }
+            self.row_mem_bmp = CreateCompatibleBitmap(target_dc, w, h);
+            let _ = SelectObject(self.row_mem_dc, self.row_mem_bmp.into());
+        }
+        self.row_mem_w = w;
+        self.row_mem_h = h;
+    }
+
+    fn paint_all(&mut self, hdc: HDC, client: RECT) {
+        self.paint_chrome(hdc, client);
+        if self.thumb_mode {
+            let area = self.list_area_rect;
+            let dpi = self.dpi;
+            let palette = self.palette;
+            let font_small = self.font_small;
+            let sys_il = self.sys_imagelist;
+            let active = self.active_tab;
+            self.thumb_grid.paint(
+                hdc,
+                area,
+                dpi,
+                palette,
+                font_small,
+                &self.backend,
+                &mut self.tabs[active].results,
+                &self.thumbs,
+                &mut self.icons,
+                sys_il,
+            );
+        }
+        if self.preview.visible {
+            unsafe {
+                FillRect(hdc, &self.splitter_rect, self.brushes.chrome_bg);
+            }
+            self.preview.paint(
+                hdc,
+                self.palette,
+                self.font_bold,
+                self.font_small,
+                &self.thumbs,
+                self.dpi,
             );
         }
     }
 
-    fn update_header_sort_arrows(&self) {
-        // SAFETY: Updates ListView column header sort chevron (`HDF_SORTUP` / `HDF_SORTDOWN`).
+    fn paint_chrome(&self, hdc: HDC, client: RECT) {
         unsafe {
-            let hdr_raw = SendMessageW(self.list_hwnd, LVM_GETHEADER, None, None).0;
-            if hdr_raw == 0 {
-                return;
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let bmp = CreateCompatibleBitmap(hdc, client.right.max(1), client.bottom.max(1));
+            let old_bmp = SelectObject(mem_dc, bmp.into());
+
+            let top_rc = RECT {
+                left: 0,
+                top: 0,
+                right: client.right,
+                bottom: self.top_chrome_bottom,
+            };
+            FillRect(mem_dc, &top_rc, self.brushes.chrome_bg);
+            FillRect(mem_dc, &self.status_rect, self.brushes.chrome_bg);
+
+            // Rounded search capsule.
+            let border_color = if self.search_focused {
+                self.palette.input_focus
+            } else {
+                self.palette.input_border
+            };
+            let pen = CreatePen(PS_SOLID, if self.search_focused { 2 } else { 1 }, border_color);
+            let old_pen = SelectObject(mem_dc, pen.into());
+            let old_br = SelectObject(mem_dc, self.brushes.input_bg.into());
+            let radius = self.s(12);
+            let _ = RoundRect(
+                mem_dc,
+                self.search_capsule_rect.left,
+                self.search_capsule_rect.top,
+                self.search_capsule_rect.right,
+                self.search_capsule_rect.bottom,
+                radius,
+                radius,
+            );
+            let _ = SelectObject(mem_dc, old_br);
+            let _ = SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(pen.into());
+
+            // Vector magnifying glass icon inside search capsule.
+            let icon_pen = CreatePen(
+                PS_SOLID,
+                self.s(2).max(1),
+                if self.search_focused {
+                    self.palette.accent_fg
+                } else {
+                    self.palette.muted_fg
+                },
+            );
+            let old_ip = SelectObject(mem_dc, icon_pen.into());
+            let old_ib = SelectObject(mem_dc, self.brushes.input_bg.into());
+            let cx = self.search_capsule_rect.left + self.s(17);
+            let cy = (self.search_capsule_rect.top + self.search_capsule_rect.bottom) / 2 - self.s(1);
+            let r = self.s(5);
+            let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
+            let _ = MoveToEx(mem_dc, cx + self.s(4), cy + self.s(4), None);
+            let _ = LineTo(mem_dc, cx + self.s(8), cy + self.s(8));
+            let _ = SelectObject(mem_dc, old_ib);
+            let _ = SelectObject(mem_dc, old_ip);
+            let _ = DeleteObject(icon_pen.into());
+
+            // Clear `×` & History `▾` glyphs inside right end of search capsule.
+            SetBkMode(mem_dc, TRANSPARENT);
+            let old_f = SelectObject(mem_dc, self.font_small.into());
+            if !self.tab().raw_query.is_empty() {
+                SetTextColor(
+                    mem_dc,
+                    if self.hovered_pill == Some(PillAction::ClearSearch) {
+                        self.palette.text_fg
+                    } else {
+                        self.palette.muted_fg
+                    },
+                );
+                let mut x_txt: Vec<u16> = "×".encode_utf16().collect();
+                let mut crc = self.clear_btn_rect;
+                let _ = DrawTextW(mem_dc, &mut x_txt, &mut crc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
             }
-            let hdr = HWND(hdr_raw as *mut c_void);
-            for col in 0..4i32 {
-                let mut hdi = HDITEMW {
-                    mask: HDI_FORMAT,
-                    ..Default::default()
-                };
-                if SendMessageW(
-                    hdr,
-                    HDM_GETITEMW,
-                    Some(WPARAM(col as usize)),
-                    Some(LPARAM(&mut hdi as *mut HDITEMW as isize)),
-                )
-                .0 != 0
-                {
-                    let mut fmt = hdi.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
-                    if col == self.sort_col as i32 {
-                        fmt |= if self.sort_order == SortOrder::Asc {
-                            HDF_SORTUP.0
+            SetTextColor(
+                mem_dc,
+                if self.hovered_pill == Some(PillAction::History) {
+                    self.palette.text_fg
+                } else {
+                    self.palette.muted_fg
+                },
+            );
+            let mut h_txt: Vec<u16> = "▾".encode_utf16().collect();
+            let mut hrc = self.history_btn_rect;
+            let _ = DrawTextW(mem_dc, &mut h_txt, &mut hrc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+
+            // Tabs & Toolbar pills.
+            for pill in &self.pills {
+                if matches!(pill.action, PillAction::TabClose(_)) {
+                    let hov = self.hovered_pill == Some(pill.action);
+                    SetTextColor(
+                        mem_dc,
+                        if hov {
+                            self.palette.text_fg
                         } else {
-                            HDF_SORTDOWN.0
-                        };
-                    }
-                    hdi.fmt = HEADER_CONTROL_FORMAT_FLAGS(fmt);
-                    SendMessageW(
-                        hdr,
-                        HDM_SETITEMW,
-                        Some(WPARAM(col as usize)),
-                        Some(LPARAM(&hdi as *const HDITEMW as isize)),
+                            self.palette.muted_fg
+                        },
                     );
+                    let mut lbl: Vec<u16> = pill.label.encode_utf16().collect();
+                    let mut trc = pill.rect;
+                    let _ = DrawTextW(mem_dc, &mut lbl, &mut trc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+                    continue;
+                }
+
+                let active = self.is_pill_active(pill.action);
+                let hovered = self.hovered_pill == Some(pill.action);
+                let bg = if active {
+                    self.palette.pill_active_bg
+                } else if hovered {
+                    self.palette.pill_hover
+                } else {
+                    self.palette.pill_bg
+                };
+                let border = if active {
+                    self.palette.accent_fg
+                } else {
+                    self.palette.divider
+                };
+                let fg = if active {
+                    self.palette.pill_active_fg
+                } else if hovered {
+                    self.palette.text_fg
+                } else {
+                    self.palette.muted_fg
+                };
+
+                let br = CreateSolidBrush(bg);
+                let p = CreatePen(PS_SOLID, 1, border);
+                let op = SelectObject(mem_dc, p.into());
+                let ob = SelectObject(mem_dc, br.into());
+                let pr = self.s(10);
+                let _ = RoundRect(
+                    mem_dc,
+                    pill.rect.left,
+                    pill.rect.top,
+                    pill.rect.right,
+                    pill.rect.bottom,
+                    pr,
+                    pr,
+                );
+                let _ = SelectObject(mem_dc, ob);
+                let _ = SelectObject(mem_dc, op);
+                let _ = DeleteObject(br.into());
+                let _ = DeleteObject(p.into());
+
+                SetTextColor(mem_dc, fg);
+                let mut lbl: Vec<u16> = pill.label.encode_utf16().collect();
+                let mut trc = if matches!(pill.action, PillAction::Tab(_)) {
+                    RECT {
+                        left: pill.rect.left + self.s(8),
+                        top: pill.rect.top,
+                        right: pill.rect.right - self.s(22),
+                        bottom: pill.rect.bottom,
+                    }
+                } else {
+                    pill.rect
+                };
+                let flags = if matches!(pill.action, PillAction::Tab(_)) {
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX
+                } else {
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX
+                };
+                let _ = DrawTextW(mem_dc, &mut lbl, &mut trc, flags);
+            }
+
+            // Hairline dividers under top chrome and above status bar.
+            let div_pen = CreatePen(PS_SOLID, 1, self.palette.divider);
+            let op = SelectObject(mem_dc, div_pen.into());
+            let _ = MoveToEx(mem_dc, 0, top_rc.bottom - 1, None);
+            let _ = LineTo(mem_dc, client.right, top_rc.bottom - 1);
+            let _ = MoveToEx(mem_dc, 0, self.status_rect.top, None);
+            let _ = LineTo(mem_dc, client.right, self.status_rect.top);
+            let _ = SelectObject(mem_dc, op);
+            let _ = DeleteObject(div_pen.into());
+
+            // Bottom Fluent status bar.
+            let tab = self.tab();
+            let total_idx = self.backend.total_indexed_entries().max(tab.results.total_matches);
+            let left_str = if tab.results.total_matches == total_idx {
+                format!(
+                    "{} 个对象    ·    {:.2} ms",
+                    format_thousands(total_idx),
+                    tab.results.elapsed_us as f64 / 1000.0
+                )
+            } else {
+                format!(
+                    "{} / {} 个对象    ·    {:.2} ms",
+                    format_thousands(tab.results.total_matches),
+                    format_thousands(total_idx),
+                    tab.results.elapsed_us as f64 / 1000.0
+                )
+            };
+            SetTextColor(mem_dc, self.palette.muted_fg);
+            let mut left_rc = RECT {
+                left: self.s(14),
+                top: self.status_rect.top + 1,
+                right: client.right / 2,
+                bottom: self.status_rect.bottom,
+            };
+            let mut lw: Vec<u16> = left_str.encode_utf16().collect();
+            let _ = DrawTextW(
+                mem_dc,
+                &mut lw,
+                &mut left_rc,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+
+            let right_str = format!("{}    ·    Ctrl+Alt+F", self.backend.mode_info().label());
+            let mut rw: Vec<u16> = right_str.encode_utf16().collect();
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(mem_dc, &rw, &mut sz);
+            let mut right_rc = RECT {
+                left: (client.right - self.s(14) - sz.cx).max(client.right / 2),
+                top: self.status_rect.top + 1,
+                right: client.right - self.s(14),
+                bottom: self.status_rect.bottom,
+            };
+            let _ = DrawTextW(
+                mem_dc,
+                &mut rw,
+                &mut right_rc,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+
+            // Online status dot.
+            let dot_r = self.s(3).max(3);
+            let dot_cx = right_rc.left - self.s(10);
+            let dot_cy = (self.status_rect.top + self.status_rect.bottom) / 2;
+            let dot_br = CreateSolidBrush(self.palette.status_ok_dot);
+            let dot_pen = CreatePen(PS_SOLID, 1, self.palette.status_ok_dot);
+            let odp = SelectObject(mem_dc, dot_pen.into());
+            let odb = SelectObject(mem_dc, dot_br.into());
+            let _ = Ellipse(
+                mem_dc,
+                dot_cx - dot_r,
+                dot_cy - dot_r,
+                dot_cx + dot_r,
+                dot_cy + dot_r,
+            );
+            let _ = SelectObject(mem_dc, odb);
+            let _ = SelectObject(mem_dc, odp);
+            let _ = DeleteObject(dot_br.into());
+            let _ = DeleteObject(dot_pen.into());
+            let _ = SelectObject(mem_dc, old_f);
+
+            let _ = BitBlt(hdc, 0, 0, client.right, top_rc.bottom, Some(mem_dc), 0, 0, SRCCOPY);
+            let _ = BitBlt(
+                hdc,
+                0,
+                self.status_rect.top,
+                client.right,
+                self.status_rect.bottom - self.status_rect.top,
+                Some(mem_dc),
+                0,
+                self.status_rect.top,
+                SRCCOPY,
+            );
+
+            let _ = SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
+        }
+    }
+
+    fn draw_list_row(&mut self, dis: &DRAWITEMSTRUCT) {
+        let row_idx = dis.itemID as usize;
+        let rc = dis.rcItem;
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+
+        let active = self.active_tab;
+        let Some(row) = self.backend.get_row(&mut self.tabs[active].results, row_idx) else {
+            return;
+        };
+        let icon_idx = self.icons.icon_for(&row.name, row.is_dir);
+        let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+
+        self.ensure_row_buffer(dis.hDC, w, h);
+        let mem = self.row_mem_dc;
+        let local_rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+
+        unsafe {
+            let bg_color = if selected {
+                self.palette.row_selected
+            } else if row_idx.is_multiple_of(2) {
+                self.palette.surface_bg
+            } else {
+                self.palette.row_alt
+            };
+            let bg_brush = CreateSolidBrush(bg_color);
+            FillRect(mem, &local_rc, bg_brush);
+            let _ = DeleteObject(bg_brush.into());
+
+            if selected {
+                let bar_w = self.s(3).max(3);
+                let bar_pad = self.s(4);
+                let bar_rc = RECT {
+                    left: self.s(2),
+                    top: bar_pad,
+                    right: self.s(2) + bar_w,
+                    bottom: h - bar_pad,
+                };
+                let bar_br = CreateSolidBrush(self.palette.accent_fg);
+                FillRect(mem, &bar_rc, bar_br);
+                let _ = DeleteObject(bar_br.into());
+            }
+
+            SetBkMode(mem, TRANSPARENT);
+            let mut x = 0i32;
+
+            for (col_idx, &col_kind) in self.visible_columns.iter().enumerate() {
+                let cw = SendMessageW(
+                    self.list_hwnd,
+                    LVM_GETCOLUMNWIDTH,
+                    Some(WPARAM(col_idx)),
+                    None,
+                )
+                .0 as i32;
+                let col_right = x + cw;
+
+                match col_kind {
+                    SortColumn::Name => {
+                        if !self.sys_imagelist.is_invalid() && icon_idx >= 0 {
+                            let icon_y = (h - 16) / 2;
+                            let _ = ImageList_Draw(
+                                self.sys_imagelist,
+                                icon_idx,
+                                mem,
+                                x + self.s(12),
+                                icon_y,
+                                ILD_TRANSPARENT,
+                            );
+                        }
+                        let text_rc = RECT {
+                            left: x + self.s(34),
+                            top: 0,
+                            right: (col_right - self.s(8)).max(x + self.s(34)),
+                            bottom: h,
+                        };
+                        draw_highlighted_name(
+                            mem,
+                            &row.name,
+                            &self.tabs[active].results.highlight_terms,
+                            text_rc,
+                            self.font_main,
+                            self.font_bold,
+                            self.palette.text_fg,
+                            self.palette.match_fg,
+                        );
+                    }
+                    SortColumn::Path => {
+                        draw_muted_cell(
+                            mem,
+                            self.font_small,
+                            self.palette.muted_fg,
+                            &row.parent_path,
+                            x + self.s(10),
+                            col_right - self.s(10),
+                            h,
+                            DT_LEFT | DT_PATH_ELLIPSIS,
+                        );
+                    }
+                    SortColumn::Size => {
+                        if !row.is_dir || row.size > 0 {
+                            let txt = format_size(row.size);
+                            draw_muted_cell(
+                                mem,
+                                self.font_small,
+                                self.palette.muted_fg,
+                                &txt,
+                                x + self.s(6),
+                                col_right - self.s(12),
+                                h,
+                                DT_RIGHT | DT_END_ELLIPSIS,
+                            );
+                        }
+                    }
+                    SortColumn::DateModified => {
+                        let txt = format_filetime(row.mtime, 8 * 3600);
+                        draw_muted_cell(
+                            mem,
+                            self.font_small,
+                            self.palette.muted_fg,
+                            &txt,
+                            x + self.s(10),
+                            col_right - self.s(10),
+                            h,
+                            DT_LEFT | DT_END_ELLIPSIS,
+                        );
+                    }
+                    SortColumn::DateCreated => {
+                        let txt = format_filetime(row.ctime, 8 * 3600);
+                        draw_muted_cell(
+                            mem,
+                            self.font_small,
+                            self.palette.muted_fg,
+                            &txt,
+                            x + self.s(10),
+                            col_right - self.s(10),
+                            h,
+                            DT_LEFT | DT_END_ELLIPSIS,
+                        );
+                    }
+                    SortColumn::Extension => {
+                        draw_muted_cell(
+                            mem,
+                            self.font_small,
+                            self.palette.muted_fg,
+                            &row.extension,
+                            x + self.s(10),
+                            col_right - self.s(10),
+                            h,
+                            DT_LEFT | DT_END_ELLIPSIS,
+                        );
+                    }
+                    SortColumn::Attributes => {
+                        let txt = format_attributes(row.file_attributes);
+                        draw_muted_cell(
+                            mem,
+                            self.font_small,
+                            self.palette.muted_fg,
+                            &txt,
+                            x + self.s(10),
+                            col_right - self.s(10),
+                            h,
+                            DT_LEFT | DT_END_ELLIPSIS,
+                        );
+                    }
+                }
+                x = col_right;
+            }
+
+            let _ = BitBlt(dis.hDC, rc.left, rc.top, w, h, Some(mem), 0, 0, SRCCOPY);
+        }
+    }
+
+    fn draw_header_custom(&self, nmcd: &NMCUSTOMDRAW) -> LRESULT {
+        let hdc = nmcd.hdc;
+        let col_count = self.visible_columns.len();
+        unsafe {
+            if nmcd.dwDrawStage == CDDS_PREPAINT {
+                let mut hdr_rc = RECT::default();
+                let _ = GetClientRect(self.header_hwnd, &mut hdr_rc);
+                let bg_br = CreateSolidBrush(self.palette.header_bg);
+                FillRect(hdc, &hdr_rc, bg_br);
+                let _ = DeleteObject(bg_br.into());
+                let div_pen = CreatePen(PS_SOLID, 1, self.palette.divider);
+                let op = SelectObject(hdc, div_pen.into());
+                let _ = MoveToEx(hdc, 0, hdr_rc.bottom - 1, None);
+                let _ = LineTo(hdc, hdr_rc.right, hdr_rc.bottom - 1);
+                let _ = SelectObject(hdc, op);
+                let _ = DeleteObject(div_pen.into());
+                return LRESULT((CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize);
+            }
+
+            if nmcd.dwDrawStage == CDDS_POSTPAINT {
+                let mut hdr_rc = RECT::default();
+                let _ = GetClientRect(self.header_hwnd, &mut hdr_rc);
+                let total_cols_w: i32 = (0..col_count)
+                    .map(|c| {
+                        SendMessageW(self.list_hwnd, LVM_GETCOLUMNWIDTH, Some(WPARAM(c)), None).0
+                            as i32
+                    })
+                    .sum();
+                if total_cols_w < hdr_rc.right {
+                    let tail = RECT {
+                        left: total_cols_w,
+                        top: hdr_rc.top,
+                        right: hdr_rc.right,
+                        bottom: hdr_rc.bottom,
+                    };
+                    let bg_br = CreateSolidBrush(self.palette.header_bg);
+                    FillRect(hdc, &tail, bg_br);
+                    let _ = DeleteObject(bg_br.into());
+                    let div_pen = CreatePen(PS_SOLID, 1, self.palette.divider);
+                    let op = SelectObject(hdc, div_pen.into());
+                    let _ = MoveToEx(hdc, tail.left, tail.bottom - 1, None);
+                    let _ = LineTo(hdc, tail.right, tail.bottom - 1);
+                    let _ = SelectObject(hdc, op);
+                    let _ = DeleteObject(div_pen.into());
+                }
+                return LRESULT(0);
+            }
+
+            if nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
+                let col_idx = nmcd.dwItemSpec;
+                let rc = nmcd.rc;
+                let mut hdr_rc = RECT::default();
+                let _ = GetClientRect(self.header_hwnd, &mut hdr_rc);
+                let is_last = col_idx + 1 >= col_count;
+                let fill_rc = if is_last {
+                    RECT {
+                        right: hdr_rc.right.max(rc.right),
+                        ..rc
+                    }
+                } else {
+                    rc
+                };
+                let bg_br = CreateSolidBrush(self.palette.header_bg);
+                FillRect(hdc, &fill_rc, bg_br);
+                let _ = DeleteObject(bg_br.into());
+
+                let div_pen = CreatePen(PS_SOLID, 1, self.palette.divider);
+                let op = SelectObject(hdc, div_pen.into());
+                let _ = MoveToEx(hdc, fill_rc.left, fill_rc.bottom - 1, None);
+                let _ = LineTo(hdc, fill_rc.right, fill_rc.bottom - 1);
+                if !is_last {
+                    let _ = MoveToEx(hdc, rc.right - 1, rc.top + self.s(6), None);
+                    let _ = LineTo(hdc, rc.right - 1, rc.bottom - self.s(6));
+                }
+                let _ = SelectObject(hdc, op);
+                let _ = DeleteObject(div_pen.into());
+
+                let col_kind = self
+                    .visible_columns
+                    .get(col_idx)
+                    .copied()
+                    .unwrap_or(SortColumn::Name);
+                let (base_title, _, _) = col_spec(col_kind);
+                let tab = self.tab();
+                let is_sorted = col_kind == tab.sort_col;
+                let label = if is_sorted {
+                    let arrow = if tab.sort_order == SortOrder::Asc {
+                        "▲"
+                    } else {
+                        "▼"
+                    };
+                    format!("{base_title}  {arrow}")
+                } else {
+                    base_title.to_string()
+                };
+
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(
+                    hdc,
+                    if is_sorted {
+                        self.palette.accent_fg
+                    } else {
+                        self.palette.muted_fg
+                    },
+                );
+                let old_f = SelectObject(hdc, self.font_small.into());
+                let mut text_rc = RECT {
+                    left: rc.left + self.s(12),
+                    top: rc.top,
+                    right: (rc.right - self.s(12)).max(rc.left + self.s(12)),
+                    bottom: rc.bottom - 1,
+                };
+                let align = if col_kind == SortColumn::Size {
+                    DT_RIGHT
+                } else {
+                    DT_LEFT
+                };
+                let mut w_lbl: Vec<u16> = label.encode_utf16().collect();
+                let _ = DrawTextW(
+                    hdc,
+                    &mut w_lbl,
+                    &mut text_rc,
+                    align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+                let _ = SelectObject(hdc, old_f);
+                return LRESULT(CDRF_SKIPDEFAULT as isize);
+            }
+        }
+        LRESULT(0)
+    }
+
+    fn hit_test_pill(&self, x: i32, y: i32) -> Option<PillAction> {
+        if !self.tab().raw_query.is_empty() && pt_in_rect(&self.clear_btn_rect, x, y) {
+            return Some(PillAction::ClearSearch);
+        }
+        if pt_in_rect(&self.history_btn_rect, x, y) {
+            return Some(PillAction::History);
+        }
+        // Check TabClose buttons before Tab background rects!
+        for p in &self.pills {
+            if matches!(p.action, PillAction::TabClose(_)) && pt_in_rect(&p.rect, x, y) {
+                return Some(p.action);
+            }
+        }
+        for p in &self.pills {
+            if !matches!(p.action, PillAction::TabClose(_)) && pt_in_rect(&p.rect, x, y) {
+                return Some(p.action);
+            }
+        }
+        None
+    }
+
+    fn handle_pill_click(&mut self, action: PillAction) {
+        match action {
+            PillAction::ClearSearch => {
+                self.set_query_text("");
+                unsafe {
+                    let _ = SetFocus(Some(self.edit_hwnd));
                 }
             }
+            PillAction::History => self.show_history_menu(),
+            PillAction::Filter => self.show_filter_menu(),
+            PillAction::Pinyin => {
+                self.pinyin_enabled = !self.pinyin_enabled;
+                self.config.pinyin_enabled = self.pinyin_enabled;
+                self.invalidate_chrome();
+                self.trigger_search();
+            }
+            PillAction::Dupes => {
+                let next = match self.tab().dupe_mode {
+                    DupeMode::None => DupeMode::Name,
+                    DupeMode::Name => DupeMode::Size,
+                    DupeMode::Size => DupeMode::DateModified,
+                    DupeMode::DateModified => DupeMode::None,
+                };
+                self.tab_mut().dupe_mode = next;
+                self.update_layout();
+                self.trigger_search();
+            }
+            PillAction::ViewMode => self.toggle_thumb_mode(),
+            PillAction::Preview => self.toggle_preview_pane(),
+            PillAction::Menu => self.show_overflow_menu(),
+            PillAction::Tab(i) => self.switch_tab(i),
+            PillAction::TabClose(i) => self.close_tab(i),
+            PillAction::TabNew => self.new_tab(),
+        }
+    }
+
+    fn new_tab(&mut self) {
+        self.tabs.push(SearchTab::default());
+        self.active_tab = self.tabs.len() - 1;
+        self.set_query_text_silent("");
+        self.thumb_grid.scroll_y = 0;
+        self.thumb_grid.selected_idx = None;
+        self.update_layout();
+        self.trigger_search();
+        unsafe {
+            let _ = SetFocus(Some(self.edit_hwnd));
+        }
+    }
+
+    fn switch_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || idx == self.active_tab {
+            return;
+        }
+        self.active_tab = idx;
+        let q = self.tab().raw_query.clone();
+        self.set_query_text_silent(&q);
+        self.thumb_grid.scroll_y = 0;
+        self.thumb_grid.selected_idx = None;
+        self.sync_listview_count();
+        self.update_layout();
+        self.trigger_search();
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        let q = self.tab().raw_query.clone();
+        self.set_query_text_silent(&q);
+        self.sync_listview_count();
+        self.update_layout();
+        self.trigger_search();
+    }
+
+    fn toggle_preview_pane(&mut self) {
+        self.preview.visible = !self.preview.visible;
+        self.config.show_preview = self.preview.visible;
+        if !self.preview.visible {
+            self.preview.unload_handler();
+        }
+        self.update_layout();
+        if self.preview.visible {
+            let row = self.first_selected_row();
+            self.preview.set_row(self.hwnd, row);
+        }
+        let _ = self.config.save_default();
+    }
+
+    fn toggle_thumb_mode(&mut self) {
+        self.thumb_mode = !self.thumb_mode;
+        self.thumb_grid.scroll_y = 0;
+        self.update_layout();
+        self.invalidate_content();
+    }
+
+    fn show_filter_menu(&self) {
+        unsafe {
+            let Ok(popup) = CreatePopupMenu() else {
+                return;
+            };
+            let cur = self.tab().filter;
+            for f in BuiltInFilter::ALL {
+                let flag = if f == cur { MF_CHECKED } else { MF_UNCHECKED };
+                let lbl = to_wide_null(f.label_zh());
+                let _ = AppendMenuW(
+                    popup,
+                    MF_STRING | flag,
+                    IDM_FILTER_BASE + f as usize,
+                    PCWSTR(lbl.as_ptr()),
+                );
+            }
+            let anchor = self
+                .pills
+                .iter()
+                .find(|p| p.action == PillAction::Filter)
+                .map(|p| POINT {
+                    x: p.rect.left,
+                    y: p.rect.bottom + 4,
+                })
+                .unwrap_or(POINT { x: 400, y: 48 });
+            let mut pt = anchor;
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = TrackPopupMenu(
+                popup,
+                TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(popup);
+        }
+    }
+
+    fn show_history_menu(&self) {
+        unsafe {
+            let Ok(popup) = CreatePopupMenu() else {
+                return;
+            };
+            if self.config.search_history.is_empty() {
+                let _ = AppendMenuW(popup, MF_STRING, 0, w!("（暂无搜索历史）"));
+            } else {
+                for (i, item) in self.config.search_history.iter().take(20).enumerate() {
+                    let w = to_wide_null(item);
+                    let _ = AppendMenuW(popup, MF_STRING, IDM_HISTORY_BASE + i, PCWSTR(w.as_ptr()));
+                }
+            }
+            let mut pt = POINT {
+                x: self.search_capsule_rect.right,
+                y: self.search_capsule_rect.bottom + 4,
+            };
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = TrackPopupMenu(
+                popup,
+                TPM_RIGHTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(popup);
+        }
+    }
+
+    fn show_column_menu(&self) {
+        unsafe {
+            let Ok(popup) = CreatePopupMenu() else {
+                return;
+            };
+            let f_ext = if (self.config.extra_columns_mask & 1) != 0 { MF_CHECKED } else { MF_UNCHECKED };
+            let f_dc = if (self.config.extra_columns_mask & 2) != 0 { MF_CHECKED } else { MF_UNCHECKED };
+            let f_at = if (self.config.extra_columns_mask & 4) != 0 { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(popup, MF_STRING | f_ext, IDM_COL_EXT, w!("扩展名 (Extension)"));
+            let _ = AppendMenuW(popup, MF_STRING | f_dc, IDM_COL_CREATED, w!("创建时间 (Date Created)"));
+            let _ = AppendMenuW(popup, MF_STRING | f_at, IDM_COL_ATTRS, w!("属性 (Attributes)"));
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = TrackPopupMenu(
+                popup,
+                TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(popup);
+        }
+    }
+
+    fn show_overflow_menu(&self) {
+        unsafe {
+            let Ok(popup) = CreatePopupMenu() else {
+                return;
+            };
+            let _ = AppendMenuW(popup, MF_STRING, IDM_TAB_NEW, w!("新建搜索标签页\tCtrl+T"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_SEARCH_ADV, w!("高级搜索构造器...\tCtrl+Shift+F"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_SEARCH_BOOKMARKS, w!("书签管理...\tCtrl+B"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_SEARCH_ADD_BM, w!("将当前搜索加入书签\tCtrl+Shift+D"));
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_OPEN, w!("打开选中项\tEnter"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_REVEAL, w!("打开所在文件夹\tCtrl+Enter"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_RENAME, w!("重命名 / 批量正则重命名...\tF2"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_CUT_FILE, w!("剪切文件\tCtrl+X"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_COPY_FILE, w!("复制文件\tCtrl+C"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_COPY_PATH, w!("复制完整路径\tCtrl+Shift+C"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_DELETE, w!("删除到回收站\tDel"));
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_EXPORT, w!("导出结果 (.efu / .csv / .txt)...\tCtrl+S"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_LOAD_EFU, w!("导入离线 .efu 文件列表..."));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_RESCAN, w!("强制重新扫描索引\tF5"));
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let prev_f = if self.preview.visible { MF_CHECKED } else { MF_UNCHECKED };
+            let th_f = if self.thumb_mode { MF_CHECKED } else { MF_UNCHECKED };
+            let dk_f = if self.palette.dark { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(popup, MF_STRING | prev_f, IDM_VIEW_PREVIEW, w!("右侧预览窗格\tAlt+P"));
+            let _ = AppendMenuW(popup, MF_STRING | th_f, IDM_VIEW_THUMBS, w!("缩略图网格视图\tCtrl+Shift+2"));
+            let _ = AppendMenuW(popup, MF_STRING | dk_f, IDM_VIEW_DARK, w!("暗黑模式\tCtrl+D"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_VIEW_OPTIONS, w!("选项与索引设置...\tCtrl+P"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_VIEW_STATS, w!("索引与内存统计..."));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_SVC_WEB, w!("打开网页检索 (127.0.0.1:8080)"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_SEARCH_HELP, w!("完整搜索语法速查..."));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_SVC_ELEVATE, w!("以管理员身份重启"));
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_EXIT, w!("退出程序"));
+
+            let mut pt = self
+                .pills
+                .iter()
+                .find(|p| p.action == PillAction::Menu)
+                .map(|p| POINT {
+                    x: p.rect.right,
+                    y: p.rect.bottom + 4,
+                })
+                .unwrap_or(POINT { x: 900, y: 48 });
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = TrackPopupMenu(
+                popup,
+                TPM_RIGHTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(popup);
         }
     }
 
     fn selected_indices(&self) -> Vec<usize> {
+        if self.thumb_mode {
+            return self.thumb_grid.selected_idx.into_iter().collect();
+        }
         let mut out = Vec::new();
         let mut idx: isize = -1;
-        // SAFETY: Iterates selected rows in virtual ListView via `LVM_GETNEXTITEM`.
         unsafe {
             loop {
                 let next = SendMessageW(
@@ -314,87 +1636,344 @@ impl AppState {
 
     fn selected_paths(&mut self) -> Vec<String> {
         let indices = self.selected_indices();
+        let active = self.active_tab;
         let mut paths = Vec::with_capacity(indices.len());
         for idx in indices {
-            if let Some(row) = self.backend.get_row(&mut self.results, idx) {
+            if let Some(row) = self.backend.get_row(&mut self.tabs[active].results, idx) {
                 paths.push(row.full_path);
             }
         }
         paths
     }
 
-    fn first_selected_path(&mut self) -> Option<String> {
+    fn first_selected_row(&mut self) -> Option<SearchRow> {
         let idx = *self.selected_indices().first()?;
-        self.backend
-            .get_row(&mut self.results, idx)
-            .map(|r| r.full_path)
+        let active = self.active_tab;
+        self.backend.get_row(&mut self.tabs[active].results, idx)
+    }
+
+    fn first_selected_path(&mut self) -> Option<String> {
+        self.first_selected_row().map(|r| r.full_path)
+    }
+
+    fn sync_listview_count(&self) {
+        let count = self.tab().results.total_matches;
+        unsafe {
+            SendMessageW(
+                self.list_hwnd,
+                LVM_SETITEMCOUNT,
+                Some(WPARAM(count)),
+                Some(LPARAM((LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize)),
+            );
+            let _ = InvalidateRect(Some(self.list_hwnd), None, false);
+        }
     }
 
     fn toggle_sort(&mut self, col: SortColumn) {
-        if self.sort_col == col {
-            self.sort_order = match self.sort_order {
+        let t = self.tab_mut();
+        if t.sort_col == col {
+            t.sort_order = match t.sort_order {
                 SortOrder::Asc => SortOrder::Desc,
                 SortOrder::Desc => SortOrder::Asc,
             };
         } else {
-            self.sort_col = col;
-            self.sort_order = match col {
-                SortColumn::Size | SortColumn::DateModified => SortOrder::Desc,
+            t.sort_col = col;
+            t.sort_order = match col {
+                SortColumn::Size | SortColumn::DateModified | SortColumn::DateCreated => {
+                    SortOrder::Desc
+                }
                 _ => SortOrder::Asc,
             };
         }
-        self.update_header_sort_arrows();
+        unsafe {
+            if !self.header_hwnd.is_invalid() {
+                let _ = InvalidateRect(Some(self.header_hwnd), None, false);
+            }
+        }
         self.trigger_search();
     }
 
-    fn recreate_font(&mut self) {
-        // SAFETY: Replaces owned GDI font scaled cleanly for current monitor DPI.
-        unsafe {
-            if !self.font.is_invalid() {
-                let _ = DeleteObject(self.font.into());
+    fn do_delete_selected(&mut self, permanent: bool) {
+        let paths = self.selected_paths();
+        if !paths.is_empty() && delete_paths(self.hwnd, &paths, permanent) {
+            self.trigger_search();
+        }
+    }
+
+    fn do_rename_selected(&mut self) {
+        let paths = self.selected_paths();
+        if !paths.is_empty() && show_rename_dialog(self.hwnd, &paths, self.palette) > 0 {
+            self.trigger_search();
+        }
+    }
+
+    fn do_export_results(&mut self) {
+        let params = self.current_query_params();
+        let rows = self.backend.fetch_rows_for_export(&params, 50_000);
+        match export_results_dialog(self.hwnd, &rows) {
+            Ok(Some(path)) => {
+                show_info_box(
+                    self.hwnd,
+                    "导出完成",
+                    &format!("已成功导出 {} 条结果至：\n{}", rows.len(), path.display()),
+                );
             }
-            let height = -self.scale(15);
-            self.font = CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                FONT_OUTPUT_PRECISION(0),
-                FONT_CLIP_PRECISION(0),
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
-            let wp = Some(WPARAM(self.font.0 as usize));
-            let lp = Some(LPARAM(1));
-            SendMessageW(self.edit_hwnd, WM_SETFONT, wp, lp);
-            SendMessageW(self.list_hwnd, WM_SETFONT, wp, lp);
-            SendMessageW(self.status_hwnd, WM_SETFONT, wp, lp);
+            Ok(None) => {}
+            Err(err) => show_info_box(self.hwnd, "导出失败", &err),
+        }
+    }
+
+    fn open_options(&mut self) {
+        let saved = show_options_dialog(self.hwnd, &mut self.config, &self.backend, self.palette);
+        if saved {
+            self.pinyin_enabled = self.config.pinyin_enabled;
+            let want_dark = self.config.dark_mode.unwrap_or_else(detect_system_dark_mode);
+            if want_dark != self.palette.dark {
+                self.apply_theme(want_dark);
+            }
+            self.rebuild_visible_columns();
+            self.invalidate_chrome();
+            self.trigger_search();
+        }
+    }
+
+    fn open_bookmarks(&mut self) {
+        let cur_q = self.tab().raw_query.clone();
+        let cur_f = self.tab().filter;
+        let cur_sc = self.tab().sort_col;
+        let cur_so = self.tab().sort_order;
+        if let Some(bm) = show_bookmarks_dialog(
+            self.hwnd,
+            &mut self.config,
+            &cur_q,
+            cur_f,
+            cur_sc,
+            cur_so,
+            self.palette,
+        ) {
+            {
+                let t = self.tab_mut();
+                t.filter = BuiltInFilter::from_u8(bm.filter_id);
+                t.sort_col = SortColumn::from_u8(bm.sort_col);
+                t.sort_order = if bm.sort_desc {
+                    SortOrder::Desc
+                } else {
+                    SortOrder::Asc
+                };
+                t.raw_query = bm.query.clone();
+            }
+            self.set_query_text_silent(&bm.query);
+            self.update_layout();
+            self.trigger_search();
+        }
+    }
+
+    fn open_advanced_search(&mut self) {
+        if let Some(q) = show_advanced_search_dialog(self.hwnd, self.palette) {
+            self.set_query_text(&q);
         }
     }
 }
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        self.poller_stop.store(true, Ordering::SeqCst);
+        let _ = self.config.save_default();
+        self.preview.unload_handler();
+        self.thumbs.shutdown();
         self.backend.shutdown();
-        // SAFETY: Releases owned font, global hotkey, and tray icon.
         unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TOGGLE_ID);
             remove_tray_icon(self.hwnd);
-            if !self.font.is_invalid() {
-                let _ = DeleteObject(self.font.into());
+            for f in [self.font_main, self.font_bold, self.font_small] {
+                if !f.is_invalid() {
+                    let _ = DeleteObject(f.into());
+                }
+            }
+            if !self.row_mem_bmp.is_invalid() {
+                let _ = DeleteObject(self.row_mem_bmp.into());
+            }
+            if !self.row_mem_dc.is_invalid() {
+                let _ = DeleteDC(self.row_mem_dc);
+            }
+            if !self.app_icon.is_invalid() {
+                let _ = DestroyIcon(self.app_icon);
             }
         }
     }
 }
 
+fn col_spec(col: SortColumn) -> (&'static str, i32, LVCOLUMNW_FORMAT) {
+    match col {
+        SortColumn::Name => ("名称", 300, LVCFMT_LEFT),
+        SortColumn::Path => ("路径", 480, LVCFMT_LEFT),
+        SortColumn::Size => ("大小", 105, LVCFMT_RIGHT),
+        SortColumn::DateModified => ("修改时间", 155, LVCFMT_LEFT),
+        SortColumn::DateCreated => ("创建时间", 155, LVCFMT_LEFT),
+        SortColumn::Extension => ("扩展名", 84, LVCFMT_LEFT),
+        SortColumn::Attributes => ("属性", 76, LVCFMT_LEFT),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_muted_cell(
+    hdc: HDC,
+    font: HFONT,
+    color: COLORREF,
+    text: &str,
+    left: i32,
+    right: i32,
+    h: i32,
+    align_flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    unsafe {
+        let old_f = SelectObject(hdc, font.into());
+        SetTextColor(hdc, color);
+        let mut rc = RECT {
+            left,
+            top: 0,
+            right: right.max(left),
+            bottom: h,
+        };
+        let mut w: Vec<u16> = text.encode_utf16().collect();
+        let _ = DrawTextW(
+            hdc,
+            &mut w,
+            &mut rc,
+            align_flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        let _ = SelectObject(hdc, old_f);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_highlighted_name(
+    hdc: HDC,
+    name: &str,
+    terms: &[String],
+    mut rc: RECT,
+    font_regular: HFONT,
+    font_bold: HFONT,
+    normal_fg: COLORREF,
+    highlight_fg: COLORREF,
+) {
+    let match_span = if !terms.is_empty() {
+        let lower = name.to_lowercase();
+        let mut best: Option<(usize, usize)> = None;
+        for term in terms {
+            if !term.is_empty()
+                && let Some(pos) = lower.find(term.as_str())
+                && pos < name.len()
+                && name.is_char_boundary(pos)
+                && pos + term.len() <= name.len()
+                && name.is_char_boundary(pos + term.len())
+            {
+                best = match best {
+                    None => Some((pos, pos + term.len())),
+                    Some((bp, _)) if pos < bp => Some((pos, pos + term.len())),
+                    other => other,
+                };
+            }
+        }
+        best
+    } else {
+        None
+    };
+
+    unsafe {
+        let old_f = SelectObject(hdc, font_regular.into());
+        let Some((start, end)) = match_span else {
+            SetTextColor(hdc, normal_fg);
+            let mut w: Vec<u16> = name.encode_utf16().collect();
+            let _ = DrawTextW(
+                hdc,
+                &mut w,
+                &mut rc,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let _ = SelectObject(hdc, old_f);
+            return;
+        };
+
+        let segs = [
+            (&name[..start], false),
+            (&name[start..end], true),
+            (&name[end..], false),
+        ];
+        let mut cur_x = rc.left;
+        for (idx, (part, is_hi)) in segs.iter().enumerate() {
+            if part.is_empty() || cur_x >= rc.right {
+                continue;
+            }
+            let _ = SelectObject(
+                hdc,
+                if *is_hi {
+                    font_bold.into()
+                } else {
+                    font_regular.into()
+                },
+            );
+            SetTextColor(hdc, if *is_hi { highlight_fg } else { normal_fg });
+            let mut w: Vec<u16> = part.encode_utf16().collect();
+            let mut seg_rc = RECT {
+                left: cur_x,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            let flags = if idx == 2 {
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX
+            } else {
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX
+            };
+            let _ = DrawTextW(hdc, &mut w, &mut seg_rc, flags);
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(hdc, &w, &mut sz);
+            cur_x += sz.cx;
+        }
+        let _ = SelectObject(hdc, old_f);
+    }
+}
+
+unsafe fn make_font(height: i32, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    }
+}
+
+#[inline]
+fn pt_in_rect(rc: &RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
 fn main() {
-    // SAFETY: Initializes OLE (needed for Shell Drag & Drop + IContextMenu) and Common Controls v6.
     unsafe {
         let _ = OleInitialize(None);
         let icc = INITCOMMONCONTROLSEX {
@@ -404,34 +1983,51 @@ fn main() {
         let _ = InitCommonControlsEx(&icc);
 
         let hinstance = GetModuleHandleW(None).unwrap();
-        let class_name = w!("RustEverythingMainWindow");
+        let custom_icon = create_app_icon()
+            .unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+
+        let class_name = w!("RustEverythingFluentWindow");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: windows::Win32::UI::WindowsAndMessaging::CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: custom_icon,
+            hIconSm: custom_icon,
             lpszClassName: class_name,
             ..Default::default()
         };
         RegisterClassExW(&wc);
 
-        let menu = build_main_menu();
         let hwnd = CreateWindowExW(
             Default::default(),
             class_name,
-            w!("rust-everything — 极速本地文件搜索"),
+            w!("rust-everything"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1160,
-            720,
+            1220,
+            760,
             None,
-            Some(menu),
+            None,
             Some(hinstance.into()),
-            Some(menu.0),
+            Some(custom_icon.0),
         )
         .expect("CreateWindowExW failed");
+
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(custom_icon.0 as isize)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(custom_icon.0 as isize)),
+        );
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
@@ -448,10 +2044,8 @@ fn main() {
     }
 }
 
-/// Intercepts common Everything keyboard shortcuts across Search Edit and ListView.
 unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
-    if msg.message != WM_KEYDOWN {
+    if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
         return false;
     }
     let ptr = unsafe { GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) } as *mut AppState;
@@ -462,20 +2056,82 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
     let vk = msg.wParam.0 as u16;
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
 
-    if ctrl && (vk == VK_F.0 || vk == VK_L.0) {
-        unsafe {
-            let _ = SetFocus(Some(state.edit_hwnd));
-            // Select all text in search edit.
-            SendMessageW(state.edit_hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+    // Alt+P -> toggle Preview Pane; Alt+Down -> Search History popup.
+    if alt && !ctrl {
+        if vk == VK_P.0 {
+            state.toggle_preview_pane();
+            return true;
         }
-        return true;
+        if vk == VK_DOWN.0 {
+            state.show_history_menu();
+            return true;
+        }
     }
-    if ctrl && vk == VK_D.0 {
-        let next = !state.palette.dark;
-        state.apply_theme(next);
-        return true;
+
+    // Global Ctrl shortcuts
+    if ctrl && !alt {
+        if shift && vk == VK_F.0 {
+            state.open_advanced_search();
+            return true;
+        }
+        if shift && vk == VK_D.0 {
+            let name = state.tab().title();
+            let bm = index_engine::Bookmark {
+                name,
+                query: state.tab().raw_query.clone(),
+                filter_id: state.tab().filter as u8,
+                sort_col: state.tab().sort_col as u8,
+                sort_desc: state.tab().sort_order == SortOrder::Desc,
+            };
+            state.config.bookmarks.push(bm);
+            let _ = state.config.save_default();
+            return true;
+        }
+        if shift && (vk == b'2' as u16 || vk == b'6' as u16) {
+            state.toggle_thumb_mode();
+            return true;
+        }
+        if vk == VK_F.0 || vk == VK_L.0 {
+            unsafe {
+                let _ = SetFocus(Some(state.edit_hwnd));
+                SendMessageW(state.edit_hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            return true;
+        }
+        if vk == VK_T.0 {
+            state.new_tab();
+            return true;
+        }
+        if vk == VK_W.0 && state.tabs.len() > 1 {
+            state.close_tab(state.active_tab);
+            return true;
+        }
+        if vk == VK_TAB.0 && state.tabs.len() > 1 {
+            let next = (state.active_tab + 1) % state.tabs.len();
+            state.switch_tab(next);
+            return true;
+        }
+        if vk == VK_P.0 {
+            state.open_options();
+            return true;
+        }
+        if vk == VK_B.0 {
+            state.open_bookmarks();
+            return true;
+        }
+        if vk == VK_S.0 {
+            state.do_export_results();
+            return true;
+        }
+        if vk == VK_D.0 {
+            let next = !state.palette.dark;
+            state.apply_theme(next);
+            return true;
+        }
     }
+
     if vk == VK_F5.0 {
         state.backend.request_rescan();
         return true;
@@ -483,14 +2139,24 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
 
     if msg.hwnd == state.edit_hwnd {
         if vk == VK_DOWN.0 {
-            unsafe {
-                let _ = SetFocus(Some(state.list_hwnd));
-                select_row(state.list_hwnd, 0);
+            if state.thumb_mode {
+                state.thumb_grid.selected_idx = Some(0);
+                state.invalidate_content();
+                unsafe {
+                    let _ = SetFocus(Some(main_hwnd));
+                }
+            } else {
+                unsafe {
+                    let _ = SetFocus(Some(state.list_hwnd));
+                    select_row(state.list_hwnd, 0);
+                }
             }
             return true;
         }
         if vk == VK_RETURN.0 {
-            if let Some(row) = state.backend.get_row(&mut state.results, 0) {
+            state.record_history_if_needed();
+            let active = state.active_tab;
+            if let Some(row) = state.backend.get_row(&mut state.tabs[active].results, 0) {
                 if ctrl {
                     reveal_in_explorer(&row.full_path);
                 } else {
@@ -500,20 +2166,28 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
             return true;
         }
         if vk == VK_ESCAPE.0 {
-            if !state.current_query_text().is_empty() {
+            if !state.tab().raw_query.is_empty() {
                 state.set_query_text("");
-            } else {
+            } else if state.config.minimize_to_tray {
                 unsafe {
                     let _ = ShowWindow(main_hwnd, SW_HIDE);
                 }
             }
             return true;
         }
-    } else if msg.hwnd == state.list_hwnd {
+    } else if msg.hwnd == state.list_hwnd || (state.thumb_mode && msg.hwnd == main_hwnd) {
         if vk == VK_ESCAPE.0 {
             unsafe {
                 let _ = SetFocus(Some(state.edit_hwnd));
             }
+            return true;
+        }
+        if vk == VK_DELETE.0 {
+            state.do_delete_selected(shift);
+            return true;
+        }
+        if vk == VK_F2.0 {
+            state.do_rename_selected();
             return true;
         }
         if ctrl && shift && vk == VK_C.0 {
@@ -530,11 +2204,47 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
             }
             return true;
         }
+        if ctrl && vk == VK_X.0 {
+            let paths = state.selected_paths();
+            if !paths.is_empty() {
+                cut_files_to_clipboard(main_hwnd, &paths);
+            }
+            return true;
+        }
         if ctrl && vk == VK_RETURN.0 {
             if let Some(p) = state.first_selected_path() {
                 reveal_in_explorer(&p);
             }
             return true;
+        }
+        if state.thumb_mode {
+            let total = state.tab().results.total_matches;
+            if total > 0 {
+                let cols = state
+                    .thumb_grid
+                    .cols_for_width(state.list_area_rect.right - state.list_area_rect.left, state.dpi);
+                let cur = state.thumb_grid.selected_idx.unwrap_or(0);
+                let next_opt = match vk {
+                    k if k == VK_RIGHT.0 => Some((cur + 1).min(total - 1)),
+                    k if k == VK_LEFT.0 => Some(cur.saturating_sub(1)),
+                    k if k == VK_DOWN.0 => Some((cur + cols).min(total - 1)),
+                    k if k == VK_UP.0 => Some(cur.saturating_sub(cols)),
+                    k if k == VK_RETURN.0 => {
+                        if let Some(p) = state.first_selected_path() {
+                            open_path(main_hwnd, &p);
+                        }
+                        return true;
+                    }
+                    _ => None,
+                };
+                if let Some(nxt) = next_opt {
+                    state.thumb_grid.selected_idx = Some(nxt);
+                    let row = state.first_selected_row();
+                    state.preview.set_row(main_hwnd, row);
+                    state.invalidate_content();
+                    return true;
+                }
+            }
         }
     }
 
@@ -542,7 +2252,6 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
 }
 
 unsafe fn select_row(list_hwnd: HWND, idx: usize) {
-    use windows::Win32::UI::Controls::LVITEMW;
     let sel = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
     let item = LVITEMW {
         state: sel,
@@ -559,89 +2268,14 @@ unsafe fn select_row(list_hwnd: HWND, idx: usize) {
     }
 }
 
-unsafe fn build_main_menu() -> HMENU {
-    unsafe {
-        let menu = CreateMenu().unwrap();
-
-        let file_menu = CreatePopupMenu().unwrap();
-        let _ = AppendMenuW(file_menu, MF_STRING, IDM_FILE_OPEN, w!("打开\tEnter"));
-        let _ = AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_FILE_REVEAL,
-            w!("打开所在文件夹\tCtrl+Enter"),
-        );
-        let _ = AppendMenuW(file_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_FILE_COPY_PATH,
-            w!("复制完整路径\tCtrl+Shift+C"),
-        );
-        let _ = AppendMenuW(
-            file_menu,
-            MF_STRING,
-            IDM_FILE_COPY_FILE,
-            w!("复制文件\tCtrl+C"),
-        );
-        let _ = AppendMenuW(file_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(file_menu, MF_STRING, IDM_FILE_RESCAN, w!("重新扫描索引\tF5"));
-        let _ = AppendMenuW(file_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(file_menu, MF_STRING, IDM_FILE_EXIT, w!("退出(&X)"));
-        let _ = AppendMenuW(menu, MF_POPUP, file_menu.0 as usize, w!("文件(&F)"));
-
-        let search_menu = CreatePopupMenu().unwrap();
-        let _ = AppendMenuW(
-            search_menu,
-            MF_STRING | MF_CHECKED,
-            IDM_SEARCH_PINYIN,
-            w!("启用中文拼音/首字母搜索"),
-        );
-        let _ = AppendMenuW(search_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(search_menu, MF_STRING, IDM_SEARCH_FILES_ONLY, w!("仅显示文件 (file:)"));
-        let _ = AppendMenuW(
-            search_menu,
-            MF_STRING,
-            IDM_SEARCH_FOLDERS_ONLY,
-            w!("仅显示文件夹 (folder:)"),
-        );
-        let _ = AppendMenuW(
-            search_menu,
-            MF_STRING,
-            IDM_SEARCH_DUPES,
-            w!("查找重复文件名 (dupe:)"),
-        );
-        let _ = AppendMenuW(search_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(search_menu, MF_STRING, IDM_SEARCH_HELP, w!("搜索语法速查..."));
-        let _ = AppendMenuW(menu, MF_POPUP, search_menu.0 as usize, w!("搜索(&S)"));
-
-        let view_menu = CreatePopupMenu().unwrap();
-        let _ = AppendMenuW(view_menu, MF_STRING, IDM_VIEW_DARK, w!("暗黑模式\tCtrl+D"));
-        let _ = AppendMenuW(view_menu, MF_STRING, IDM_VIEW_STATS, w!("索引与内存统计..."));
-        let _ = AppendMenuW(menu, MF_POPUP, view_menu.0 as usize, w!("视图(&V)"));
-
-        let svc_menu = CreatePopupMenu().unwrap();
-        let _ = AppendMenuW(svc_menu, MF_STRING, IDM_SVC_RECONNECT, w!("重新连接后台服务"));
-        let _ = AppendMenuW(
-            svc_menu,
-            MF_STRING,
-            IDM_SVC_ELEVATE,
-            w!("以管理员身份重启（直读全盘 NTFS）"),
-        );
-        let _ = AppendMenuW(menu, MF_POPUP, svc_menu.0 as usize, w!("服务(&T)"));
-
-        menu
-    }
-}
-
-unsafe fn add_tray_icon(hwnd: HWND) {
+unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: icon,
         ..Default::default()
     };
     let tip = to_wide_null("rust-everything (Ctrl+Alt+F 呼出)");
@@ -673,18 +2307,18 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_CREATE => unsafe {
             let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
-            let menu = HMENU(cs.lpCreateParams);
+            let app_icon = HICON(cs.lpCreateParams);
             let hinst = GetModuleHandleW(None).unwrap();
 
             let edit_hwnd = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
+                Default::default(),
                 w!("EDIT"),
                 PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 0,
                 0,
                 100,
-                28,
+                22,
                 Some(hwnd),
                 Some(HMENU(ID_EDIT_SEARCH as *mut c_void)),
                 Some(hinst.into()),
@@ -700,11 +2334,11 @@ unsafe extern "system" fn wnd_proc(
                     | WS_VISIBLE
                     | WS_TABSTOP
                     | WS_CLIPSIBLINGS
-                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                        LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+                    | WINDOW_STYLE(
+                        LVS_REPORT | LVS_OWNERDATA | LVS_OWNERDRAWFIXED | LVS_SHOWSELALWAYS,
                     ),
                 0,
-                36,
+                54,
                 100,
                 100,
                 Some(hwnd),
@@ -714,23 +2348,6 @@ unsafe extern "system" fn wnd_proc(
             )
             .expect("create virtual listview");
 
-            let status_hwnd = CreateWindowExW(
-                Default::default(),
-                STATUSCLASSNAMEW,
-                w!("  正在启动索引引擎..."),
-                WS_CHILD | WS_VISIBLE,
-                0,
-                0,
-                0,
-                0,
-                Some(hwnd),
-                Some(HMENU(ID_STATUSBAR as *mut c_void)),
-                Some(hinst.into()),
-                None,
-            )
-            .expect("create statusbar");
-
-            // Extended ListView styles + System Small Icon ImageList + 4 columns.
             let ex_style = LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_HEADERDRAGDROP;
             SendMessageW(
                 list_hwnd,
@@ -739,74 +2356,107 @@ unsafe extern "system" fn wnd_proc(
                 Some(LPARAM(ex_style as isize)),
             );
 
-            let himl = system_small_image_list();
-            if !himl.is_invalid() {
-                SendMessageW(
-                    list_hwnd,
-                    LVM_SETIMAGELIST,
-                    Some(WPARAM(LVSIL_SMALL as usize)),
-                    Some(LPARAM(himl.0)),
-                );
-            }
+            let header_raw = SendMessageW(list_hwnd, LVM_GETHEADER, None, None).0;
+            let header_hwnd = HWND(header_raw as *mut c_void);
 
-            let columns: [(&str, i32, LVCOLUMNW_FORMAT); 4] = [
-                ("名称", 320, LVCFMT_LEFT),
-                ("路径", 520, LVCFMT_LEFT),
-                ("大小", 110, LVCFMT_RIGHT),
-                ("修改时间", 160, LVCFMT_LEFT),
-            ];
-            for (idx, (title, width, fmt)) in columns.iter().enumerate() {
-                let mut w_title = to_wide_null(title);
-                let col = LVCOLUMNW {
-                    mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM,
-                    fmt: *fmt,
-                    cx: *width,
-                    pszText: PWSTR(w_title.as_mut_ptr()),
-                    iSubItem: idx as i32,
-                    ..Default::default()
-                };
-                SendMessageW(
-                    list_hwnd,
-                    LVM_INSERTCOLUMNW,
-                    Some(WPARAM(idx)),
-                    Some(LPARAM(&col as *const LVCOLUMNW as isize)),
-                );
-            }
+            let cue = to_wide_null(
+                "搜索文件名、ext:rs、size:>10mb、dm:today、content:todo、sizedupe: 或拼音首字母...",
+            );
+            SendMessageW(
+                edit_hwnd,
+                0x1501,
+                Some(WPARAM(1)),
+                Some(LPARAM(cue.as_ptr() as isize)),
+            );
 
-            // Placeholder cue banner in Search Edit (`EM_SETCUEBANNER = 0x1501`).
-            let cue = to_wide_null("输入关键词、ext:rs、size:>10mb、dm:today、regex:... 或拼音首字母");
-            SendMessageW(edit_hwnd, 0x1501, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
-
-            let dark = detect_system_dark_mode();
+            let config = AppConfig::load_default();
+            let dark = config.dark_mode.unwrap_or_else(detect_system_dark_mode);
             let palette = ThemePalette::for_mode(dark);
             let brushes = ThemeBrushes::new(palette);
-            let backend = GuiBackend::start(hwnd);
+            let backend = GuiBackend::start(hwnd, config.excluded_fragments.clone());
+            let thumbs = ThumbCache::start(hwnd, 512);
+            let preview = PreviewPane::new(config.show_preview, config.preview_width);
+            let everything_ipc = EverythingIpcEndpoint::start(backend.clone());
+            let dpi = GetDpiForWindow(hwnd).max(96);
 
+            // Lightweight background index-version poller driving live USN auto-refresh without UI stalls.
+            let poller_stop = Arc::new(AtomicBool::new(false));
+            {
+                let b_poll = backend.clone();
+                let stop_poll = Arc::clone(&poller_stop);
+                let hwnd_raw = hwnd.0 as usize;
+                let _ = std::thread::Builder::new()
+                    .name("gui-live-refresh".into())
+                    .spawn(move || {
+                        let mut last_ver = 0u64;
+                        while !stop_poll.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(750));
+                            if stop_poll.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(v) = b_poll.poll_index_version()
+                                && v != 0
+                                && v != last_ver
+                            {
+                                last_ver = v;
+                                post_ui(hwnd_raw, WM_APP_INDEX_CHANGED);
+                            }
+                        }
+                    });
+            }
+
+            let pinyin_init = config.pinyin_enabled;
             let mut state = Box::new(AppState {
                 hwnd,
                 edit_hwnd,
                 list_hwnd,
-                status_hwnd,
-                menu,
-                font: HFONT::default(),
+                header_hwnd,
+                app_icon,
+                sys_imagelist: system_small_image_list(),
+                font_main: HFONT::default(),
+                font_bold: HFONT::default(),
+                font_small: HFONT::default(),
+                config,
                 palette,
                 brushes,
                 icons: IconCache::new(),
                 backend,
-                results: ActiveResults::default(),
-                sort_col: SortColumn::Name,
-                sort_order: SortOrder::Asc,
-                pinyin_enabled: true,
+                thumbs,
+                preview,
+                thumb_grid: ThumbGridState::default(),
+                _everything_ipc: everything_ipc,
+                poller_stop,
+                tabs: vec![SearchTab::default()],
+                active_tab: 0,
+                visible_columns: Vec::new(),
+                pinyin_enabled: pinyin_init,
+                thumb_mode: false,
+                search_focused: true,
+                suppress_edit_change: false,
                 force_exit: false,
-                disp_buf: Vec::with_capacity(512),
-                dpi: GetDpiForWindow(hwnd).max(96),
+                dpi,
+                tab_bar_h: 0,
+                top_chrome_bottom: 54,
+                search_capsule_rect: RECT::default(),
+                history_btn_rect: RECT::default(),
+                clear_btn_rect: RECT::default(),
+                list_area_rect: RECT::default(),
+                splitter_rect: RECT::default(),
+                dragging_splitter: false,
+                pills: Vec::new(),
+                hovered_pill: None,
+                tracking_mouse: false,
+                status_rect: RECT::default(),
+                row_mem_dc: HDC::default(),
+                row_mem_bmp: HBITMAP::default(),
+                row_mem_w: 0,
+                row_mem_h: 0,
             });
 
-            state.recreate_font();
+            state.rebuild_visible_columns();
+            state.recreate_fonts();
             state.apply_theme(dark);
-            state.update_header_sort_arrows();
-            state.update_layout();
-            add_tray_icon(hwnd);
+            add_tray_icon(hwnd, app_icon);
             let _ = RegisterHotKey(
                 Some(hwnd),
                 HOTKEY_TOGGLE_ID,
@@ -815,9 +2465,32 @@ unsafe extern "system" fn wnd_proc(
             );
             let _ = SetFocus(Some(edit_hwnd));
 
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            let raw_state = Box::into_raw(state);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
+            let _ = SetWindowSubclass(list_hwnd, Some(listview_subclass_proc), 1, raw_state as usize);
             LRESULT(0)
         },
+
+        WM_MEASUREITEM => {
+            let mis = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
+            if mis.CtlID == ID_LISTVIEW as u32 {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                mis.itemHeight = (30 * dpi) / 96;
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
+
+        WM_DRAWITEM => {
+            let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if dis.CtlID == ID_LISTVIEW as u32
+                && let Some(state) = get_state(hwnd)
+            {
+                state.draw_list_row(dis);
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
 
         WM_SIZE => {
             if let Some(state) = get_state(hwnd) {
@@ -829,40 +2502,245 @@ unsafe extern "system" fn wnd_proc(
         WM_DPICHANGED => {
             if let Some(state) = get_state(hwnd) {
                 state.dpi = (wparam.0 & 0xFFFF) as u32;
-                state.recreate_font();
+                state.recreate_fonts();
+                state.rebuild_visible_columns();
                 state.update_layout();
             }
             LRESULT(0)
         }
 
-        WM_ERASEBKGND => {
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_PAINT => {
             if let Some(state) = get_state(hwnd) {
-                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
+                let mut ps = PAINTSTRUCT::default();
                 let mut rc = RECT::default();
                 unsafe {
+                    let hdc = BeginPaint(hwnd, &mut ps);
                     let _ = GetClientRect(hwnd, &mut rc);
-                    FillRect(hdc, &rc, state.brushes.window_bg);
+                    state.paint_all(hdc, rc);
+                    let _ = EndPaint(hwnd, &ps);
                 }
-                return LRESULT(1);
+                return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_CTLCOLOREDIT => {
             if let Some(state) = get_state(hwnd) {
-                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
+                let hdc = HDC(wparam.0 as *mut c_void);
                 unsafe {
                     SetTextColor(hdc, state.palette.text_fg);
-                    SetBkColor(hdc, state.palette.edit_bg);
+                    SetBkColor(hdc, state.palette.input_bg);
                 }
-                return LRESULT(state.brushes.edit_bg.0 as isize);
+                return LRESULT(state.brushes.input_bg.0 as isize);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
+        WM_LBUTTONDOWN => {
+            if let Some(state) = get_state(hwnd) {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if state.preview.visible && pt_in_rect(&state.splitter_rect, x, y) {
+                    state.dragging_splitter = true;
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                if state.thumb_mode && pt_in_rect(&state.list_area_rect, x, y) {
+                    let total = state.tab().results.total_matches;
+                    let hit = state
+                        .thumb_grid
+                        .hit_test(total, state.list_area_rect, x, y, state.dpi);
+                    state.thumb_grid.selected_idx = hit;
+                    let row = state.first_selected_row();
+                    state.preview.set_row(hwnd, row);
+                    state.invalidate_content();
+                    unsafe {
+                        let _ = SetFocus(Some(hwnd));
+                    }
+                    return LRESULT(0);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDBLCLK => {
+            if let Some(state) = get_state(hwnd)
+                && state.thumb_mode
+            {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let total = state.tab().results.total_matches;
+                if let Some(idx) = state
+                    .thumb_grid
+                    .hit_test(total, state.list_area_rect, x, y, state.dpi)
+                {
+                    state.thumb_grid.selected_idx = Some(idx);
+                    if let Some(p) = state.first_selected_path() {
+                        open_path(hwnd, &p);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_RBUTTONUP => {
+            if let Some(state) = get_state(hwnd)
+                && state.thumb_mode
+            {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let total = state.tab().results.total_matches;
+                if let Some(idx) = state
+                    .thumb_grid
+                    .hit_test(total, state.list_area_rect, x, y, state.dpi)
+                {
+                    state.thumb_grid.selected_idx = Some(idx);
+                    state.invalidate_content();
+                    if let Some(p) = state.first_selected_path() {
+                        let mut pt = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut pt);
+                        }
+                        show_explorer_context_menu(hwnd, &p, pt);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSEWHEEL => {
+            if let Some(state) = get_state(hwnd)
+                && state.thumb_mode
+            {
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                let step = state.s(80);
+                let max_s = state.thumb_grid.max_scroll(
+                    state.tab().results.total_matches,
+                    state.list_area_rect,
+                    state.dpi,
+                );
+                state.thumb_grid.scroll_y = (state.thumb_grid.scroll_y - (delta / 120) * step)
+                    .clamp(0, max_s);
+                state.invalidate_content();
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_MOUSEMOVE => {
+            if let Some(state) = get_state(hwnd) {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if state.dragging_splitter {
+                    let mut rc = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut rc);
+                    }
+                    let new_px = (rc.right - x).clamp(state.s(220), (rc.right / 2).max(state.s(240)));
+                    state.preview.width = (new_px * 96) / state.dpi.max(96) as i32;
+                    state.config.preview_width = state.preview.width;
+                    state.update_layout();
+                    return LRESULT(0);
+                }
+
+                let hit = state.hit_test_pill(x, y);
+                if hit != state.hovered_pill {
+                    state.hovered_pill = hit;
+                    state.invalidate_chrome();
+                }
+                if !state.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    state.tracking_mouse = true;
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            if let Some(state) = get_state(hwnd) {
+                state.tracking_mouse = false;
+                if state.hovered_pill.is_some() {
+                    state.hovered_pill = None;
+                    state.invalidate_chrome();
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_SETCURSOR => {
+            if let Some(state) = get_state(hwnd) {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                }
+                if state.dragging_splitter
+                    || (state.preview.visible && pt_in_rect(&state.splitter_rect, pt.x, pt.y))
+                {
+                    unsafe {
+                        if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                            SetCursor(Some(cur));
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                if state.hovered_pill.is_some() {
+                    unsafe {
+                        if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                            SetCursor(Some(hand));
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_LBUTTONUP => {
+            if let Some(state) = get_state(hwnd) {
+                if state.dragging_splitter {
+                    state.dragging_splitter = false;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    let _ = state.config.save_default();
+                    return LRESULT(0);
+                }
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(action) = state.hit_test_pill(x, y) {
+                    state.handle_pill_click(action);
+                } else if pt_in_rect(&state.search_capsule_rect, x, y) {
+                    unsafe {
+                        let _ = SetFocus(Some(state.edit_hwnd));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_APP_INDEX_READY => {
             if let Some(state) = get_state(hwnd) {
-                state.update_status_bar();
+                state.invalidate_status();
+                state.trigger_search();
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_INDEX_CHANGED => {
+            if let Some(state) = get_state(hwnd) {
                 state.trigger_search();
             }
             LRESULT(0)
@@ -870,17 +2748,34 @@ unsafe extern "system" fn wnd_proc(
 
         WM_APP_SEARCH_DONE => {
             if let Some(state) = get_state(hwnd) {
-                state.results = state.backend.take_results();
-                unsafe {
-                    SendMessageW(
-                        state.list_hwnd,
-                        LVM_SETITEMCOUNT,
-                        Some(WPARAM(state.results.total_matches)),
-                        Some(LPARAM((LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize)),
-                    );
-                    let _ = InvalidateRect(Some(state.list_hwnd), None, false);
+                let res = state.backend.take_results();
+                state.tab_mut().results = res;
+                state.sync_listview_count();
+                state.invalidate_status();
+                if state.thumb_mode {
+                    state.invalidate_content();
                 }
-                state.update_status_bar();
+                if state.preview.visible {
+                    let row = state.first_selected_row().or_else(|| {
+                        let active = state.active_tab;
+                        state.backend.get_row(&mut state.tabs[active].results, 0)
+                    });
+                    state.preview.set_row(hwnd, row);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_THUMB_READY => {
+            if let Some(state) = get_state(hwnd) {
+                state.invalidate_content();
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_HEADER_RCLICK => {
+            if let Some(state) = get_state(hwnd) {
+                state.show_column_menu();
             }
             LRESULT(0)
         }
@@ -902,7 +2797,6 @@ unsafe extern "system" fn wnd_proc(
 
         WM_APP_TRAY => {
             let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-            use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_RBUTTONUP};
             if mouse_msg == WM_LBUTTONUP {
                 if let Some(state) = get_state(hwnd) {
                     unsafe {
@@ -917,7 +2811,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Ok(popup) = CreatePopupMenu() {
                         let _ = AppendMenuW(popup, MF_STRING, IDM_TRAY_SHOW, w!("显示主窗口"));
                         let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
-                        let _ = AppendMenuW(popup, MF_STRING, IDM_TRAY_EXIT, w!("退出"));
+                        let _ = AppendMenuW(popup, MF_STRING, IDM_TRAY_EXIT, w!("退出程序"));
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
                         let _ = SetForegroundWindow(hwnd);
@@ -941,11 +2835,65 @@ unsafe extern "system" fn wnd_proc(
             let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if let Some(state) = get_state(hwnd) {
-                if id == ID_EDIT_SEARCH && code == EN_CHANGE {
+                if id == ID_EDIT_SEARCH {
+                    match code {
+                        EN_CHANGE if !state.suppress_edit_change => {
+                            let txt = state.current_raw_text();
+                            state.tab_mut().raw_query = txt;
+                            state.invalidate_chrome();
+                            state.trigger_search();
+                            return LRESULT(0);
+                        }
+                        EN_SETFOCUS => {
+                            state.search_focused = true;
+                            state.invalidate_chrome();
+                            return LRESULT(0);
+                        }
+                        EN_KILLFOCUS => {
+                            state.search_focused = unsafe { GetFocus() } == state.edit_hwnd;
+                            state.invalidate_chrome();
+                            return LRESULT(0);
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Built-in filter menu items (2500..2507)
+                if (IDM_FILTER_BASE..IDM_FILTER_BASE + 8).contains(&id) {
+                    let f = BuiltInFilter::from_u8((id - IDM_FILTER_BASE) as u8);
+                    state.tab_mut().filter = f;
+                    state.update_layout();
                     state.trigger_search();
                     return LRESULT(0);
                 }
+
+                // History popup items (2600..2629)
+                if (IDM_HISTORY_BASE..IDM_HISTORY_BASE + 30).contains(&id) {
+                    let idx = id - IDM_HISTORY_BASE;
+                    if let Some(q) = state.config.search_history.get(idx).cloned() {
+                        state.set_query_text(&q);
+                    }
+                    return LRESULT(0);
+                }
+
                 match id {
+                    IDM_TAB_NEW => state.new_tab(),
+                    IDM_TAB_CLOSE => state.close_tab(state.active_tab),
+                    IDM_SEARCH_ADV => state.open_advanced_search(),
+                    IDM_SEARCH_BOOKMARKS => state.open_bookmarks(),
+                    IDM_SEARCH_ADD_BM => {
+                        let name = state.tab().title();
+                        let bm = index_engine::Bookmark {
+                            name,
+                            query: state.tab().raw_query.clone(),
+                            filter_id: state.tab().filter as u8,
+                            sort_col: state.tab().sort_col as u8,
+                            sort_desc: state.tab().sort_order == SortOrder::Desc,
+                        };
+                        state.config.bookmarks.push(bm);
+                        let _ = state.config.save_default();
+                        show_info_box(hwnd, "书签已保存", "当前搜索条件已添加到书签列表（Ctrl+B 管理）。");
+                    }
                     IDM_FILE_OPEN => {
                         if let Some(p) = state.first_selected_path() {
                             open_path(hwnd, &p);
@@ -968,13 +2916,31 @@ unsafe extern "system" fn wnd_proc(
                             copy_files_to_clipboard(hwnd, &paths);
                         }
                     }
-                    IDM_FILE_RESCAN | IDM_SVC_RECONNECT => {
-                        state.backend.request_rescan();
+                    IDM_FILE_CUT_FILE => {
+                        let paths = state.selected_paths();
+                        if !paths.is_empty() {
+                            cut_files_to_clipboard(hwnd, &paths);
+                        }
                     }
+                    IDM_FILE_RENAME => state.do_rename_selected(),
+                    IDM_FILE_DELETE => state.do_delete_selected(false),
+                    IDM_FILE_EXPORT => state.do_export_results(),
+                    IDM_FILE_LOAD_EFU => {
+                        if let Some(efu) = open_efu_dialog(hwnd) {
+                            match state.backend.load_efu(&efu) {
+                                Ok(msg) => {
+                                    state.trigger_search();
+                                    show_info_box(hwnd, "EFU 加载成功", &msg);
+                                }
+                                Err(e) => show_info_box(hwnd, "EFU 加载失败", &e),
+                            }
+                        }
+                    }
+                    IDM_FILE_RESCAN => state.backend.request_rescan(),
                     IDM_FILE_EXIT | IDM_TRAY_EXIT => {
                         state.force_exit = true;
                         unsafe {
-                            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                            let _ = DestroyWindow(hwnd);
                         }
                     }
                     IDM_TRAY_SHOW => unsafe {
@@ -983,49 +2949,50 @@ unsafe extern "system" fn wnd_proc(
                         let _ = SetForegroundWindow(hwnd);
                         let _ = SetFocus(Some(state.edit_hwnd));
                     },
-                    IDM_SEARCH_PINYIN => {
-                        state.pinyin_enabled = !state.pinyin_enabled;
-                        let flag = if state.pinyin_enabled {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        };
-                        unsafe {
-                            let _ = CheckMenuItem(
-                                state.menu,
-                                IDM_SEARCH_PINYIN as u32,
-                                (MF_BYCOMMAND | flag).0,
-                            );
-                        }
-                        state.trigger_search();
-                    }
-                    IDM_SEARCH_FILES_ONLY => state.set_query_text("file: "),
-                    IDM_SEARCH_FOLDERS_ONLY => state.set_query_text("folder: "),
-                    IDM_SEARCH_DUPES => state.set_query_text("dupe: "),
-                    IDM_SEARCH_HELP => {
-                        show_info_box(
-                            hwnd,
-                            "搜索语法速查",
-                            "• 空格：逻辑与（如 `cargo toml`）\n\
-                             • | ：逻辑或（如 `ext:rs | ext:toml`），支持括号 `(...)`\n\
-                             • ! ：逻辑非（如 `ext:rs !target`）\n\
-                             • 通配符：`*`、`?`（如 `app-*.exe`）\n\
-                             • 正则：`regex:^2026.*\\.pdf$`\n\
-                             • 修饰符：`path:`、`case:`、`ww:`（全词）、`exact:`、`parent:`\n\
-                             • 类型：`file:`、`folder:`、`ext:rs;md;toml`、`dupe:`\n\
-                             • 大小：`size:>10mb`、`size:1kb..5mb`、`size:empty/huge`\n\
-                             • 时间：`dm:today`、`dm:last7days`、`dm:2026-01-01..2026-12-31`\n\
-                             • 拼音：开启拼音后直接输首字母/全拼（如 `xmgh` 匹配“项目规划”）",
-                        );
-                    }
+                    IDM_VIEW_PREVIEW => state.toggle_preview_pane(),
+                    IDM_VIEW_THUMBS => state.toggle_thumb_mode(),
                     IDM_VIEW_DARK => {
                         let next = !state.palette.dark;
                         state.apply_theme(next);
+                        let _ = state.config.save_default();
                     }
+                    IDM_VIEW_OPTIONS => state.open_options(),
                     IDM_VIEW_STATS => {
                         let text = state.backend.diagnostics_summary();
                         show_info_box(hwnd, "索引与内存统计", &text);
                     }
+                    IDM_COL_EXT => {
+                        state.config.extra_columns_mask ^= 1;
+                        state.rebuild_visible_columns();
+                        let _ = state.config.save_default();
+                    }
+                    IDM_COL_CREATED => {
+                        state.config.extra_columns_mask ^= 2;
+                        state.rebuild_visible_columns();
+                        let _ = state.config.save_default();
+                    }
+                    IDM_COL_ATTRS => {
+                        state.config.extra_columns_mask ^= 4;
+                        state.rebuild_visible_columns();
+                        let _ = state.config.save_default();
+                    }
+                    IDM_SEARCH_HELP => {
+                        show_info_box(
+                            hwnd,
+                            "完整搜索语法速查",
+                            "• 逻辑运算：空格（与）、|（或）、!（非）、(...) 分组\n\
+                             • 通配与正则：*、?、regex:^2026.*\\.pdf$\n\
+                             • 修饰符：path:、case:、ww:、exact:、startwith:、endwith:\n\
+                             • 筛选宏：file:、folder:、ext:rs;md、audio:、zip:、doc:、exe:、pic:、video:\n\
+                             • 大小与时间：size:>10mb、size:1kb..5mb、dm:today、dm:last7days、dc:2026\n\
+                             • 高级函数：content:关键词（全文搜）、attrib:H/S/R、len:>40、depth:3、\n\
+                                         child:Cargo.toml、childcount:>50、empty:、root:\n\
+                             • 查重模式：dupe:（重名）、sizedupe:（同大小）、dmdupe:（同修改时间）\n\
+                             • 快捷键：Alt+P 预览 | Ctrl+T 标签 | Ctrl+B 书签 | Ctrl+P 选项 |\n\
+                                       Ctrl+Shift+F 高级搜索 | F2 批量重命名 | Del 删除 | Ctrl+S 导出",
+                        );
+                    }
+                    IDM_SVC_WEB => open_path(hwnd, "http://127.0.0.1:8080/"),
                     IDM_SVC_ELEVATE => {
                         if let Ok(exe) = std::env::current_exe() {
                             launch_elevated(hwnd, &exe.to_string_lossy(), "");
@@ -1040,41 +3007,30 @@ unsafe extern "system" fn wnd_proc(
         WM_NOTIFY => {
             if let Some(state) = get_state(hwnd) {
                 let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+
+                if hdr.hwndFrom == state.header_hwnd && hdr.code == NM_CUSTOMDRAW {
+                    let nmcd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+                    return state.draw_header_custom(nmcd);
+                }
+
                 if hdr.idFrom == ID_LISTVIEW {
                     match hdr.code {
-                        LVN_GETDISPINFOW => {
-                            let disp = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
-                            let row_idx = disp.item.iItem as usize;
-                            let sub = disp.item.iSubItem;
-                            if let Some(row) = state.backend.get_row(&mut state.results, row_idx) {
-                                if sub == 0 && (disp.item.mask.0 & LVIF_IMAGE.0) != 0 {
-                                    disp.item.iImage = state.icons.icon_for(&row.name, row.is_dir);
-                                }
-                                if (disp.item.mask.0 & LVIF_TEXT.0) != 0 {
-                                    let text = match sub {
-                                        0 => row.name,
-                                        1 => row.parent_path,
-                                        2 => {
-                                            if row.is_dir {
-                                                String::new()
-                                            } else {
-                                                format_size(row.size)
-                                            }
-                                        }
-                                        3 => format_filetime(row.mtime, 8 * 3600),
-                                        _ => String::new(),
-                                    };
-                                    state.disp_buf.clear();
-                                    state.disp_buf.extend(text.encode_utf16());
-                                    state.disp_buf.push(0);
-                                    disp.item.pszText = PWSTR(state.disp_buf.as_mut_ptr());
-                                }
+                        LVN_COLUMNCLICK => {
+                            let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                            if let Some(&col) = state.visible_columns.get(nmlv.iSubItem as usize) {
+                                state.toggle_sort(col);
                             }
                             return LRESULT(0);
                         }
-                        LVN_COLUMNCLICK => {
+                        LVN_ITEMCHANGED => {
                             let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                            state.toggle_sort(SortColumn::from_u8(nmlv.iSubItem as u8));
+                            if (nmlv.uNewState & LVIS_SELECTED.0) != 0 && state.preview.visible {
+                                let active = state.active_tab;
+                                let row = state
+                                    .backend
+                                    .get_row(&mut state.tabs[active].results, nmlv.iItem as usize);
+                                state.preview.set_row(hwnd, row);
+                            }
                             return LRESULT(0);
                         }
                         LVN_ITEMACTIVATE => {
@@ -1094,8 +3050,10 @@ unsafe extern "system" fn wnd_proc(
                         }
                         LVN_BEGINDRAG => {
                             let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                            if let Some(row) =
-                                state.backend.get_row(&mut state.results, nmlv.iItem as usize)
+                            let active = state.active_tab;
+                            if let Some(row) = state
+                                .backend
+                                .get_row(&mut state.tabs[active].results, nmlv.iItem as usize)
                             {
                                 start_file_drag(hwnd, &row.full_path);
                             }
@@ -1111,47 +3069,6 @@ unsafe extern "system" fn wnd_proc(
                             }
                             return LRESULT(0);
                         }
-                        NM_CUSTOMDRAW => {
-                            let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
-                            if cd.nmcd.dwDrawStage == CDDS_PREPAINT {
-                                return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
-                            }
-                            if cd.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
-                                return LRESULT(CDRF_NOTIFYSUBITEMDRAW as isize);
-                            }
-                            if cd.nmcd.dwDrawStage.0 == (CDDS_ITEMPREPAINT.0 | CDDS_SUBITEM.0) {
-                                let row_idx = cd.nmcd.dwItemSpec;
-                                cd.clrTextBk = if row_idx.is_multiple_of(2) {
-                                    state.palette.list_bg
-                                } else {
-                                    state.palette.stripe_bg
-                                };
-                                if cd.iSubItem == 0 {
-                                    cd.clrText = state.palette.text_fg;
-                                    if let Some(row) =
-                                        state.backend.get_row(&mut state.results, row_idx)
-                                    {
-                                        if row.is_dir {
-                                            cd.clrText = state.palette.accent_fg;
-                                        } else if !state.results.highlight_terms.is_empty() {
-                                            let low = row.name.to_lowercase();
-                                            if state
-                                                .results
-                                                .highlight_terms
-                                                .iter()
-                                                .any(|t| low.contains(t))
-                                            {
-                                                cd.clrText = state.palette.text_fg;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    cd.clrText = state.palette.muted_fg;
-                                }
-                                let _ = COLORREF(0);
-                                return LRESULT(CDRF_NEWFONT as isize);
-                            }
-                        }
                         _ => {}
                     }
                 }
@@ -1162,8 +3079,8 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             if let Some(state) = get_state(hwnd)
                 && !state.force_exit
+                && state.config.minimize_to_tray
             {
-                // Minimize to system tray cleanly (just like Everything!). Exit via File->Exit or Tray->Exit.
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -1175,8 +3092,11 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut AppState;
             if !ptr.is_null() {
-                // SAFETY: Reclaims owned `AppState` allocated in `WM_CREATE`.
-                drop(unsafe { Box::from_raw(ptr) });
+                let st = unsafe { Box::from_raw(ptr) };
+                unsafe {
+                    let _ = RemoveWindowSubclass(st.list_hwnd, Some(listview_subclass_proc), 1);
+                }
+                drop(st);
             }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -1186,12 +3106,36 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+unsafe extern "system" fn listview_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid_subclass: usize,
+    ref_data: usize,
+) -> LRESULT {
+    if msg == WM_NOTIFY && ref_data != 0 {
+        let state = unsafe { &*(ref_data as *const AppState) };
+        let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+        if hdr.hwndFrom == state.header_hwnd {
+            if hdr.code == NM_CUSTOMDRAW {
+                let nmcd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+                return state.draw_header_custom(nmcd);
+            }
+            if hdr.code == NM_RCLICK {
+                post_ui(state.hwnd.0 as usize, WM_APP_HEADER_RCLICK);
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
 fn get_state<'a>(hwnd: HWND) -> Option<&'a mut AppState> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
     if ptr.is_null() {
         None
     } else {
-        // SAFETY: Pointer stays valid from `WM_CREATE` until `WM_DESTROY` on the single UI thread.
         Some(unsafe { &mut *ptr })
     }
 }

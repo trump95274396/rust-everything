@@ -1,20 +1,36 @@
+use std::ffi::c_void;
 use windows::Win32::Foundation::{COLORREF, HWND};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HBRUSH};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::core::{PCWSTR, w};
 
+/// Cohesive Windows 11 Fluent palette tokens for dark and light modes.
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub dark: bool,
-    pub window_bg: COLORREF,
-    pub edit_bg: COLORREF,
-    pub list_bg: COLORREF,
+    pub chrome_bg: COLORREF,
+    pub surface_bg: COLORREF,
+    pub input_bg: COLORREF,
+    pub input_border: COLORREF,
+    pub input_focus: COLORREF,
+    pub header_bg: COLORREF,
+    pub divider: COLORREF,
+    pub row_alt: COLORREF,
+    pub row_selected: COLORREF,
+    pub pill_bg: COLORREF,
+    pub pill_hover: COLORREF,
+    pub pill_active_bg: COLORREF,
+    pub pill_active_fg: COLORREF,
     pub text_fg: COLORREF,
     pub muted_fg: COLORREF,
     pub accent_fg: COLORREF,
-    pub stripe_bg: COLORREF,
+    pub match_fg: COLORREF,
+    pub status_ok_dot: COLORREF,
 }
 
 impl ThemePalette {
@@ -22,32 +38,55 @@ impl ThemePalette {
         if dark {
             Self {
                 dark: true,
-                window_bg: rgb(25, 26, 29),
-                edit_bg: rgb(36, 38, 44),
-                list_bg: rgb(25, 26, 29),
-                text_fg: rgb(236, 238, 242),
-                muted_fg: rgb(156, 163, 175),
-                accent_fg: rgb(96, 175, 255),
-                stripe_bg: rgb(31, 33, 38),
+                chrome_bg: rgb(24, 26, 31),       // #181A1F unified titlebar + toolbar + statusbar
+                surface_bg: rgb(29, 32, 38),      // #1D2026 list canvas
+                input_bg: rgb(37, 41, 50),        // #252932 rounded search capsule
+                input_border: rgb(53, 59, 72),    // #353B48 hairline border
+                input_focus: rgb(79, 156, 249),   // #4F9CF9 focus accent ring
+                header_bg: rgb(26, 29, 35),       // #1A1D23 column header bar
+                divider: rgb(42, 47, 58),         // #2A2F3A crisp 1px separators
+                row_alt: rgb(32, 35, 42),         // #20232A subtle alternating tone
+                row_selected: rgb(37, 54, 76),    // #25364C Fluent selection fill
+                pill_bg: rgb(37, 41, 50),         // #252932 inactive pill
+                pill_hover: rgb(47, 53, 66),      // #2F3542 hovered pill
+                pill_active_bg: rgb(30, 58, 95),  // #1E3A5F active toggle pill
+                pill_active_fg: rgb(124, 192, 255), // #7CC0FF active pill label
+                text_fg: rgb(236, 239, 244),      // #ECEFF4 primary crisp off-white
+                muted_fg: rgb(142, 151, 168),     // #8E97A8 secondary path/size/date
+                accent_fg: rgb(91, 164, 255),     // #5BA4FF selection bar & sort chevron
+                match_fg: rgb(255, 209, 102),     // #FFD166 warm gold match highlight
+                status_ok_dot: rgb(52, 211, 153), // #34D399 emerald online dot
             }
         } else {
             Self {
                 dark: false,
-                window_bg: rgb(246, 247, 249),
-                edit_bg: rgb(255, 255, 255),
-                list_bg: rgb(255, 255, 255),
-                text_fg: rgb(24, 24, 27),
-                muted_fg: rgb(105, 112, 122),
-                accent_fg: rgb(0, 103, 192),
-                stripe_bg: rgb(248, 250, 252),
+                chrome_bg: rgb(243, 245, 248),    // #F3F5F8
+                surface_bg: rgb(255, 255, 255),   // #FFFFFF
+                input_bg: rgb(255, 255, 255),     // #FFFFFF
+                input_border: rgb(210, 216, 226), // #D2D8E2
+                input_focus: rgb(0, 103, 192),    // #0067C0
+                header_bg: rgb(248, 249, 251),    // #F8F9FB
+                divider: rgb(228, 232, 238),      // #E4E8EE
+                row_alt: rgb(250, 251, 253),      // #FAFBFD
+                row_selected: rgb(231, 241, 252), // #E7F1FC
+                pill_bg: rgb(233, 237, 243),      // #E9EDF3
+                pill_hover: rgb(221, 227, 236),   // #DDE3EC
+                pill_active_bg: rgb(219, 234, 254), // #DBEAFE
+                pill_active_fg: rgb(0, 95, 184),  // #005FB8
+                text_fg: rgb(24, 24, 27),         // #18181B
+                muted_fg: rgb(100, 116, 139),     // #64748B
+                accent_fg: rgb(0, 103, 192),      // #0067C0
+                match_fg: rgb(180, 83, 9),        // #B45309
+                status_ok_dot: rgb(16, 185, 129), // #10B981
             }
         }
     }
 }
 
 pub struct ThemeBrushes {
-    pub edit_bg: HBRUSH,
-    pub window_bg: HBRUSH,
+    pub input_bg: HBRUSH,
+    pub chrome_bg: HBRUSH,
+    pub surface_bg: HBRUSH,
 }
 
 impl ThemeBrushes {
@@ -55,8 +94,9 @@ impl ThemeBrushes {
         // SAFETY: Creates GDI solid brushes owned by `ThemeBrushes` and freed in `Drop`.
         unsafe {
             Self {
-                edit_bg: CreateSolidBrush(p.edit_bg),
-                window_bg: CreateSolidBrush(p.window_bg),
+                input_bg: CreateSolidBrush(p.input_bg),
+                chrome_bg: CreateSolidBrush(p.chrome_bg),
+                surface_bg: CreateSolidBrush(p.surface_bg),
             }
         }
     }
@@ -66,8 +106,9 @@ impl Drop for ThemeBrushes {
     fn drop(&mut self) {
         // SAFETY: Releases owned GDI brushes.
         unsafe {
-            let _ = DeleteObject(self.edit_bg.into());
-            let _ = DeleteObject(self.window_bg.into());
+            let _ = DeleteObject(self.input_bg.into());
+            let _ = DeleteObject(self.chrome_bg.into());
+            let _ = DeleteObject(self.surface_bg.into());
         }
     }
 }
@@ -89,25 +130,48 @@ pub fn detect_system_dark_mode() -> bool {
             w!("AppsUseLightTheme"),
             RRF_RT_REG_DWORD,
             None,
-            Some(&mut val as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut val as *mut u32 as *mut c_void),
             Some(&mut size),
         )
     };
     res.is_ok() && val == 0
 }
 
-/// Applies Windows 11 immersive dark title bar and dark Explorer scrollbars/theme to window & controls.
-pub fn apply_window_theme(main_hwnd: HWND, listview_hwnd: HWND, dark: bool) {
-    let dark_val: u32 = u32::from(dark);
-    // SAFETY: Passes 4-byte BOOL value to `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+/// Applies seamless Windows 11 caption color, rounded corners, and dark Explorer scrollbar theme.
+pub fn apply_window_theme(main_hwnd: HWND, listview_hwnd: HWND, palette: ThemePalette) {
+    let dark_val: u32 = u32::from(palette.dark);
+    let corner = DWMWCP_ROUND;
+    let caption_color = palette.chrome_bg.0;
+    let text_color = palette.text_fg.0;
+
+    // SAFETY: Sets standard Windows 11 DWM attributes (older Windows safely ignores unsupported IDs).
     unsafe {
         let _ = DwmSetWindowAttribute(
             main_hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_val as *const u32 as *const std::ffi::c_void,
+            &dark_val as *const u32 as *const c_void,
             size_of::<u32>() as u32,
         );
-        let theme = if dark {
+        let _ = DwmSetWindowAttribute(
+            main_hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            size_of_val(&corner) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            main_hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_color as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            main_hwnd,
+            DWMWA_TEXT_COLOR,
+            &text_color as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+
+        let theme = if palette.dark {
             w!("DarkMode_Explorer")
         } else {
             w!("Explorer")

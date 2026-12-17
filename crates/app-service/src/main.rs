@@ -1,3 +1,4 @@
+mod etp_server;
 mod http_server;
 mod runtime;
 #[cfg(windows)]
@@ -42,7 +43,7 @@ fn main() {
             let cfg = parse_config(&args[1..]);
             #[cfg(windows)]
             {
-                win_service::install_service(cfg.http_bind.as_deref()).map(|()| {
+                win_service::install_service(&cfg).map(|()| {
                     println!(
                         "Installed Windows Service '{}' (auto-start). Run `everything-svc start` to launch.",
                         win_service::SERVICE_NAME
@@ -103,7 +104,9 @@ fn main() {
                 Err("Windows only".into())
             }
         }
-        other => Err(format!("unknown command '{other}'. Run `everything-svc --help`.")),
+        other => Err(format!(
+            "unknown command '{other}'. Run `everything-svc --help`."
+        )),
     };
 
     if let Err(msg) = res {
@@ -114,13 +117,15 @@ fn main() {
 
 fn print_usage() {
     println!(
-        r#"everything-svc — Rust Everything Background Indexing Service & HTTP Server
+        r#"everything-svc — Rust Everything Background Indexing Service, HTTP & ETP/FTP Server
 
 USAGE:
-  everything-svc install [--http 127.0.0.1:8080]   Register LocalSystem Windows Service (Admin)
+  everything-svc install [--http 127.0.0.1:8080] [--http-auth user:pass] [--http-download] [--etp 127.0.0.1:2121]
+                                                   Register LocalSystem Windows Service (Admin)
   everything-svc uninstall                         Stop and remove Windows Service (Admin)
   everything-svc start | stop | status             Manage installed Windows Service
-  everything-svc console [--http 127.0.0.1:8080] [--cache-dir <dir>] [--folder <path>]...
+  everything-svc console [--http 127.0.0.1:8080] [--http-auth user:pass] [--http-download]
+                         [--etp 127.0.0.1:2121] [--cache-dir <dir>] [--folder <path>]... [--efu <file.efu>]...
                                                    Run foreground server in terminal (Ctrl+C to flush & exit)"#
     );
 }
@@ -136,6 +141,23 @@ fn parse_config(args: &[String]) -> ServiceConfig {
                     cfg.http_bind = Some(addr.clone());
                 }
             }
+            "--http-auth" => {
+                i += 1;
+                if let Some(pair) = args.get(i)
+                    && let Some((u, p)) = pair.split_once(':')
+                {
+                    cfg.http_auth = Some((u.to_string(), p.to_string()));
+                }
+            }
+            "--http-download" => {
+                cfg.http_download = true;
+            }
+            "--etp" => {
+                i += 1;
+                if let Some(addr) = args.get(i) {
+                    cfg.etp_bind = Some(addr.clone());
+                }
+            }
             "--cache-dir" => {
                 i += 1;
                 if let Some(dir) = args.get(i) {
@@ -146,6 +168,12 @@ fn parse_config(args: &[String]) -> ServiceConfig {
                 i += 1;
                 if let Some(path) = args.get(i) {
                     cfg.extra_folders.push(PathBuf::from(path));
+                }
+            }
+            "--efu" => {
+                i += 1;
+                if let Some(path) = args.get(i) {
+                    cfg.efu_files.push(PathBuf::from(path));
                 }
             }
             "--pipe" => {
@@ -169,6 +197,7 @@ fn run_console(args: &[String]) -> Result<(), String> {
         pipe = %cfg.pipe_name,
         cache_dir = %cfg.cache_dir.display(),
         http = ?cfg.http_bind,
+        etp = ?cfg.etp_bind,
         "starting everything-svc in console mode (Ctrl+C to exit)"
     );
     run_service_runtime(cfg, cancel)

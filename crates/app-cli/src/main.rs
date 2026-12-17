@@ -1,6 +1,7 @@
 use index_engine::{
-    CompiledQuery, IndexHandle, QueryCancelToken, SearchOptions, SortColumn, SortOrder,
-    VolumeIndex, format_filetime, load_snapshot, save_snapshot, search_volume_with_options,
+    BuiltInFilter, CompiledQuery, ExportRow, IndexHandle, QueryCancelToken, SearchOptions,
+    SortColumn, SortOrder, VolumeIndex, export_csv, export_efu, export_txt, format_filetime,
+    load_snapshot, save_snapshot, search_volume_with_options,
 };
 use ipc_protocol::{IpcClient, IpcRequest, IpcResponse};
 use ntfs_core::{
@@ -9,8 +10,9 @@ use ntfs_core::{
     VolumeIdentity, enumerate_ntfs_volumes, normalize_usn_records,
 };
 use std::collections::HashSet;
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 use tracing_subscriber::EnvFilter;
@@ -48,8 +50,13 @@ fn print_usage() {
         r#"es (rust-everything CLI) — Instant NTFS Search, Verification & Benchmark Tool
 
 USAGE:
-  es query <terms...> [--sort name|path|size|dm] [--desc] [-n <limit>] [--offset <N>] [--no-pinyin] [--details]
+  es query <terms...> [--filter all|audio|zip|doc|exe|folder|pic|video]
+                      [--sort name|path|size|dm|dc|ext|attrib] [--desc]
+                      [-n <limit>] [--offset <N>] [--no-pinyin] [--details]
+                      [--export <out.efu|out.csv|out.txt>]
+                      [--etp <host:port> [--etp-auth user:pass]]
   es stats                                       Query live everything-svc status over Named Pipe
+  es efu <file.efu>                              Mount an offline .efu file list into everything-svc
   es volumes                                     List mounted local NTFS volumes
   es scan <drive> [--db <path>] [-q <query>] [--sort ...] [--desc] [-n <limit>] [--no-repl]
   es verify <drive>                              Cross-check Raw $MFT parser vs kernel FSCTL_ENUM_USN_DATA
@@ -65,6 +72,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     match args[0].as_str() {
         "query" | "search" => cmd_service_query(&args[1..]),
         "stats" => cmd_service_stats(),
+        "efu" => cmd_load_efu(&args[1..]),
         "volumes" => cmd_volumes(),
         "scan" => cmd_scan(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -75,6 +83,24 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_load_efu(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("usage: es efu <file.efu>")?;
+    let client = IpcClient::connect_default().map_err(|e| e.to_string())?;
+    match client
+        .request(&IpcRequest::LoadEfu {
+            path: path.to_string(),
+        })
+        .map_err(|e| e.to_string())?
+    {
+        IpcResponse::Ack { message } => {
+            println!("{message}");
+            Ok(())
+        }
+        IpcResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected IPC response: {other:?}")),
+    }
+}
+
 fn cmd_service_query(args: &[String]) -> Result<(), String> {
     let mut sort_col = SortColumn::Name;
     let mut sort_desc = false;
@@ -82,6 +108,10 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
     let mut offset: u32 = 0;
     let mut pinyin_enabled = true;
     let mut details = false;
+    let mut filter = BuiltInFilter::All;
+    let mut export_path: Option<PathBuf> = None;
+    let mut etp_addr: Option<String> = None;
+    let mut etp_auth: Option<(String, String)> = None;
     let mut terms: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -89,8 +119,17 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--sort" | "-s" => {
                 i += 1;
-                let s = args.get(i).ok_or("--sort requires name|path|size|dm")?;
+                let s = args
+                    .get(i)
+                    .ok_or("--sort requires name|path|size|dm|dc|ext|attrib")?;
                 sort_col = SortColumn::parse_str(s).ok_or("invalid --sort column")?;
+            }
+            "--filter" | "-f" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or("--filter requires all|audio|zip|doc|exe|folder|pic|video")?;
+                filter = BuiltInFilter::from_key(s).ok_or("invalid --filter")?;
             }
             "--desc" => sort_desc = true,
             "--limit" | "-n" => {
@@ -109,6 +148,26 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --offset")?;
             }
+            "--export" | "-o" => {
+                i += 1;
+                export_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--export requires an output file path")?,
+                ));
+            }
+            "--etp" => {
+                i += 1;
+                etp_addr = Some(
+                    args.get(i)
+                        .ok_or("--etp requires host:port")?
+                        .clone(),
+                );
+            }
+            "--etp-auth" => {
+                i += 1;
+                let pair = args.get(i).ok_or("--etp-auth requires user:pass")?;
+                let (u, p) = pair.split_once(':').ok_or("--etp-auth expects user:pass")?;
+                etp_auth = Some((u.to_string(), p.to_string()));
+            }
             "--no-pinyin" => pinyin_enabled = false,
             "--details" | "-v" => details = true,
             other => terms.push(other.to_string()),
@@ -116,7 +175,19 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let query = terms.join(" ");
+    let raw_query = terms.join(" ");
+    let query = if filter.query_prefix().is_empty() {
+        raw_query
+    } else if raw_query.trim().is_empty() {
+        filter.query_prefix().to_string()
+    } else {
+        format!("{} {raw_query}", filter.query_prefix())
+    };
+
+    if let Some(addr) = etp_addr {
+        return query_etp_remote(&addr, etp_auth.as_ref(), &query, sort_col, sort_desc, offset, limit);
+    }
+
     let client = IpcClient::connect_default().map_err(|e| {
         format!("{e}. Start `everything-svc console` or install the Windows Service first.")
     })?;
@@ -137,7 +208,30 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
             total_matches,
             elapsed_us,
             rows,
+            ..
         } => {
+            if let Some(out_path) = export_path {
+                let exp_rows: Vec<ExportRow> = rows
+                    .iter()
+                    .map(|r| ExportRow {
+                        full_path: r.full_path.clone(),
+                        size: r.size,
+                        mtime: r.mtime,
+                        ctime: r.ctime,
+                        file_attributes: r.file_attributes,
+                        is_dir: r.is_dir,
+                    })
+                    .collect();
+                export_by_ext(&out_path, &exp_rows)?;
+                println!(
+                    "Exported {} rows (of {} total matches) to {}",
+                    exp_rows.len(),
+                    total_matches,
+                    out_path.display()
+                );
+                return Ok(());
+            }
+
             if details {
                 eprintln!(
                     "Matched {} items (showing {}) in {:.2} ms",
@@ -147,7 +241,7 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
                 );
                 for r in rows {
                     let kind = if r.is_dir { "<DIR>" } else { "     " };
-                    let sz = if r.is_dir {
+                    let sz = if r.size == 0 && r.is_dir {
                         String::new()
                     } else {
                         format_size(r.size)
@@ -165,6 +259,103 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
         IpcResponse::Error { message } => Err(message),
         other => Err(format!("unexpected IPC response: {other:?}")),
     }
+}
+
+fn export_by_ext(path: &Path, rows: &[ExportRow]) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("efu")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "csv" => export_csv(rows, path).map(|_| ()).map_err(|e| e.to_string()),
+        "txt" => export_txt(rows, path).map(|_| ()).map_err(|e| e.to_string()),
+        _ => export_efu(rows, path).map(|_| ()).map_err(|e| e.to_string()),
+    }
+}
+
+fn query_etp_remote(
+    addr: &str,
+    auth: Option<&(String, String)>,
+    query: &str,
+    sort_col: SortColumn,
+    sort_desc: bool,
+    offset: u32,
+    limit: u32,
+) -> Result<(), String> {
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("ETP connect {addr}: {e}"))?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line);
+
+    if let Some((u, p)) = auth {
+        writeln!(stream, "USER {u}\r").map_err(|e| e.to_string())?;
+        line.clear();
+        let _ = reader.read_line(&mut line);
+        writeln!(stream, "PASS {p}\r").map_err(|e| e.to_string())?;
+        line.clear();
+        let _ = reader.read_line(&mut line);
+        if !line.starts_with("230") {
+            return Err(format!("ETP login failed: {}", line.trim()));
+        }
+    }
+
+    let sort_token = match (sort_col, sort_desc) {
+        (SortColumn::Name, false) => "NAME_ASCENDING",
+        (SortColumn::Name, true) => "NAME_DESCENDING",
+        (SortColumn::Path, false) => "PATH_ASCENDING",
+        (SortColumn::Path, true) => "PATH_DESCENDING",
+        (SortColumn::Size, false) => "SIZE_ASCENDING",
+        (SortColumn::Size, true) => "SIZE_DESCENDING",
+        (SortColumn::DateModified, false) => "DATE_MODIFIED_ASCENDING",
+        (SortColumn::DateModified, true) => "DATE_MODIFIED_DESCENDING",
+        (SortColumn::DateCreated, false) => "DATE_CREATED_ASCENDING",
+        (SortColumn::DateCreated, true) => "DATE_CREATED_DESCENDING",
+        (SortColumn::Extension, false) => "EXTENSION_ASCENDING",
+        (SortColumn::Extension, true) => "EXTENSION_DESCENDING",
+        (SortColumn::Attributes, false) => "ATTRIBUTES_ASCENDING",
+        (SortColumn::Attributes, true) => "ATTRIBUTES_DESCENDING",
+    };
+
+    for cmd in [
+        format!("EVERYTHING SORT {sort_token}"),
+        format!("EVERYTHING OFFSET {offset}"),
+        format!("EVERYTHING COUNT {limit}"),
+        format!("EVERYTHING SEARCH {query}"),
+    ] {
+        writeln!(stream, "{cmd}\r").map_err(|e| e.to_string())?;
+        line.clear();
+        let _ = reader.read_line(&mut line);
+    }
+
+    writeln!(stream, "EVERYTHING QUERY\r").map_err(|e| e.to_string())?;
+    let mut cur_name: Option<String> = None;
+    let mut cur_path: Option<String> = None;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("200 End") {
+            if let Some(n) = cur_name.take() {
+                let p = cur_path.take().unwrap_or_default();
+                println!("{}\\{}", p.trim_end_matches('\\'), n);
+            }
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("FILE ").or_else(|| trimmed.strip_prefix("FOLDER ")) {
+            if let Some(n) = cur_name.take() {
+                let p = cur_path.take().unwrap_or_default();
+                println!("{}\\{}", p.trim_end_matches('\\'), n);
+            }
+            cur_name = Some(rest.to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("PATH ") {
+            cur_path = Some(rest.to_string());
+        }
+    }
+    let _ = writeln!(stream, "QUIT\r");
+    Ok(())
 }
 
 fn cmd_service_stats() -> Result<(), String> {

@@ -9,10 +9,9 @@ use std::path::Path;
 use std::time::Instant;
 
 const SNAPSHOT_MAGIC: [u8; 4] = *b"REVT";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2; // v2 includes ctimes, file_attrs, and recomputed folder sizes/depths
 const HEADER_SIZE: usize = 36;
 
-/// Statistics from saving or loading a `.db` snapshot file.
 #[derive(Debug, Clone, Copy)]
 pub struct SnapshotIoStats {
     pub entries: usize,
@@ -31,11 +30,6 @@ impl SnapshotIoStats {
     }
 }
 
-/// Persists `index` to `path` in LZ4-compressed binary format with CRC32 integrity verification
-/// and atomic temporary-file replacement.
-///
-/// Compacts the index first if there are pending tombstones or unsorted delta entries so the
-/// saved `.db` loads directly into a zero-fragmentation pre-sorted memory layout.
 pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoStats> {
     let started = Instant::now();
 
@@ -47,7 +41,7 @@ pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoS
     }
 
     let mut payload = Vec::with_capacity(
-        index.arena.used_bytes() + index.hot.len() * (8 + 4 + 4 + 2 + 8 + 8) + 256,
+        index.arena.used_bytes() + index.hot.len() * (8 + 4 + 4 + 2 + 8 + 8 + 8 + 4) + 256,
     );
     encode_payload(index, &mut payload);
 
@@ -65,7 +59,7 @@ pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoS
     let mut header = [0u8; HEADER_SIZE];
     header[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
     header[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    header[8..12].copy_from_slice(&0u32.to_le_bytes()); // flags
+    header[8..12].copy_from_slice(&0u32.to_le_bytes());
     header[12..20].copy_from_slice(&uncompressed_bytes.to_le_bytes());
     header[20..28].copy_from_slice(&compressed_bytes.to_le_bytes());
     header[28..32].copy_from_slice(&payload_crc.to_le_bytes());
@@ -98,7 +92,6 @@ pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoS
     })
 }
 
-/// Loads a `.db` snapshot file, verifying header magic, version, and CRC32 checksums.
 pub fn load_snapshot(path: &Path) -> Result<(VolumeIndex, SnapshotIoStats)> {
     let started = Instant::now();
     let file = File::open(path)?;
@@ -218,11 +211,18 @@ fn encode_payload(index: &VolumeIndex, out: &mut Vec<u8>) {
     for &s in &index.frn_seqs {
         out.extend_from_slice(&s.to_le_bytes());
     }
-    for &sz in &index.sizes {
-        out.extend_from_slice(&sz.to_le_bytes());
+    for (i, &sz) in index.sizes.iter().enumerate() {
+        let raw_sz = if index.hot[i].is_dir() { 0 } else { sz };
+        out.extend_from_slice(&raw_sz.to_le_bytes());
     }
     for &mt in &index.mtimes {
         out.extend_from_slice(&mt.to_le_bytes());
+    }
+    for &ct in &index.ctimes {
+        out.extend_from_slice(&ct.to_le_bytes());
+    }
+    for &fa in &index.file_attrs {
+        out.extend_from_slice(&fa.to_le_bytes());
     }
 }
 
@@ -273,7 +273,6 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
             name_loc: loc,
             meta_pack: meta,
         };
-        // Validate arena bounds on load so corrupted files never panic later.
         let chunk_idx = entry.name_loc.chunk_idx();
         let off = entry.name_loc.offset();
         let len = entry.name_len();
@@ -317,6 +316,16 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
         mtimes.push(c.read_i64()?);
     }
 
+    let mut ctimes = Vec::with_capacity(n);
+    for _ in 0..n {
+        ctimes.push(c.read_i64()?);
+    }
+
+    let mut file_attrs = Vec::with_capacity(n);
+    for _ in 0..n {
+        file_attrs.push(c.read_u32()?);
+    }
+
     let mut frn_lookup = FrnLookup::with_max_record(max_rec);
     for (idx, &rec) in frn_records.iter().enumerate() {
         if !hot[idx].is_deleted() {
@@ -324,7 +333,7 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
         }
     }
 
-    Ok(VolumeIndex {
+    let mut index = VolumeIndex {
         identity: VolumeIdentity {
             mount_point,
             device_path,
@@ -342,12 +351,18 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
         frn_seqs,
         sizes,
         mtimes,
+        ctimes,
+        file_attrs,
+        child_counts: Vec::new(),
+        depths: Vec::new(),
         root_entry_id,
         sorted_prefix_len,
         dirty_sorted_ids: HashSet::new(),
         deleted_count: 0,
         frn_lookup,
-    })
+    };
+    index.recompute_dir_aggregates();
+    Ok(index)
 }
 
 fn write_str(out: &mut Vec<u8>, s: &str) {
@@ -418,7 +433,6 @@ fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
 
     let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
     let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: Both paths are valid null-terminated UTF-16 buffers.
     unsafe {
         MoveFileExW(
             PCWSTR(src_w.as_ptr()),
@@ -467,7 +481,7 @@ mod tests {
                 file_attributes: FILE_ATTR_DIRECTORY,
                 size: 0,
                 mtime: 100,
-                ctime: 100,
+                ctime: 90,
             },
             MftEntry {
                 file_ref: FileRef::new(100, 1),
@@ -477,7 +491,7 @@ mod tests {
                 file_attributes: FILE_ATTR_DIRECTORY,
                 size: 0,
                 mtime: 200,
-                ctime: 200,
+                ctime: 150,
             },
             MftEntry {
                 file_ref: FileRef::new(101, 2),
@@ -487,7 +501,7 @@ mod tests {
                 file_attributes: FILE_ATTR_ARCHIVE,
                 size: 65_536,
                 mtime: 300,
-                ctime: 300,
+                ctime: 250,
             },
         ];
 
@@ -513,8 +527,13 @@ mod tests {
         assert_eq!(res.total_matches, 1);
         assert_eq!(loaded.full_path(res.hits[0]), r"D:\RustProject\设计方案.md");
         assert_eq!(loaded.size_of(res.hits[0]), 65_536);
+        assert_eq!(loaded.ctime_of(res.hits[0]), 250);
+        // Folder size recomputed automatically on load!
+        let dir_id = (0..loaded.len_slots() as u32)
+            .find(|&i| loaded.name_of(i) == "RustProject")
+            .unwrap();
+        assert_eq!(loaded.size_of(dir_id), 65_536);
 
-        // Flip a byte inside the compressed payload and ensure CRC catches corruption.
         let mut raw = std::fs::read(&db_path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;

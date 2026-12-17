@@ -5,11 +5,15 @@ const TAG_REQ_STATS: u8 = 2;
 const TAG_REQ_SEARCH: u8 = 3;
 const TAG_REQ_RESCAN: u8 = 4;
 const TAG_REQ_ADD_FOLDER: u8 = 5;
+const TAG_REQ_GET_VERSION: u8 = 6;
+const TAG_REQ_SET_EXCLUSIONS: u8 = 7;
+const TAG_REQ_LOAD_EFU: u8 = 8;
 
 const TAG_RESP_PONG: u8 = 101;
 const TAG_RESP_STATS: u8 = 102;
 const TAG_RESP_SEARCH: u8 = 103;
 const TAG_RESP_ACK: u8 = 104;
+const TAG_RESP_VERSION: u8 = 105;
 const TAG_RESP_ERROR: u8 = 255;
 
 /// Maximum single IPC frame size (64 MiB safety cap).
@@ -31,6 +35,13 @@ pub enum IpcRequest {
     AddFolder {
         path: String,
     },
+    GetIndexVersion,
+    SetExclusions {
+        fragments: Vec<String>,
+    },
+    LoadEfu {
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +49,10 @@ pub struct IpcRow {
     pub name: String,
     pub parent_path: String,
     pub full_path: String,
+    pub extension: String,
     pub size: u64,
     pub mtime: i64,
+    pub ctime: i64,
     pub is_dir: bool,
     pub file_attributes: u32,
 }
@@ -61,6 +74,7 @@ pub enum IpcResponse {
         service_pid: u32,
         total_entries: u64,
         volume_count: u32,
+        index_version: u64,
     },
     Stats {
         service_pid: u32,
@@ -69,10 +83,15 @@ pub enum IpcResponse {
     SearchResult {
         total_matches: u64,
         elapsed_us: u64,
+        index_version: u64,
         rows: Vec<IpcRow>,
     },
     Ack {
         message: String,
+    },
+    IndexVersion {
+        version: u64,
+        total_entries: u64,
     },
     Error {
         message: String,
@@ -105,6 +124,18 @@ pub fn encode_request(req: &IpcRequest) -> Vec<u8> {
             out.push(TAG_REQ_ADD_FOLDER);
             put_str(&mut out, path);
         }
+        IpcRequest::GetIndexVersion => out.push(TAG_REQ_GET_VERSION),
+        IpcRequest::SetExclusions { fragments } => {
+            out.push(TAG_REQ_SET_EXCLUSIONS);
+            out.extend_from_slice(&(fragments.len() as u32).to_le_bytes());
+            for f in fragments {
+                put_str(&mut out, f);
+            }
+        }
+        IpcRequest::LoadEfu { path } => {
+            out.push(TAG_REQ_LOAD_EFU);
+            put_str(&mut out, path);
+        }
     }
     out
 }
@@ -124,6 +155,16 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest> {
         }),
         TAG_REQ_RESCAN => Ok(IpcRequest::RescanAll),
         TAG_REQ_ADD_FOLDER => Ok(IpcRequest::AddFolder { path: r.str()? }),
+        TAG_REQ_GET_VERSION => Ok(IpcRequest::GetIndexVersion),
+        TAG_REQ_SET_EXCLUSIONS => {
+            let count = r.u32()? as usize;
+            let mut fragments = Vec::with_capacity(count.min(4096));
+            for _ in 0..count {
+                fragments.push(r.str()?);
+            }
+            Ok(IpcRequest::SetExclusions { fragments })
+        }
+        TAG_REQ_LOAD_EFU => Ok(IpcRequest::LoadEfu { path: r.str()? }),
         _ => Err(IpcError::Protocol("unknown IPC request tag")),
     }
 }
@@ -136,12 +177,14 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
             service_pid,
             total_entries,
             volume_count,
+            index_version,
         } => {
             out.push(TAG_RESP_PONG);
             put_str(&mut out, version);
             out.extend_from_slice(&service_pid.to_le_bytes());
             out.extend_from_slice(&total_entries.to_le_bytes());
             out.extend_from_slice(&volume_count.to_le_bytes());
+            out.extend_from_slice(&index_version.to_le_bytes());
         }
         IpcResponse::Stats {
             service_pid,
@@ -168,18 +211,22 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
         IpcResponse::SearchResult {
             total_matches,
             elapsed_us,
+            index_version,
             rows,
         } => {
             out.push(TAG_RESP_SEARCH);
             out.extend_from_slice(&total_matches.to_le_bytes());
             out.extend_from_slice(&elapsed_us.to_le_bytes());
+            out.extend_from_slice(&index_version.to_le_bytes());
             out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
             for row in rows {
                 put_str(&mut out, &row.name);
                 put_str(&mut out, &row.parent_path);
                 put_str(&mut out, &row.full_path);
+                put_str(&mut out, &row.extension);
                 out.extend_from_slice(&row.size.to_le_bytes());
                 out.extend_from_slice(&row.mtime.to_le_bytes());
+                out.extend_from_slice(&row.ctime.to_le_bytes());
                 out.push(u8::from(row.is_dir));
                 out.extend_from_slice(&row.file_attributes.to_le_bytes());
             }
@@ -187,6 +234,14 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
         IpcResponse::Ack { message } => {
             out.push(TAG_RESP_ACK);
             put_str(&mut out, message);
+        }
+        IpcResponse::IndexVersion {
+            version,
+            total_entries,
+        } => {
+            out.push(TAG_RESP_VERSION);
+            out.extend_from_slice(&version.to_le_bytes());
+            out.extend_from_slice(&total_entries.to_le_bytes());
         }
         IpcResponse::Error { message } => {
             out.push(TAG_RESP_ERROR);
@@ -204,6 +259,7 @@ pub fn decode_response(buf: &[u8]) -> Result<IpcResponse> {
             service_pid: r.u32()?,
             total_entries: r.u64()?,
             volume_count: r.u32()?,
+            index_version: r.u64()?,
         }),
         TAG_RESP_STATS => {
             let service_pid = r.u32()?;
@@ -233,15 +289,18 @@ pub fn decode_response(buf: &[u8]) -> Result<IpcResponse> {
         TAG_RESP_SEARCH => {
             let total_matches = r.u64()?;
             let elapsed_us = r.u64()?;
+            let index_version = r.u64()?;
             let count = r.u32()? as usize;
-            let mut rows = Vec::with_capacity(count.min(4096));
+            let mut rows = Vec::with_capacity(count.min(8192));
             for _ in 0..count {
                 rows.push(IpcRow {
                     name: r.str()?,
                     parent_path: r.str()?,
                     full_path: r.str()?,
+                    extension: r.str()?,
                     size: r.u64()?,
                     mtime: r.i64()?,
+                    ctime: r.i64()?,
                     is_dir: r.u8()? != 0,
                     file_attributes: r.u32()?,
                 });
@@ -249,10 +308,15 @@ pub fn decode_response(buf: &[u8]) -> Result<IpcResponse> {
             Ok(IpcResponse::SearchResult {
                 total_matches,
                 elapsed_us,
+                index_version,
                 rows,
             })
         }
         TAG_RESP_ACK => Ok(IpcResponse::Ack { message: r.str()? }),
+        TAG_RESP_VERSION => Ok(IpcResponse::IndexVersion {
+            version: r.u64()?,
+            total_entries: r.u64()?,
+        }),
         TAG_RESP_ERROR => Ok(IpcResponse::Error { message: r.str()? }),
         _ => Err(IpcError::Protocol("unknown IPC response tag")),
     }
@@ -328,19 +392,43 @@ mod tests {
         };
         assert_eq!(decode_request(&encode_request(&req)).unwrap(), req);
 
+        let ex_req = IpcRequest::SetExclusions {
+            fragments: vec![r"\node_modules\".into(), r"\.git\".into()],
+        };
+        assert_eq!(decode_request(&encode_request(&ex_req)).unwrap(), ex_req);
+
+        let efu_req = IpcRequest::LoadEfu {
+            path: r"D:\archive.efu".into(),
+        };
+        assert_eq!(decode_request(&encode_request(&efu_req)).unwrap(), efu_req);
+
+        assert_eq!(
+            decode_request(&encode_request(&IpcRequest::GetIndexVersion)).unwrap(),
+            IpcRequest::GetIndexVersion
+        );
+
         let resp = IpcResponse::SearchResult {
             total_matches: 42,
             elapsed_us: 1234,
+            index_version: 9,
             rows: vec![IpcRow {
                 name: "main.rs".into(),
                 parent_path: r"C:\proj\src".into(),
                 full_path: r"C:\proj\src\main.rs".into(),
+                extension: "rs".into(),
                 size: 4096,
                 mtime: 133_800_000_000_000_000,
+                ctime: 133_700_000_000_000_000,
                 is_dir: false,
                 file_attributes: 0x20,
             }],
         };
         assert_eq!(decode_response(&encode_response(&resp)).unwrap(), resp);
+
+        let ver = IpcResponse::IndexVersion {
+            version: 77,
+            total_entries: 2_500_000,
+        };
+        assert_eq!(decode_response(&encode_response(&ver)).unwrap(), ver);
     }
 }

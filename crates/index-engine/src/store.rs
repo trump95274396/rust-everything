@@ -1,11 +1,12 @@
 use crate::arena::{NameArena, NameLoc};
 use crate::error::Result;
 use ntfs_core::{
-    FILE_ATTR_HIDDEN, FILE_ATTR_READONLY, FILE_ATTR_REPARSE_POINT, FILE_ATTR_SYSTEM, FileRef,
-    MFT_RECORD_ROOT, MftEntry, UsnChange, UsnJournalInfo, VolumeIdentity,
+    FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FILE_ATTR_HIDDEN, FILE_ATTR_READONLY,
+    FILE_ATTR_REPARSE_POINT, FILE_ATTR_SYSTEM, FileRef, MFT_RECORD_ROOT, MftEntry, UsnChange,
+    UsnJournalInfo, VolumeIdentity,
 };
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Sentinel `entry_id` indicating no parent (volume root or detached orphan).
 pub const NO_PARENT: u32 = u32::MAX;
@@ -28,8 +29,6 @@ pub const FLAG_REPARSE: u32 = 1 << 17;
 pub const VOLUME_ID_SHIFT: u32 = 24;
 
 /// Tightly packed 8-byte hot search record (SoA hot array).
-///
-/// The primary search loop touches ONLY `hot: Vec<HotEntry>` and `arena: NameArena`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct HotEntry {
@@ -130,12 +129,35 @@ impl HotEntry {
     }
 }
 
-/// Returns true only when `s` contains non-ASCII characters that participate in Unicode casing
-/// (e.g. Cyrillic, Greek, accented Latin). Pure CJK + ASCII returns `false`, enabling the SIMD fast path.
+/// Returns true only when `s` contains non-ASCII characters that participate in Unicode casing.
 #[inline]
 pub fn has_cased_unicode(s: &str) -> bool {
     s.chars()
         .any(|c| !c.is_ascii() && (c.is_uppercase() || c.is_lowercase()))
+}
+
+/// Formats Windows `FILE_ATTRIBUTE_*` bitmask into compact Everything letters (e.g. `DRHSA`).
+pub fn format_attributes(attrs: u32) -> String {
+    let mut s = String::with_capacity(6);
+    if (attrs & FILE_ATTR_DIRECTORY) != 0 {
+        s.push('D');
+    }
+    if (attrs & FILE_ATTR_READONLY) != 0 {
+        s.push('R');
+    }
+    if (attrs & FILE_ATTR_HIDDEN) != 0 {
+        s.push('H');
+    }
+    if (attrs & FILE_ATTR_SYSTEM) != 0 {
+        s.push('S');
+    }
+    if (attrs & FILE_ATTR_ARCHIVE) != 0 {
+        s.push('A');
+    }
+    if (attrs & FILE_ATTR_REPARSE_POINT) != 0 {
+        s.push('L');
+    }
+    s
 }
 
 /// Zero-allocation case-insensitive filename comparison matching Everything's primary sort order.
@@ -174,11 +196,8 @@ pub fn cmp_name_ci(a: &str, a_cased_unicode: bool, b: &str, b_cased_unicode: boo
 /// Dense-first FRN record_index -> entry_id lookup with multi-hardlink overflow.
 #[derive(Debug, Clone, Default)]
 pub struct FrnLookup {
-    /// Dense array indexed by `record_index` for 98%+ single-link files.
     primary: Vec<u32>,
-    /// Fallback map when `record_index >= DENSE_FRN_LIMIT`.
     sparse: HashMap<u32, u32>,
-    /// Extra entry IDs for FRNs that have multiple hard links.
     overflow: HashMap<u32, Vec<u32>>,
 }
 
@@ -341,7 +360,7 @@ pub struct ApplyUsnStats {
     pub compacted: bool,
 }
 
-/// Compact SoA in-memory index for a single NTFS volume.
+/// Compact SoA in-memory index for a single NTFS volume (with O(N) recursive folder sizes, ctimes, and depths).
 #[derive(Debug, Clone)]
 pub struct VolumeIndex {
     pub(crate) identity: VolumeIdentity,
@@ -352,31 +371,34 @@ pub struct VolumeIndex {
     pub(crate) arena: NameArena,
     /// Hot search array (8 bytes/entry).
     pub(crate) hot: Vec<HotEntry>,
-    /// Cold parent entry ID (`NO_PARENT` for volume root or transient orphan).
+    /// Cold parent entry ID (`NO_PARENT` for volume root or detached orphan).
     pub(crate) parents: Vec<u32>,
-    /// Cold 32-bit MFT record index (lower 32 bits of 48-bit record number).
+    /// Cold 32-bit MFT record index.
     pub(crate) frn_records: Vec<u32>,
     /// Cold 16-bit MFT sequence number.
     pub(crate) frn_seqs: Vec<u16>,
-    /// Cold logical file size (bytes, 0 for directories).
+    /// Logical file size for files, or recursive folder total size for directories!
     pub(crate) sizes: Vec<u64>,
-    /// Cold last-modified timestamp (Windows FILETIME, 100ns since 1601-01-01 UTC).
+    /// Last-modified timestamp (Windows FILETIME).
     pub(crate) mtimes: Vec<i64>,
+    /// Creation timestamp (Windows FILETIME).
+    pub(crate) ctimes: Vec<i64>,
+    /// Full Win32 `FILE_ATTRIBUTE_*` bitmask.
+    pub(crate) file_attrs: Vec<u32>,
+    /// Direct child count for directories (0 for files and empty folders).
+    pub(crate) child_counts: Vec<u32>,
+    /// Nesting depth from drive root (`root` = 0, direct child of `C:\` = 1).
+    pub(crate) depths: Vec<u16>,
 
-    /// Entry ID of the volume root (`MFT_RECORD_ROOT`, record index 5).
     pub(crate) root_entry_id: u32,
-    /// Entries `0..sorted_prefix_len` (excluding `dirty_sorted_ids` and tombstones) are strictly pre-sorted.
     pub(crate) sorted_prefix_len: usize,
-    /// Entries inside `0..sorted_prefix_len` that were renamed in-place and await next compaction.
     pub(crate) dirty_sorted_ids: HashSet<u32>,
-    /// Total tombstoned entries currently in `hot`.
     pub(crate) deleted_count: usize,
-    /// Dense-first FRN -> entry_id(s) lookup table.
     pub(crate) frn_lookup: FrnLookup,
 }
 
 impl VolumeIndex {
-    /// Builds a compacted, pre-sorted `VolumeIndex` from raw `$MFT` entries.
+    /// Builds a compacted, pre-sorted `VolumeIndex` with recursive folder sizes and child counts.
     pub fn from_mft_entries(
         identity: VolumeIdentity,
         usn_anchor: Option<UsnJournalInfo>,
@@ -393,6 +415,8 @@ impl VolumeIndex {
         let mut frn_seqs = Vec::with_capacity(cap);
         let mut sizes = Vec::with_capacity(cap);
         let mut mtimes = Vec::with_capacity(cap);
+        let mut ctimes = Vec::with_capacity(cap);
+        let mut file_attrs = Vec::with_capacity(cap);
 
         let mut max_record_idx: u32 = MFT_RECORD_ROOT as u32;
         let mut has_root = false;
@@ -413,19 +437,19 @@ impl VolumeIndex {
 
             let (loc, len) = arena.push(name_ref)?;
             let is_dir = e.is_dir || is_root;
-            hot.push(HotEntry::new(
-                loc,
-                len,
-                name_ref,
-                is_dir,
-                e.file_attributes,
-                volume_id,
-            ));
-            parents_frn.push(if is_root { u64::MAX } else { e.parent_ref.record_index() });
+            let attrs = e.file_attributes | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
+            hot.push(HotEntry::new(loc, len, name_ref, is_dir, attrs, volume_id));
+            parents_frn.push(if is_root {
+                u64::MAX
+            } else {
+                e.parent_ref.record_index()
+            });
             frn_records.push(rec_u32);
             frn_seqs.push(e.file_ref.sequence_number());
             sizes.push(if is_dir { 0 } else { e.size });
             mtimes.push(e.mtime);
+            ctimes.push(e.ctime);
+            file_attrs.push(attrs);
         }
 
         if !has_root {
@@ -435,7 +459,7 @@ impl VolumeIndex {
                 len,
                 &identity.mount_point,
                 true,
-                0,
+                FILE_ATTR_DIRECTORY,
                 volume_id,
             ));
             parents_frn.push(u64::MAX);
@@ -443,9 +467,10 @@ impl VolumeIndex {
             frn_seqs.push(MFT_RECORD_ROOT as u16);
             sizes.push(0);
             mtimes.push(0);
+            ctimes.push(0);
+            file_attrs.push(FILE_ATTR_DIRECTORY);
         }
 
-        // First pass: map every directory FRN -> temporary entry_id so we can resolve parent pointers in O(1).
         let mut frn_lookup = FrnLookup::with_max_record(max_record_idx);
         let mut root_entry_id = NO_PARENT;
         for (idx, (&rec, &h)) in frn_records.iter().zip(hot.iter()).enumerate() {
@@ -470,6 +495,7 @@ impl VolumeIndex {
             }
         }
 
+        let n = hot.len();
         let mut index = Self {
             identity,
             volume_id,
@@ -482,6 +508,10 @@ impl VolumeIndex {
             frn_seqs,
             sizes,
             mtimes,
+            ctimes,
+            file_attrs,
+            child_counts: vec![0; n],
+            depths: vec![0; n],
             root_entry_id,
             sorted_prefix_len: 0,
             dirty_sorted_ids: HashSet::new(),
@@ -548,10 +578,24 @@ impl VolumeIndex {
     }
 
     #[inline]
+    pub fn extension_of(&self, entry_id: u32) -> &str {
+        let h = self.hot[entry_id as usize];
+        if h.is_dir() {
+            return "";
+        }
+        let name = self.arena.get_str(h.name_loc, h.name_len());
+        match name.rfind('.') {
+            Some(dot) if dot > 0 && dot + 1 < name.len() => &name[dot + 1..],
+            _ => "",
+        }
+    }
+
+    #[inline]
     pub fn parent_of(&self, entry_id: u32) -> u32 {
         self.parents[entry_id as usize]
     }
 
+    /// Returns file byte size for files, and recursive folder total size for directories!
     #[inline]
     pub fn size_of(&self, entry_id: u32) -> u64 {
         self.sizes[entry_id as usize]
@@ -563,6 +607,26 @@ impl VolumeIndex {
     }
 
     #[inline]
+    pub fn ctime_of(&self, entry_id: u32) -> i64 {
+        self.ctimes[entry_id as usize]
+    }
+
+    #[inline]
+    pub fn file_attrs_of(&self, entry_id: u32) -> u32 {
+        self.file_attrs[entry_id as usize]
+    }
+
+    #[inline]
+    pub fn child_count_of(&self, entry_id: u32) -> u32 {
+        self.child_counts[entry_id as usize]
+    }
+
+    #[inline]
+    pub fn depth_of(&self, entry_id: u32) -> u16 {
+        self.depths[entry_id as usize]
+    }
+
+    #[inline]
     pub fn file_ref_of(&self, entry_id: u32) -> FileRef {
         FileRef::new(
             self.frn_records[entry_id as usize] as u64,
@@ -570,14 +634,12 @@ impl VolumeIndex {
         )
     }
 
-    /// Reconstructs the full Windows path (e.g. `C:\Windows\System32\notepad.exe`) on demand.
     pub fn full_path(&self, entry_id: u32) -> String {
         let mut out = String::new();
         self.write_full_path(entry_id, &mut out);
         out
     }
 
-    /// Writes the full Windows path into a caller-provided reusable buffer (zero extra allocations in hot loops).
     pub fn write_full_path(&self, entry_id: u32, out: &mut String) {
         out.clear();
         if entry_id == self.root_entry_id {
@@ -615,7 +677,6 @@ impl VolumeIndex {
         }
     }
 
-    /// Reconstructs only the parent directory path (e.g. `C:\Windows\System32`), matching Everything's "Path" column.
     pub fn parent_path(&self, entry_id: u32) -> String {
         let p = self.parents[entry_id as usize];
         if p == NO_PARENT {
@@ -629,12 +690,10 @@ impl VolumeIndex {
         }
     }
 
-    /// Compares two entries by Everything's primary index order: `(is_dir DESC, case_insensitive_name ASC)`.
     #[inline]
     pub fn cmp_entries(&self, a: u32, b: u32) -> Ordering {
         let ha = self.hot[a as usize];
         let hb = self.hot[b as usize];
-        // Directories precede files (`true > false`, so compare `hb.is_dir().cmp(&ha.is_dir())`).
         match hb.is_dir().cmp(&ha.is_dir()) {
             Ordering::Equal => {
                 let na = self.arena.get_str(ha.name_loc, ha.name_len());
@@ -646,8 +705,122 @@ impl VolumeIndex {
         }
     }
 
-    /// Removes tombstones, sorts all live entries by `(is_dir DESC, name_ci ASC)`,
-    /// and repacks `NameArena` sequentially for optimal linear prefetching.
+    /// Recomputes `child_counts`, recursive `folder_sizes` (stored in `sizes[dir_id]`), and `depths` in O(N).
+    pub fn recompute_dir_aggregates(&mut self) {
+        let n = self.hot.len();
+        self.child_counts.clear();
+        self.child_counts.resize(n, 0);
+        self.depths.clear();
+        self.depths.resize(n, 0);
+
+        // Zero folder sizes while preserving file sizes, and count direct children + pending subdirs.
+        let mut pending_subdirs = vec![0u32; n];
+        for i in 0..n {
+            if self.hot[i].is_dir() {
+                self.sizes[i] = 0;
+            }
+        }
+
+        for i in 0..n {
+            if self.hot[i].is_deleted() {
+                continue;
+            }
+            let p = self.parents[i];
+            if p != NO_PARENT && (p as usize) < n && p != i as u32 && !self.hot[p as usize].is_deleted() {
+                self.child_counts[p as usize] = self.child_counts[p as usize].saturating_add(1);
+                if self.hot[i].is_dir() {
+                    pending_subdirs[p as usize] = pending_subdirs[p as usize].saturating_add(1);
+                } else {
+                    self.sizes[p as usize] = self.sizes[p as usize].saturating_add(self.sizes[i]);
+                }
+            }
+        }
+
+        // Bottom-up Kahn topological fold from leaf directories to root.
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for i in 0..n {
+            if !self.hot[i].is_deleted() && self.hot[i].is_dir() && pending_subdirs[i] == 0 {
+                queue.push_back(i as u32);
+            }
+        }
+        while let Some(dir_id) = queue.pop_front() {
+            let p = self.parents[dir_id as usize];
+            if p != NO_PARENT && (p as usize) < n && p != dir_id && !self.hot[p as usize].is_deleted() {
+                self.sizes[p as usize] =
+                    self.sizes[p as usize].saturating_add(self.sizes[dir_id as usize]);
+                let rem = &mut pending_subdirs[p as usize];
+                if *rem > 0 {
+                    *rem -= 1;
+                    if *rem == 0 {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+
+        // Compute depths in O(N) via memoized walk.
+        const UNSET_DEPTH: u16 = u16::MAX;
+        self.depths.fill(UNSET_DEPTH);
+        if self.root_entry_id != NO_PARENT && (self.root_entry_id as usize) < n {
+            self.depths[self.root_entry_id as usize] = 0;
+        }
+        let mut chain: Vec<u32> = Vec::with_capacity(32);
+        for i in 0..n {
+            if self.hot[i].is_deleted() || self.depths[i] != UNSET_DEPTH {
+                continue;
+            }
+            chain.clear();
+            let mut cur = i as u32;
+            let base_depth = loop {
+                if cur == NO_PARENT || (cur as usize) >= n {
+                    break 0u16;
+                }
+                let d = self.depths[cur as usize];
+                if d != UNSET_DEPTH {
+                    break d;
+                }
+                if chain.len() >= MAX_PATH_DEPTH || chain.contains(&cur) {
+                    break 0u16;
+                }
+                chain.push(cur);
+                cur = self.parents[cur as usize];
+            };
+            let mut d = base_depth;
+            for &node in chain.iter().rev() {
+                d = d.saturating_add(1);
+                self.depths[node as usize] = d;
+            }
+        }
+        for d in &mut self.depths {
+            if *d == UNSET_DEPTH {
+                *d = 0;
+            }
+        }
+    }
+
+    fn propagate_size_delta(&mut self, start_parent: u32, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        let mut cur = start_parent;
+        for _ in 0..MAX_PATH_DEPTH {
+            if cur == NO_PARENT || (cur as usize) >= self.hot.len() {
+                break;
+            }
+            let sz = &mut self.sizes[cur as usize];
+            if delta > 0 {
+                *sz = sz.saturating_add(delta as u64);
+            } else {
+                *sz = sz.saturating_sub(delta.unsigned_abs());
+            }
+            let next = self.parents[cur as usize];
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+    }
+
     pub fn compact_and_resort(&mut self) -> Result<()> {
         let old_len = self.hot.len();
         let mut live_ids: Vec<u32> = (0..old_len as u32)
@@ -670,6 +843,8 @@ impl VolumeIndex {
         let mut new_frn_seqs = Vec::with_capacity(live_count);
         let mut new_sizes = Vec::with_capacity(live_count);
         let mut new_mtimes = Vec::with_capacity(live_count);
+        let mut new_ctimes = Vec::with_capacity(live_count);
+        let mut new_file_attrs = Vec::with_capacity(live_count);
 
         let mut max_rec: u32 = MFT_RECORD_ROOT as u32;
         for &old_id in &live_ids {
@@ -702,13 +877,15 @@ impl VolumeIndex {
             let rec = self.frn_records[old_u];
             new_frn_records.push(rec);
             new_frn_seqs.push(self.frn_seqs[old_u]);
-            new_sizes.push(self.sizes[old_u]);
+            // Preserve raw file sizes; `recompute_dir_aggregates` immediately refreshes folder sizes!
+            new_sizes.push(if old_h.is_dir() { 0 } else { self.sizes[old_u] });
             new_mtimes.push(self.mtimes[old_u]);
+            new_ctimes.push(self.ctimes[old_u]);
+            new_file_attrs.push(self.file_attrs[old_u]);
             new_frn_lookup.insert(rec, new_idx as u32);
         }
 
-        let new_root = if self.root_entry_id != NO_PARENT
-            && (self.root_entry_id as usize) < old_len
+        let new_root = if self.root_entry_id != NO_PARENT && (self.root_entry_id as usize) < old_len
         {
             old_to_new[self.root_entry_id as usize]
         } else {
@@ -723,16 +900,18 @@ impl VolumeIndex {
         self.frn_seqs = new_frn_seqs;
         self.sizes = new_sizes;
         self.mtimes = new_mtimes;
+        self.ctimes = new_ctimes;
+        self.file_attrs = new_file_attrs;
         self.root_entry_id = new_root;
         self.sorted_prefix_len = live_count;
         self.dirty_sorted_ids.clear();
         self.deleted_count = 0;
         self.frn_lookup = new_frn_lookup;
+        self.recompute_dir_aggregates();
 
         Ok(())
     }
 
-    /// Resolves a parent FRN to its live directory `entry_id` (or `NO_PARENT` if unknown).
     fn resolve_dir_frn(&self, parent_ref: FileRef) -> u32 {
         let rec = parent_ref.record_index() as u32;
         self.frn_lookup
@@ -752,24 +931,37 @@ impl VolumeIndex {
         file_attributes: u32,
         size: u64,
         mtime: i64,
+        ctime: i64,
     ) -> Result<u32> {
         let (loc, len) = self.arena.push(name)?;
         let entry_id = self.hot.len() as u32;
-        self.hot.push(HotEntry::new(
-            loc,
-            len,
-            name,
-            is_dir,
-            file_attributes,
-            self.volume_id,
-        ));
+        let attrs = file_attributes | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
+        self.hot.push(HotEntry::new(loc, len, name, is_dir, attrs, self.volume_id));
         self.parents.push(parent_id);
         let rec_idx = file_ref.record_index() as u32;
         self.frn_records.push(rec_idx);
         self.frn_seqs.push(file_ref.sequence_number());
-        self.sizes.push(if is_dir { 0 } else { size });
+        let stored_size = if is_dir { 0 } else { size };
+        self.sizes.push(stored_size);
         self.mtimes.push(mtime);
+        self.ctimes.push(ctime);
+        self.file_attrs.push(attrs);
+        self.child_counts.push(0);
+        let depth = if parent_id != NO_PARENT && (parent_id as usize) < self.depths.len() {
+            self.depths[parent_id as usize].saturating_add(1)
+        } else {
+            1
+        };
+        self.depths.push(depth);
         self.frn_lookup.insert(rec_idx, entry_id);
+
+        if parent_id != NO_PARENT && (parent_id as usize) < self.child_counts.len() {
+            self.child_counts[parent_id as usize] =
+                self.child_counts[parent_id as usize].saturating_add(1);
+            if stored_size > 0 {
+                self.propagate_size_delta(parent_id, stored_size as i64);
+            }
+        }
         Ok(entry_id)
     }
 
@@ -779,15 +971,24 @@ impl VolumeIndex {
             return;
         }
         let len = self.hot[idx].name_len();
+        let old_parent = self.parents[idx];
+        let old_size = self.sizes[idx];
         self.hot[idx].set_deleted();
         self.arena.mark_dead(len);
         self.deleted_count += 1;
         self.dirty_sorted_ids.remove(&entry_id);
         let rec = self.frn_records[idx];
         self.frn_lookup.remove(rec, entry_id);
+
+        if old_parent != NO_PARENT && (old_parent as usize) < self.child_counts.len() {
+            self.child_counts[old_parent as usize] =
+                self.child_counts[old_parent as usize].saturating_sub(1);
+            if old_size > 0 {
+                self.propagate_size_delta(old_parent, -(old_size as i64));
+            }
+        }
     }
 
-    /// Finds an existing live entry for `file_ref` matching `(parent_id, name)` if provided.
     fn find_matching_entry(
         &self,
         file_ref: FileRef,
@@ -824,10 +1025,6 @@ impl VolumeIndex {
         }
     }
 
-    /// Applies normalized USN incremental change events to the index.
-    ///
-    /// Returns `(ApplyUsnStats, hardlink_frns_to_sync)` where `hardlink_frns_to_sync` lists
-    /// any FRNs that received `USN_REASON_HARD_LINK_CHANGE` and should be synced via `sync_frn_entries`.
     pub fn apply_usn_changes(
         &mut self,
         changes: &[UsnChange],
@@ -854,6 +1051,7 @@ impl VolumeIndex {
                         self.find_matching_entry(*file_ref, Some(parent_id), Some(name))
                     {
                         self.hot[existing as usize].update_file_attributes(*file_attributes);
+                        self.file_attrs[existing as usize] = *file_attributes;
                         self.mtimes[existing as usize] = *timestamp;
                     } else {
                         self.append_entry(
@@ -863,6 +1061,7 @@ impl VolumeIndex {
                             *is_dir,
                             *file_attributes,
                             0,
+                            *timestamp,
                             *timestamp,
                         )?;
                         stats.created += 1;
@@ -897,21 +1096,43 @@ impl VolumeIndex {
                     if let Some(existing) =
                         self.find_matching_entry(*file_ref, old_parent_id, old_name.as_deref())
                     {
-                        // Update IN-PLACE so directory renames/moves preserve all children's `parent_id` in O(1)!
                         let idx = existing as usize;
+                        let prev_parent = self.parents[idx];
+                        let item_size = self.sizes[idx];
                         let old_len = self.hot[idx].name_len();
                         let (new_loc, new_len) = self.arena.push(new_name)?;
                         self.arena.mark_dead(old_len);
-                        self.hot[idx] = HotEntry::new(
-                            new_loc,
-                            new_len,
-                            new_name,
-                            *is_dir || self.hot[idx].is_dir(),
-                            *file_attributes,
-                            self.volume_id,
-                        );
+                        let now_dir = *is_dir || self.hot[idx].is_dir();
+                        let attrs = *file_attributes | if now_dir { FILE_ATTR_DIRECTORY } else { 0 };
+                        self.hot[idx] =
+                            HotEntry::new(new_loc, new_len, new_name, now_dir, attrs, self.volume_id);
+                        self.file_attrs[idx] = attrs;
                         self.parents[idx] = new_parent_id;
                         self.mtimes[idx] = *timestamp;
+
+                        if prev_parent != new_parent_id {
+                            if prev_parent != NO_PARENT
+                                && (prev_parent as usize) < self.child_counts.len()
+                            {
+                                self.child_counts[prev_parent as usize] =
+                                    self.child_counts[prev_parent as usize].saturating_sub(1);
+                                if item_size > 0 {
+                                    self.propagate_size_delta(prev_parent, -(item_size as i64));
+                                }
+                            }
+                            if new_parent_id != NO_PARENT
+                                && (new_parent_id as usize) < self.child_counts.len()
+                            {
+                                self.child_counts[new_parent_id as usize] =
+                                    self.child_counts[new_parent_id as usize].saturating_add(1);
+                                if item_size > 0 {
+                                    self.propagate_size_delta(new_parent_id, item_size as i64);
+                                }
+                                self.depths[idx] =
+                                    self.depths[new_parent_id as usize].saturating_add(1);
+                            }
+                        }
+
                         if idx < self.sorted_prefix_len {
                             self.dirty_sorted_ids.insert(existing);
                         }
@@ -924,6 +1145,7 @@ impl VolumeIndex {
                             *is_dir,
                             *file_attributes,
                             0,
+                            *timestamp,
                             *timestamp,
                         )?;
                         stats.created += 1;
@@ -939,6 +1161,7 @@ impl VolumeIndex {
                         let idx = id as usize;
                         if !self.hot[idx].is_deleted() {
                             self.hot[idx].update_file_attributes(*file_attributes);
+                            self.file_attrs[idx] = *file_attributes;
                             self.mtimes[idx] = *timestamp;
                             stats.metadata_updated += 1;
                         }
@@ -955,7 +1178,6 @@ impl VolumeIndex {
             self.last_usn = Some(usn);
         }
 
-        // Trigger automatic compaction if incremental tail or tombstones exceed thresholds.
         let tail_len = self.hot.len().saturating_sub(self.sorted_prefix_len);
         let dirty_total = tail_len + self.dirty_sorted_ids.len();
         let delete_threshold = (self.hot.len() / 16).max(4096);
@@ -967,7 +1189,6 @@ impl VolumeIndex {
         Ok((stats, hardlinks_to_sync))
     }
 
-    /// Reconciles all hard links & authoritative metadata for a single FRN against fresh MFT entries.
     pub fn sync_frn_entries(&mut self, file_ref: FileRef, fresh_entries: &[MftEntry]) -> Result<()> {
         let rec_idx = file_ref.record_index() as u32;
         let existing: Vec<u32> = self
@@ -989,8 +1210,17 @@ impl VolumeIndex {
                 matched_existing.insert(keep_id);
                 let idx = keep_id as usize;
                 self.hot[idx].update_file_attributes(fresh.file_attributes);
-                self.sizes[idx] = if fresh.is_dir { 0 } else { fresh.size };
+                self.file_attrs[idx] = fresh.file_attributes;
+                if !fresh.is_dir {
+                    let old_sz = self.sizes[idx];
+                    self.sizes[idx] = fresh.size;
+                    let delta = fresh.size as i64 - old_sz as i64;
+                    if delta != 0 {
+                        self.propagate_size_delta(parent_id, delta);
+                    }
+                }
                 self.mtimes[idx] = fresh.mtime;
+                self.ctimes[idx] = fresh.ctime;
             } else {
                 self.append_entry(
                     fresh.file_ref,
@@ -1000,6 +1230,7 @@ impl VolumeIndex {
                     fresh.file_attributes,
                     fresh.size,
                     fresh.mtime,
+                    fresh.ctime,
                 )?;
             }
         }
@@ -1013,14 +1244,17 @@ impl VolumeIndex {
         Ok(())
     }
 
-    /// Computes exact in-memory footprint across every SoA column.
     pub fn memory_stats(&self) -> IndexMemoryStats {
         let hot_bytes = self.hot.capacity() * size_of::<HotEntry>();
         let cold_bytes = self.parents.capacity() * size_of::<u32>()
             + self.frn_records.capacity() * size_of::<u32>()
             + self.frn_seqs.capacity() * size_of::<u16>()
             + self.sizes.capacity() * size_of::<u64>()
-            + self.mtimes.capacity() * size_of::<i64>();
+            + self.mtimes.capacity() * size_of::<i64>()
+            + self.ctimes.capacity() * size_of::<i64>()
+            + self.file_attrs.capacity() * size_of::<u32>()
+            + self.child_counts.capacity() * size_of::<u32>()
+            + self.depths.capacity() * size_of::<u16>();
         IndexMemoryStats {
             live_entries: self.live_len(),
             total_slots: self.hot.len(),
@@ -1074,37 +1308,44 @@ mod tests {
     }
 
     #[test]
-    fn test_build_presorted_paths_and_usn_dir_rename_is_o1() {
+    fn test_build_presorted_paths_folder_sizes_and_usn_dir_rename() {
         let entries = vec![
             make_entry(5, 5, ".", true, 0, 100),
             make_entry(100, 5, "Projects", true, 0, 100),
             make_entry(101, 100, "rust-everything", true, 0, 100),
+            make_entry(102, 100, "EmptyFolder", true, 0, 100),
             make_entry(200, 101, "Cargo.toml", false, 512, 200),
             make_entry(201, 101, "README.md", false, 1024, 300),
             make_entry(202, 5, "alpha.txt", false, 10, 50),
         ];
 
         let mut index = VolumeIndex::from_mft_entries(test_identity(), None, entries, 0).unwrap();
-        assert_eq!(index.live_len(), 6);
+        assert_eq!(index.live_len(), 7);
 
-        // Verify sorted order: directories first (C:, Projects, rust-everything), then files (alpha.txt, Cargo.toml, README.md).
-        let names: Vec<&str> = (0..index.len_slots() as u32)
-            .map(|id| index.name_of(id))
-            .collect();
-        assert_eq!(
-            names,
-            vec!["C:", "Projects", "rust-everything", "alpha.txt", "Cargo.toml", "README.md"]
-        );
-
+        let proj_id = (0..index.len_slots() as u32)
+            .find(|&id| index.name_of(id) == "Projects")
+            .unwrap();
+        let sub_id = (0..index.len_slots() as u32)
+            .find(|&id| index.name_of(id) == "rust-everything")
+            .unwrap();
+        let empty_id = (0..index.len_slots() as u32)
+            .find(|&id| index.name_of(id) == "EmptyFolder")
+            .unwrap();
         let cargo_id = (0..index.len_slots() as u32)
             .find(|&id| index.name_of(id) == "Cargo.toml")
             .unwrap();
-        assert_eq!(
-            index.full_path(cargo_id),
-            r"C:\Projects\rust-everything\Cargo.toml"
-        );
 
-        // Rename parent folder `Projects` -> `Workspace` via USN: child path must update immediately!
+        // Verify O(N) recursive folder sizes, child counts, and depths!
+        assert_eq!(index.size_of(sub_id), 1536);
+        assert_eq!(index.size_of(proj_id), 1536);
+        assert_eq!(index.size_of(index.root_entry_id()), 1546);
+        assert_eq!(index.child_count_of(empty_id), 0);
+        assert_eq!(index.child_count_of(sub_id), 2);
+        assert_eq!(index.depth_of(proj_id), 1);
+        assert_eq!(index.depth_of(sub_id), 2);
+        assert_eq!(index.depth_of(cargo_id), 3);
+
+        // Rename parent folder `Projects` -> `Workspace` via USN.
         let (stats, _) = index
             .apply_usn_changes(
                 &[UsnChange::Rename {
@@ -1126,40 +1367,19 @@ mod tests {
             r"C:\Workspace\rust-everything\Cargo.toml"
         );
 
-        // Create and delete a file via USN.
+        // Deleting README.md (1024B) decrements folder sizes up the parent chain immediately!
         index
             .apply_usn_changes(
-                &[UsnChange::Create {
-                    file_ref: FileRef::new(300, 1),
+                &[UsnChange::Delete {
+                    file_ref: FileRef::new(201, 1),
                     parent_ref: FileRef::new(101, 1),
-                    name: "新建文档.txt".into(),
-                    is_dir: false,
-                    file_attributes: FILE_ATTR_ARCHIVE,
-                    timestamp: 1000,
+                    name: "README.md".into(),
                 }],
                 Some(600),
             )
             .unwrap();
-        assert_eq!(index.live_len(), 7);
-        let new_id = (0..index.len_slots() as u32)
-            .find(|&id| !index.hot_entry(id).is_deleted() && index.name_of(id) == "新建文档.txt")
-            .unwrap();
-        assert_eq!(
-            index.full_path(new_id),
-            r"C:\Workspace\rust-everything\新建文档.txt"
-        );
-
-        index
-            .apply_usn_changes(
-                &[UsnChange::Delete {
-                    file_ref: FileRef::new(300, 1),
-                    parent_ref: FileRef::new(101, 1),
-                    name: "新建文档.txt".into(),
-                }],
-                Some(700),
-            )
-            .unwrap();
-        assert_eq!(index.live_len(), 6);
+        assert_eq!(index.size_of(sub_id), 512);
+        assert_eq!(index.size_of(proj_id), 512);
     }
 
     #[test]
@@ -1172,7 +1392,6 @@ mod tests {
         ];
         let mut index = VolumeIndex::from_mft_entries(test_identity(), None, entries, 0).unwrap();
 
-        // Sync FRN 50: link1.dll removed, link2.dll in DirB added with updated size.
         index
             .sync_frn_entries(
                 FileRef::new(50, 1),

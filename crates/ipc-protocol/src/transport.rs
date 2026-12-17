@@ -305,10 +305,11 @@ mod tests {
             server.accept().expect("accept client");
             server.serve_loop(|req| match req {
                 IpcRequest::Ping => IpcResponse::Pong {
-                    version: "0.2.0".into(),
+                    version: "1.0.0".into(),
                     service_pid: 1234,
                     total_entries: 99_999,
                     volume_count: 2,
+                    index_version: 5,
                 },
                 _ => IpcResponse::Ack {
                     message: "ok".into(),
@@ -321,10 +322,11 @@ mod tests {
         assert_eq!(
             resp,
             IpcResponse::Pong {
-                version: "0.2.0".into(),
+                version: "1.0.0".into(),
                 service_pid: 1234,
                 total_entries: 99_999,
                 volume_count: 2,
+                index_version: 5,
             }
         );
         drop(client);
