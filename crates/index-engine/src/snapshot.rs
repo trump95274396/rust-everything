@@ -1,0 +1,526 @@
+use crate::arena::{NameArena, NameLoc};
+use crate::error::{EngineError, Result};
+use crate::store::{FrnLookup, HotEntry, NO_PARENT, VolumeIndex};
+use ntfs_core::{MFT_RECORD_ROOT, VolumeIdentity};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::time::Instant;
+
+const SNAPSHOT_MAGIC: [u8; 4] = *b"REVT";
+const SNAPSHOT_VERSION: u32 = 1;
+const HEADER_SIZE: usize = 36;
+
+/// Statistics from saving or loading a `.db` snapshot file.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotIoStats {
+    pub entries: usize,
+    pub uncompressed_bytes: u64,
+    pub compressed_bytes: u64,
+    pub elapsed_ms: f64,
+}
+
+impl SnapshotIoStats {
+    pub fn compression_ratio(&self) -> f64 {
+        if self.compressed_bytes == 0 {
+            1.0
+        } else {
+            self.uncompressed_bytes as f64 / self.compressed_bytes as f64
+        }
+    }
+}
+
+/// Persists `index` to `path` in LZ4-compressed binary format with CRC32 integrity verification
+/// and atomic temporary-file replacement.
+///
+/// Compacts the index first if there are pending tombstones or unsorted delta entries so the
+/// saved `.db` loads directly into a zero-fragmentation pre-sorted memory layout.
+pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoStats> {
+    let started = Instant::now();
+
+    if index.deleted_count > 0
+        || !index.dirty_sorted_ids.is_empty()
+        || index.sorted_prefix_len != index.hot.len()
+    {
+        index.compact_and_resort()?;
+    }
+
+    let mut payload = Vec::with_capacity(
+        index.arena.used_bytes() + index.hot.len() * (8 + 4 + 4 + 2 + 8 + 8) + 256,
+    );
+    encode_payload(index, &mut payload);
+
+    let uncompressed_bytes = payload.len() as u64;
+    let payload_crc = crc32fast::hash(&payload);
+
+    let mut compressed = Vec::with_capacity(payload.len() / 2);
+    {
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(&mut compressed);
+        encoder.write_all(&payload)?;
+        encoder.finish().map_err(std::io::Error::other)?;
+    }
+    let compressed_bytes = compressed.len() as u64;
+
+    let mut header = [0u8; HEADER_SIZE];
+    header[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
+    header[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&0u32.to_le_bytes()); // flags
+    header[12..20].copy_from_slice(&uncompressed_bytes.to_le_bytes());
+    header[20..28].copy_from_slice(&compressed_bytes.to_le_bytes());
+    header[28..32].copy_from_slice(&payload_crc.to_le_bytes());
+    let header_crc = crc32fast::hash(&header[0..32]);
+    header[32..36].copy_from_slice(&header_crc.to_le_bytes());
+
+    let tmp_path = path.with_extension("db.tmp");
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    {
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        writer.write_all(&header)?;
+        writer.write_all(&compressed)?;
+        writer.flush()?;
+        writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    }
+
+    atomic_replace(&tmp_path, path)?;
+
+    Ok(SnapshotIoStats {
+        entries: index.live_len(),
+        uncompressed_bytes,
+        compressed_bytes: compressed_bytes + HEADER_SIZE as u64,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Loads a `.db` snapshot file, verifying header magic, version, and CRC32 checksums.
+pub fn load_snapshot(path: &Path) -> Result<(VolumeIndex, SnapshotIoStats)> {
+    let started = Instant::now();
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+
+    let mut header = [0u8; HEADER_SIZE];
+    reader.read_exact(&mut header).map_err(|_| {
+        EngineError::InvalidSnapshot("file smaller than 36-byte snapshot header")
+    })?;
+
+    if header[0..4] != SNAPSHOT_MAGIC {
+        return Err(EngineError::InvalidSnapshot("bad magic bytes (expected REVT)"));
+    }
+    let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    if version != SNAPSHOT_VERSION {
+        return Err(EngineError::UnsupportedVersion {
+            found: version,
+            expected: SNAPSHOT_VERSION,
+        });
+    }
+    let expected_hdr_crc = u32::from_le_bytes(header[32..36].try_into().unwrap());
+    let actual_hdr_crc = crc32fast::hash(&header[0..32]);
+    if expected_hdr_crc != actual_hdr_crc {
+        return Err(EngineError::ChecksumMismatch {
+            expected: expected_hdr_crc,
+            actual: actual_hdr_crc,
+        });
+    }
+
+    let uncompressed_bytes = u64::from_le_bytes(header[12..20].try_into().unwrap());
+    let compressed_bytes = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    let expected_payload_crc = u32::from_le_bytes(header[28..32].try_into().unwrap());
+
+    if file_len < HEADER_SIZE as u64 + compressed_bytes {
+        return Err(EngineError::InvalidSnapshot("truncated compressed payload"));
+    }
+
+    let mut compressed = vec![0u8; compressed_bytes as usize];
+    reader.read_exact(&mut compressed)?;
+
+    let mut payload = Vec::with_capacity(uncompressed_bytes as usize);
+    {
+        let mut decoder = lz4_flex::frame::FrameDecoder::new(compressed.as_slice());
+        decoder.read_to_end(&mut payload)?;
+    }
+
+    if payload.len() as u64 != uncompressed_bytes {
+        return Err(EngineError::InvalidSnapshot(
+            "decompressed length does not match header",
+        ));
+    }
+
+    let actual_payload_crc = crc32fast::hash(&payload);
+    if expected_payload_crc != actual_payload_crc {
+        return Err(EngineError::ChecksumMismatch {
+            expected: expected_payload_crc,
+            actual: actual_payload_crc,
+        });
+    }
+
+    let index = decode_payload(&payload)?;
+    let stats = SnapshotIoStats {
+        entries: index.live_len(),
+        uncompressed_bytes,
+        compressed_bytes: compressed_bytes + HEADER_SIZE as u64,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    };
+    Ok((index, stats))
+}
+
+fn encode_payload(index: &VolumeIndex, out: &mut Vec<u8>) {
+    write_str(out, &index.identity.mount_point);
+    write_str(out, &index.identity.device_path);
+    write_str(out, &index.identity.volume_guid);
+    write_str(out, &index.identity.label);
+    out.extend_from_slice(&index.identity.serial_number.to_le_bytes());
+    out.push(index.volume_id);
+
+    match index.usn_journal_id {
+        Some(id) => {
+            out.push(1);
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+    match index.last_usn {
+        Some(usn) => {
+            out.push(1);
+            out.extend_from_slice(&usn.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+
+    let n = index.hot.len() as u32;
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&(index.sorted_prefix_len as u32).to_le_bytes());
+    out.extend_from_slice(&index.root_entry_id.to_le_bytes());
+
+    let chunks = index.arena.chunks();
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for chunk in chunks {
+        out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+
+    for h in &index.hot {
+        out.extend_from_slice(&h.name_loc.0.to_le_bytes());
+        out.extend_from_slice(&h.meta_pack.to_le_bytes());
+    }
+    for &p in &index.parents {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    for &r in &index.frn_records {
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    for &s in &index.frn_seqs {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    for &sz in &index.sizes {
+        out.extend_from_slice(&sz.to_le_bytes());
+    }
+    for &mt in &index.mtimes {
+        out.extend_from_slice(&mt.to_le_bytes());
+    }
+}
+
+fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
+    let mut c = CursorSlice::new(buf);
+    let mount_point = c.read_str()?;
+    let device_path = c.read_str()?;
+    let volume_guid = c.read_str()?;
+    let label = c.read_str()?;
+    let serial_number = c.read_u32()?;
+    let volume_id = c.read_u8()?;
+
+    let usn_journal_id = if c.read_u8()? != 0 {
+        Some(c.read_u64()?)
+    } else {
+        None
+    };
+    let last_usn = if c.read_u8()? != 0 {
+        Some(c.read_i64()?)
+    } else {
+        None
+    };
+
+    let n = c.read_u32()? as usize;
+    let sorted_prefix_len = c.read_u32()? as usize;
+    let root_entry_id = c.read_u32()?;
+    if sorted_prefix_len > n {
+        return Err(EngineError::InvalidSnapshot("sorted_prefix_len exceeds entry count"));
+    }
+    if root_entry_id != NO_PARENT && (root_entry_id as usize) >= n {
+        return Err(EngineError::InvalidSnapshot("root_entry_id out of bounds"));
+    }
+
+    let chunk_count = c.read_u32()? as usize;
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for _ in 0..chunk_count {
+        let len = c.read_u32()? as usize;
+        let bytes = c.read_bytes(len)?;
+        chunks.push(bytes.to_vec());
+    }
+    let arena = NameArena::from_raw_chunks(chunks)?;
+
+    let mut hot = Vec::with_capacity(n);
+    for _ in 0..n {
+        let loc = NameLoc(c.read_u32()?);
+        let meta = c.read_u32()?;
+        let entry = HotEntry {
+            name_loc: loc,
+            meta_pack: meta,
+        };
+        // Validate arena bounds on load so corrupted files never panic later.
+        let chunk_idx = entry.name_loc.chunk_idx();
+        let off = entry.name_loc.offset();
+        let len = entry.name_len();
+        let chunk = arena
+            .chunks()
+            .get(chunk_idx)
+            .ok_or(EngineError::InvalidSnapshot("HotEntry chunk index out of bounds"))?;
+        if off + len > chunk.len() {
+            return Err(EngineError::InvalidSnapshot("HotEntry slice out of bounds"));
+        }
+        hot.push(entry);
+    }
+
+    let mut parents = Vec::with_capacity(n);
+    for _ in 0..n {
+        parents.push(c.read_u32()?);
+    }
+
+    let mut frn_records = Vec::with_capacity(n);
+    let mut max_rec: u32 = MFT_RECORD_ROOT as u32;
+    for _ in 0..n {
+        let r = c.read_u32()?;
+        if r > max_rec && (r as usize) < 16 * 1024 * 1024 {
+            max_rec = r;
+        }
+        frn_records.push(r);
+    }
+
+    let mut frn_seqs = Vec::with_capacity(n);
+    for _ in 0..n {
+        frn_seqs.push(c.read_u16()?);
+    }
+
+    let mut sizes = Vec::with_capacity(n);
+    for _ in 0..n {
+        sizes.push(c.read_u64()?);
+    }
+
+    let mut mtimes = Vec::with_capacity(n);
+    for _ in 0..n {
+        mtimes.push(c.read_i64()?);
+    }
+
+    let mut frn_lookup = FrnLookup::with_max_record(max_rec);
+    for (idx, &rec) in frn_records.iter().enumerate() {
+        if !hot[idx].is_deleted() {
+            frn_lookup.insert(rec, idx as u32);
+        }
+    }
+
+    Ok(VolumeIndex {
+        identity: VolumeIdentity {
+            mount_point,
+            device_path,
+            volume_guid,
+            label,
+            serial_number,
+        },
+        volume_id,
+        usn_journal_id,
+        last_usn,
+        arena,
+        hot,
+        parents,
+        frn_records,
+        frn_seqs,
+        sizes,
+        mtimes,
+        root_entry_id,
+        sorted_prefix_len,
+        dirty_sorted_ids: HashSet::new(),
+        deleted_count: 0,
+        frn_lookup,
+    })
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+struct CursorSlice<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CursorSlice<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(EngineError::InvalidSnapshot("cursor overflow"))?;
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or(EngineError::InvalidSnapshot("unexpected EOF in snapshot payload"))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
+
+    fn read_i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
+
+    fn read_str(&mut self) -> Result<String> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes)
+            .map(|s| s.to_string())
+            .map_err(|_| EngineError::InvalidSnapshot("invalid UTF-8 string in snapshot"))
+    }
+}
+
+#[cfg(windows)]
+fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::PCWSTR;
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: Both paths are valid null-terminated UTF-16 buffers.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::rename(src, dst)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::{CompiledQuery, QueryCancelToken, search_volume};
+    use ntfs_core::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FileRef, MftEntry, UsnJournalInfo};
+
+    #[test]
+    fn test_snapshot_roundtrip_and_corruption_detection() {
+        let id = VolumeIdentity {
+            mount_point: "D:".into(),
+            device_path: r"\\.\D:".into(),
+            volume_guid: r"\\?\Volume{TEST}\".into(),
+            label: "Data".into(),
+            serial_number: 42,
+        };
+        let anchor = Some(UsnJournalInfo {
+            usn_journal_id: 987654321,
+            first_usn: 0,
+            next_usn: 123456,
+            lowest_valid_usn: 0,
+            max_usn: i64::MAX,
+        });
+        let entries = vec![
+            MftEntry {
+                file_ref: FileRef::new(5, 5),
+                parent_ref: FileRef::new(5, 5),
+                name: ".".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(100, 1),
+                parent_ref: FileRef::new(5, 5),
+                name: "RustProject".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 200,
+                ctime: 200,
+            },
+            MftEntry {
+                file_ref: FileRef::new(101, 2),
+                parent_ref: FileRef::new(100, 1),
+                name: "设计方案.md".into(),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                size: 65_536,
+                mtime: 300,
+                ctime: 300,
+            },
+        ];
+
+        let mut index = VolumeIndex::from_mft_entries(id, anchor, entries, 0).unwrap();
+        let dir = std::env::temp_dir().join("rust-everything-snap-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test_vol.db");
+
+        let save_stats = save_snapshot(&mut index, &db_path).unwrap();
+        assert_eq!(save_stats.entries, 3);
+
+        let (loaded, load_stats) = load_snapshot(&db_path).unwrap();
+        assert_eq!(load_stats.entries, 3);
+        assert_eq!(loaded.usn_journal_id(), Some(987654321));
+        assert_eq!(loaded.last_usn(), Some(123456));
+
+        let res = search_volume(
+            &loaded,
+            &CompiledQuery::parse("设计方案"),
+            None,
+            &QueryCancelToken::never(),
+        );
+        assert_eq!(res.total_matches, 1);
+        assert_eq!(loaded.full_path(res.hits[0]), r"D:\RustProject\设计方案.md");
+        assert_eq!(loaded.size_of(res.hits[0]), 65_536);
+
+        // Flip a byte inside the compressed payload and ensure CRC catches corruption.
+        let mut raw = std::fs::read(&db_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&db_path, raw).unwrap();
+        assert!(load_snapshot(&db_path).is_err());
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+}
