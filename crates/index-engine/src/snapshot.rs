@@ -1,16 +1,25 @@
-use crate::arena::{NameArena, NameLoc};
+use crate::arena::{MAX_CHUNKS, NameArena, NameLoc};
 use crate::error::{EngineError, Result};
-use crate::store::{FrnLookup, HotEntry, NO_PARENT, VolumeIndex};
+use crate::store::{
+    FLAG_HAS_CASED_UNICODE, FLAG_IS_ASCII, FrnLookup, HotEntry, NO_PARENT, VolumeIndex,
+    has_cased_unicode,
+};
 use ntfs_core::{MFT_RECORD_ROOT, VolumeIdentity};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const SNAPSHOT_MAGIC: [u8; 4] = *b"REVT";
 const SNAPSHOT_VERSION: u32 = 2; // v2 includes ctimes, file_attrs, and recomputed folder sizes/depths
 const HEADER_SIZE: usize = 36;
+/// Safety upper bound on decompressed snapshot payload (2 GiB) to prevent OOM from crafted headers/LZ4 bombs.
+const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Initial preallocation cap before decompression completes and verifies CRC.
+const MAX_INITIAL_DECOMPRESS_PREALLOC: usize = 64 * 1024 * 1024;
+/// Fixed per-entry payload byte count: hot(8) + parent(4) + frn_rec(4) + frn_seq(2) + size(8) + mtime(8) + ctime(8) + attrs(4).
+const BYTES_PER_ENTRY_RECORD: usize = 46;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SnapshotIoStats {
@@ -66,23 +75,32 @@ pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoS
     let header_crc = crc32fast::hash(&header[0..32]);
     header[32..36].copy_from_slice(&header_crc.to_le_bytes());
 
-    let tmp_path = path.with_extension("db.tmp");
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
 
-    {
+    let write_res: Result<()> = (|| {
         let file = File::create(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(1024 * 1024, file);
         writer.write_all(&header)?;
         writer.write_all(&compressed)?;
         writer.flush()?;
-        writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        writer
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .sync_all()?;
+        atomic_replace(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-
-    atomic_replace(&tmp_path, path)?;
 
     Ok(SnapshotIoStats {
         entries: index.live_len(),
@@ -126,17 +144,37 @@ pub fn load_snapshot(path: &Path) -> Result<(VolumeIndex, SnapshotIoStats)> {
     let compressed_bytes = u64::from_le_bytes(header[20..28].try_into().unwrap());
     let expected_payload_crc = u32::from_le_bytes(header[28..32].try_into().unwrap());
 
-    if file_len < HEADER_SIZE as u64 + compressed_bytes {
+    if uncompressed_bytes > MAX_SNAPSHOT_UNCOMPRESSED_BYTES {
+        return Err(EngineError::InvalidSnapshot(
+            "uncompressed snapshot size exceeds safety limit",
+        ));
+    }
+    if compressed_bytes > MAX_SNAPSHOT_UNCOMPRESSED_BYTES {
+        return Err(EngineError::InvalidSnapshot(
+            "compressed snapshot size exceeds safety limit",
+        ));
+    }
+    let expected_end = (HEADER_SIZE as u64)
+        .checked_add(compressed_bytes)
+        .ok_or(EngineError::InvalidSnapshot("compressed size overflow"))?;
+    if file_len < expected_end {
         return Err(EngineError::InvalidSnapshot("truncated compressed payload"));
     }
 
-    let mut compressed = vec![0u8; compressed_bytes as usize];
+    let comp_len = usize::try_from(compressed_bytes)
+        .map_err(|_| EngineError::InvalidSnapshot("compressed size overflows usize"))?;
+    let mut compressed = vec![0u8; comp_len];
     reader.read_exact(&mut compressed)?;
 
-    let mut payload = Vec::with_capacity(uncompressed_bytes as usize);
+    let initial_cap = usize::try_from(uncompressed_bytes)
+        .unwrap_or(MAX_INITIAL_DECOMPRESS_PREALLOC)
+        .min(MAX_INITIAL_DECOMPRESS_PREALLOC);
+    let mut payload = Vec::with_capacity(initial_cap);
     {
-        let mut decoder = lz4_flex::frame::FrameDecoder::new(compressed.as_slice());
-        decoder.read_to_end(&mut payload)?;
+        let decoder = lz4_flex::frame::FrameDecoder::new(compressed.as_slice());
+        // Read at most `uncompressed_bytes + 1` bytes so LZ4 bombs fail fast without OOM.
+        let mut bounded = decoder.take(uncompressed_bytes.saturating_add(1));
+        bounded.read_to_end(&mut payload)?;
     }
 
     if payload.len() as u64 != uncompressed_bytes {
@@ -257,6 +295,11 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
     }
 
     let chunk_count = c.read_u32()? as usize;
+    if chunk_count > MAX_CHUNKS || chunk_count > c.remaining() / 4 {
+        return Err(EngineError::InvalidSnapshot(
+            "chunk_count exceeds payload bounds or MAX_CHUNKS",
+        ));
+    }
     let mut chunks = Vec::with_capacity(chunk_count);
     for _ in 0..chunk_count {
         let len = c.read_u32()? as usize;
@@ -265,30 +308,73 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
     }
     let arena = NameArena::from_raw_chunks(chunks)?;
 
+    let required_entry_bytes = n
+        .checked_mul(BYTES_PER_ENTRY_RECORD)
+        .ok_or(EngineError::InvalidSnapshot("entry count byte size overflow"))?;
+    if required_entry_bytes > c.remaining() {
+        return Err(EngineError::InvalidSnapshot(
+            "entry count exceeds remaining payload bytes",
+        ));
+    }
+
+    // `NameArena::from_raw_chunks` already validated every chunk as valid UTF-8.
+    let chunk_strs: Vec<&str> = arena
+        .chunks()
+        .iter()
+        .map(|ch| {
+            std::str::from_utf8(ch)
+                .map_err(|_| EngineError::InvalidSnapshot("arena chunk invalid UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     let mut hot = Vec::with_capacity(n);
     for _ in 0..n {
         let loc = NameLoc(c.read_u32()?);
         let meta = c.read_u32()?;
-        let entry = HotEntry {
+        let mut entry = HotEntry {
             name_loc: loc,
             meta_pack: meta,
         };
+        if entry.is_deleted() {
+            return Err(EngineError::InvalidSnapshot(
+                "snapshot contains deleted HotEntry",
+            ));
+        }
         let chunk_idx = entry.name_loc.chunk_idx();
         let off = entry.name_loc.offset();
         let len = entry.name_len();
-        let chunk = arena
-            .chunks()
+        let chunk_str = *chunk_strs
             .get(chunk_idx)
             .ok_or(EngineError::InvalidSnapshot("HotEntry chunk index out of bounds"))?;
-        if off + len > chunk.len() {
+        let end = off
+            .checked_add(len)
+            .ok_or(EngineError::InvalidSnapshot("HotEntry offset overflow"))?;
+        if end > chunk_str.len() {
             return Err(EngineError::InvalidSnapshot("HotEntry slice out of bounds"));
+        }
+        if !chunk_str.is_char_boundary(off) || !chunk_str.is_char_boundary(end) {
+            return Err(EngineError::InvalidSnapshot(
+                "HotEntry slice is not on UTF-8 char boundaries",
+            ));
+        }
+        // Recompute ASCII / cased-Unicode sort flags so crafted/legacy snapshots cannot break strict weak ordering.
+        let name_str = &chunk_str[off..end];
+        entry.meta_pack &= !(FLAG_IS_ASCII | FLAG_HAS_CASED_UNICODE);
+        if name_str.is_ascii() {
+            entry.meta_pack |= FLAG_IS_ASCII;
+        } else if has_cased_unicode(name_str) {
+            entry.meta_pack |= FLAG_HAS_CASED_UNICODE;
         }
         hot.push(entry);
     }
 
     let mut parents = Vec::with_capacity(n);
     for _ in 0..n {
-        parents.push(c.read_u32()?);
+        let p = c.read_u32()?;
+        if p != NO_PARENT && (p as usize) >= n {
+            return Err(EngineError::InvalidSnapshot("parent entry_id out of bounds"));
+        }
+        parents.push(p);
     }
 
     let mut frn_records = Vec::with_capacity(n);
@@ -324,6 +410,12 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
     let mut file_attrs = Vec::with_capacity(n);
     for _ in 0..n {
         file_attrs.push(c.read_u32()?);
+    }
+
+    if c.remaining() != 0 {
+        return Err(EngineError::InvalidSnapshot(
+            "unexpected trailing bytes in snapshot payload",
+        ));
     }
 
     let mut frn_lookup = FrnLookup::with_max_record(max_rec);
@@ -379,6 +471,11 @@ struct CursorSlice<'a> {
 impl<'a> CursorSlice<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -541,5 +638,94 @@ mod tests {
         assert!(load_snapshot(&db_path).is_err());
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_snapshot_rejects_utf8_mid_char_boundary_lz4_bomb_and_malformed_payloads() {
+        let id = VolumeIdentity {
+            mount_point: "C:".into(),
+            device_path: r"\\.\C:".into(),
+            volume_guid: "snap-sec-guid".into(),
+            label: "Sec".into(),
+            serial_number: 7,
+        };
+        let entries = vec![
+            MftEntry {
+                file_ref: FileRef::new(5, 5),
+                parent_ref: FileRef::new(5, 5),
+                name: ".".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(100, 1),
+                parent_ref: FileRef::new(5, 5),
+                name: "中文文件.txt".into(),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                size: 123,
+                mtime: 100,
+                ctime: 100,
+            },
+        ];
+        let mut index = VolumeIndex::from_mft_entries(id, None, entries, 0).unwrap();
+
+        // 1. Corrupt a HotEntry offset so it slices into the middle of a 3-byte UTF-8 CJK char.
+        let cjk_id = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "中文文件.txt")
+            .unwrap();
+        let orig_hot = index.hot[cjk_id as usize];
+        index.hot[cjk_id as usize].name_loc = NameLoc::new(
+            orig_hot.name_loc.chunk_idx(),
+            orig_hot.name_loc.offset() + 1,
+        );
+        let mut bad_payload = Vec::new();
+        encode_payload(&index, &mut bad_payload);
+        assert!(decode_payload(&bad_payload).is_err());
+
+        // Restore valid HotEntry; verify trailing garbage bytes are rejected.
+        index.hot[cjk_id as usize] = orig_hot;
+        let mut trailing_payload = Vec::new();
+        encode_payload(&index, &mut trailing_payload);
+        trailing_payload.push(0xAA);
+        assert!(decode_payload(&trailing_payload).is_err());
+
+        // 2. Verify HotEntry with FLAG_DELETED is rejected.
+        index.hot[cjk_id as usize].set_deleted();
+        let mut deleted_payload = Vec::new();
+        encode_payload(&index, &mut deleted_payload);
+        assert!(decode_payload(&deleted_payload).is_err());
+        index.hot[cjk_id as usize] = orig_hot;
+
+        // 3. Verify LZ4 bomb (decompressed stream larger than declared header length) is rejected safely.
+        let dir = std::env::temp_dir().join(format!("re-snap-bomb-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bomb_path = dir.join("bomb.db");
+        let big_zeros = vec![0u8; 256 * 1024];
+        let mut compressed = Vec::new();
+        {
+            let mut enc = lz4_flex::frame::FrameEncoder::new(&mut compressed);
+            enc.write_all(&big_zeros).unwrap();
+            enc.finish().unwrap();
+        }
+        let fake_uncompressed: u64 = 64;
+        let mut header = [0u8; HEADER_SIZE];
+        header[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
+        header[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        header[12..20].copy_from_slice(&fake_uncompressed.to_le_bytes());
+        header[20..28].copy_from_slice(&(compressed.len() as u64).to_le_bytes());
+        header[28..32].copy_from_slice(&crc32fast::hash(&big_zeros[..64]).to_le_bytes());
+        let hcrc = crc32fast::hash(&header[0..32]);
+        header[32..36].copy_from_slice(&hcrc.to_le_bytes());
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&header);
+        file_bytes.extend_from_slice(&compressed);
+        std::fs::write(&bomb_path, &file_bytes).unwrap();
+        assert!(load_snapshot(&bomb_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

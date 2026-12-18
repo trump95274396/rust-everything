@@ -1,12 +1,12 @@
 use crate::error::Result;
 use crate::store::VolumeIndex;
-use crate::time_util::format_filetime;
+use crate::time_util::{format_filetime, local_utc_offset_secs};
 use ntfs_core::{
     FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FileRef, MFT_RECORD_ROOT, MftEntry, VolumeIdentity,
 };
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 /// Row data used when exporting search results to `.efu`, `.csv`, or `.txt`.
@@ -57,6 +57,7 @@ pub fn export_efu(rows: &[ExportRow], path: &Path) -> Result<usize> {
 pub fn export_csv(rows: &[ExportRow], path: &Path) -> Result<usize> {
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
+    let tz_offset = local_utc_offset_secs();
     w.write_all(&[0xEF, 0xBB, 0xBF])?; // UTF-8 BOM for Excel Chinese support
     writeln!(w, "Path,Size,Date Modified,Date Created,Type")?;
     for r in rows {
@@ -65,8 +66,8 @@ pub fn export_csv(rows: &[ExportRow], path: &Path) -> Result<usize> {
             "{},{},{},{},{}",
             csv_quote(&r.full_path),
             r.size,
-            format_filetime(r.mtime, 8 * 3600),
-            format_filetime(r.ctime, 8 * 3600),
+            format_filetime(r.mtime, tz_offset),
+            format_filetime(r.ctime, tz_offset),
             if r.is_dir { "Folder" } else { "File" }
         )?;
     }
@@ -85,15 +86,134 @@ pub fn export_txt(rows: &[ExportRow], path: &Path) -> Result<usize> {
     Ok(rows.len())
 }
 
+struct ParsedEfuRow {
+    root_prefix: String,
+    rel_segs: Vec<String>,
+    size: u64,
+    mtime: i64,
+    ctime: i64,
+    attrs: u32,
+    is_dir: bool,
+}
+
+/// Splits a normalized Windows or UNC path into `(root_prefix, relative_segments)`.
+/// - `C:\Dir\file.txt` -> `("C:", ["Dir", "file.txt"])`
+/// - `\\server\share\Dir\a.txt` -> `("\\\\server\\share", ["Dir", "a.txt"])`
+fn split_efu_root_and_segs(raw_path: &str) -> Option<(String, Vec<String>)> {
+    let norm = raw_path.replace('/', "\\");
+    let is_unc = norm.starts_with(r"\\");
+    let trimmed = norm.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if is_unc {
+        let rest = trimmed.trim_start_matches('\\');
+        let mut parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let root_prefix = if parts.len() >= 2 {
+            let server = parts.remove(0);
+            let share = parts.remove(0);
+            format!(r"\\{server}\{share}")
+        } else {
+            let server = parts.remove(0);
+            format!(r"\\{server}")
+        };
+        let rel_segs = parts.into_iter().map(str::to_string).collect();
+        Some((root_prefix, rel_segs))
+    } else {
+        let mut parts: Vec<&str> = trimmed.split('\\').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let root_prefix = parts.remove(0).to_string();
+        let rel_segs = parts.into_iter().map(str::to_string).collect();
+        Some((root_prefix, rel_segs))
+    }
+}
+
 /// Imports a Voidtools Everything `.efu` CSV file list into a searchable in-memory [`VolumeIndex`].
 pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let mut raw_bytes = Vec::new();
+    File::open(path)?.read_to_end(&mut raw_bytes)?;
+    let text = String::from_utf8_lossy(&raw_bytes);
+    let content = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let records = parse_csv_records(content);
 
-    let mut entries: Vec<MftEntry> = Vec::new();
-    let mut dir_frns: HashMap<String, u64> = HashMap::new();
+    let mut parsed_rows: Vec<ParsedEfuRow> = Vec::with_capacity(records.len());
+    let mut distinct_roots: Vec<String> = Vec::new();
+    let mut saw_first_non_empty = false;
+
+    for cols in records {
+        if cols.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        let first_col = cols[0].trim_start_matches('\u{FEFF}').trim();
+        if !saw_first_non_empty {
+            saw_first_non_empty = true;
+            if first_col.eq_ignore_ascii_case("filename") {
+                continue;
+            }
+        }
+        let raw_path = cols[0].trim();
+        if raw_path.is_empty() {
+            continue;
+        }
+
+        let ends_with_sep = raw_path.ends_with('\\') || raw_path.ends_with('/');
+        let Some((root_prefix, rel_segs)) = split_efu_root_and_segs(raw_path) else {
+            continue;
+        };
+
+        let size_str = cols.get(1).map(|s| s.trim()).unwrap_or("");
+        let mtime_str = cols.get(2).map(|s| s.trim()).unwrap_or("");
+        let ctime_str = cols.get(3).map(|s| s.trim()).unwrap_or("");
+        let attrs_str = cols.get(4).map(|s| s.trim()).unwrap_or("");
+
+        let size: u64 = size_str.parse().unwrap_or(0);
+        let mtime: i64 = mtime_str.parse().unwrap_or(0);
+        let ctime: i64 = ctime_str.parse().unwrap_or(mtime);
+        let attrs: u32 = attrs_str.parse().unwrap_or(0);
+        let has_attrs_col = !attrs_str.is_empty();
+        let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0
+            || (!has_attrs_col && size_str.is_empty() && (cols.len() >= 2 || ends_with_sep))
+            || (has_attrs_col && attrs == 0 && size_str.is_empty());
+
+        if !distinct_roots
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&root_prefix))
+        {
+            distinct_roots.push(root_prefix.clone());
+        }
+
+        parsed_rows.push(ParsedEfuRow {
+            root_prefix,
+            rel_segs,
+            size,
+            mtime,
+            ctime,
+            attrs,
+            is_dir,
+        });
+    }
+
+    let multi_root = distinct_roots.len() > 1;
+    let mount = if multi_root {
+        String::new()
+    } else if let Some(single) = distinct_roots.into_iter().next() {
+        single
+    } else {
+        path.file_stem()
+            .map(|s| format!("EFU:{}", s.to_string_lossy()))
+            .unwrap_or_else(|| "EFU:".into())
+    };
+
+    let mut entries: Vec<MftEntry> = Vec::with_capacity(parsed_rows.len() + 1);
+    // Maps lowercase full path key -> (frn, index in `entries`).
+    let mut dir_map: HashMap<String, (u64, usize)> = HashMap::new();
     let mut next_frn: u64 = 100;
-    let mut root_mount: Option<String> = None;
 
     entries.push(MftEntry {
         file_ref: FileRef::new(MFT_RECORD_ROOT, 1),
@@ -106,65 +226,47 @@ pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
         ctime: 0,
     });
 
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let Ok(line) = line_res else {
-            continue;
-        };
-        let line = line.trim_start_matches('\u{FEFF}').trim();
-        if line.is_empty() {
-            continue;
+    for row in parsed_rows {
+        let mut full_segs: Vec<String> = Vec::with_capacity(row.rel_segs.len() + 1);
+        if multi_root {
+            full_segs.push(row.root_prefix.clone());
         }
-        if line_idx == 0 && line.to_ascii_lowercase().starts_with("filename,") {
-            continue;
-        }
+        full_segs.extend(row.rel_segs);
 
-        let cols = parse_csv_line(line);
-        let Some(raw_path) = cols.first() else {
-            continue;
-        };
-        let norm = raw_path.replace('/', "\\");
-        let trimmed = norm.trim_end_matches('\\');
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let size: u64 = cols.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let mtime: i64 = cols.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let ctime: i64 = cols.get(3).and_then(|s| s.parse().ok()).unwrap_or(mtime);
-        let attrs: u32 = cols.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0
-            || (cols.get(1).map(|s| s.is_empty()).unwrap_or(false) && attrs == FILE_ATTR_DIRECTORY);
-
-        // Split drive/prefix root (e.g. "C:") and relative segments.
-        let mut segs: Vec<&str> = trimmed.split('\\').filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() {
-            continue;
-        }
-        let drive = segs.remove(0);
-        if root_mount.is_none() {
-            root_mount = Some(drive.to_string());
-        }
-        if segs.is_empty() {
+        if full_segs.is_empty() {
+            // Explicit row for the single root itself: refresh root metadata.
+            entries[0].mtime = row.mtime;
+            entries[0].ctime = row.ctime;
+            if row.attrs != 0 {
+                entries[0].file_attributes = row.attrs | FILE_ATTR_DIRECTORY;
+            }
             continue;
         }
 
         let mut parent_frn = MFT_RECORD_ROOT;
-        let mut accum_key = drive.to_ascii_lowercase();
+        let mut accum_key = if multi_root {
+            String::new()
+        } else {
+            row.root_prefix.to_lowercase()
+        };
 
         // Ensure intermediate ancestor directories exist cleanly.
-        for &anc in &segs[..segs.len() - 1] {
-            accum_key.push('\\');
-            accum_key.push_str(&anc.to_ascii_lowercase());
-            if let Some(&existing) = dir_frns.get(&accum_key) {
-                parent_frn = existing;
+        for anc in &full_segs[..full_segs.len() - 1] {
+            if !accum_key.is_empty() {
+                accum_key.push('\\');
+            }
+            accum_key.push_str(&anc.to_lowercase());
+            if let Some(&(existing_frn, _)) = dir_map.get(&accum_key) {
+                parent_frn = existing_frn;
             } else {
                 let frn = next_frn;
                 next_frn += 1;
-                dir_frns.insert(accum_key.clone(), frn);
+                let entry_idx = entries.len();
+                dir_map.insert(accum_key.clone(), (frn, entry_idx));
                 entries.push(MftEntry {
                     file_ref: FileRef::new(frn, 1),
                     parent_ref: FileRef::new(parent_frn, 1),
-                    name: anc.to_string(),
+                    name: anc.clone(),
                     is_dir: true,
                     file_attributes: FILE_ATTR_DIRECTORY,
                     size: 0,
@@ -175,41 +277,49 @@ pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
             }
         }
 
-        let leaf = segs[segs.len() - 1];
-        accum_key.push('\\');
-        accum_key.push_str(&leaf.to_ascii_lowercase());
+        let leaf = &full_segs[full_segs.len() - 1];
+        if !accum_key.is_empty() {
+            accum_key.push('\\');
+        }
+        accum_key.push_str(&leaf.to_lowercase());
 
-        if is_dir && dir_frns.contains_key(&accum_key) {
+        let effective_attrs = if row.attrs != 0 {
+            row.attrs | if row.is_dir { FILE_ATTR_DIRECTORY } else { 0 }
+        } else if row.is_dir {
+            FILE_ATTR_DIRECTORY
+        } else {
+            FILE_ATTR_ARCHIVE
+        };
+
+        if row.is_dir
+            && let Some(&(_, existing_idx)) = dir_map.get(&accum_key)
+        {
+            // Explicit directory row arrived after one of its children synthesized it:
+            // preserve real mtime, ctime, and attributes!
+            entries[existing_idx].mtime = row.mtime;
+            entries[existing_idx].ctime = row.ctime;
+            entries[existing_idx].file_attributes = effective_attrs;
             continue;
         }
+
         let frn = next_frn;
         next_frn += 1;
-        if is_dir {
-            dir_frns.insert(accum_key, frn);
+        let entry_idx = entries.len();
+        if row.is_dir {
+            dir_map.insert(accum_key, (frn, entry_idx));
         }
         entries.push(MftEntry {
             file_ref: FileRef::new(frn, 1),
             parent_ref: FileRef::new(parent_frn, 1),
-            name: leaf.to_string(),
-            is_dir,
-            file_attributes: if attrs != 0 {
-                attrs
-            } else if is_dir {
-                FILE_ATTR_DIRECTORY
-            } else {
-                FILE_ATTR_ARCHIVE
-            },
-            size: if is_dir { 0 } else { size },
-            mtime,
-            ctime,
+            name: leaf.clone(),
+            is_dir: row.is_dir,
+            file_attributes: effective_attrs,
+            size: if row.is_dir { 0 } else { row.size },
+            mtime: row.mtime,
+            ctime: row.ctime,
         });
     }
 
-    let mount = root_mount.unwrap_or_else(|| {
-        path.file_stem()
-            .map(|s| format!("EFU:{}", s.to_string_lossy()))
-            .unwrap_or_else(|| "EFU:".into())
-    });
     let guid = format!("efu:{}", path.display());
     let identity = VolumeIdentity {
         mount_point: mount,
@@ -233,30 +343,65 @@ fn csv_quote(s: &str) -> String {
     }
 }
 
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut chars = line.chars().peekable();
+/// RFC 4180 CSV record parser supporting quoted fields containing commas, escaped `""`, and embedded newlines.
+fn parse_csv_records(content: &str) -> Vec<Vec<String>> {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = content.chars().peekable();
     let mut in_quotes = false;
+    let mut field_started = false;
 
     while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes && chars.peek() == Some(&'"') {
-                    cur.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = !in_quotes;
+        if in_quotes {
+            match ch {
+                '"' => {
+                    if chars.peek() == Some(&'"') {
+                        field.push('"');
+                        chars.next();
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+                c => field.push(c),
+            }
+        } else {
+            match ch {
+                '"' if !field_started => {
+                    in_quotes = true;
+                    field_started = true;
+                }
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                    field_started = false;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    records.push(std::mem::take(&mut row));
+                    field_started = false;
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    records.push(std::mem::take(&mut row));
+                    field_started = false;
+                }
+                c => {
+                    field.push(c);
+                    field_started = true;
                 }
             }
-            ',' if !in_quotes => {
-                fields.push(std::mem::take(&mut cur));
-            }
-            c => cur.push(c),
         }
     }
-    fields.push(cur);
-    fields
+
+    if field_started || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        records.push(row);
+    }
+
+    records
 }
 
 #[cfg(test)]
@@ -296,6 +441,77 @@ mod tests {
             .unwrap();
         assert_eq!(idx.full_path(found), r"Z:\Media\Photos\holiday, 2026.jpg");
         assert_eq!(idx.size_of(found), 512_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_efu_multi_drive_unc_dir_metadata_and_multiline_csv() {
+        let dir = std::env::temp_dir().join(format!("re-efu-multi-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Multi-drive + UNC + blank leading line + child-before-parent dir metadata + no-Attributes dir detection.
+        let multi_path = dir.join("multi.efu");
+        let content = "\n\nFilename,Size,Date Modified,Date Created,Attributes\r\n\
+\"C:\\Work\\Sub\\child.txt\", 1024 , 5000 , 4000 , 32\r\n\
+\"C:\\Work\\Sub\",, 9999 , 8888 , 18\r\n\
+\"D:\\Archive\\data.bin\",2048,6000,5000,32\r\n\
+\"\\\\server\\share\\Docs\\note.md\",512,7000,6000,32\r\n\
+\"D:\\NoAttrFolder\",,1234,1234,\r\n";
+        std::fs::write(&multi_path, content).unwrap();
+
+        let idx = import_efu(&multi_path, 0).unwrap();
+        let find_path = |want: &str| {
+            (0..idx.len_slots() as u32)
+                .find(|&id| idx.full_path(id) == want)
+                .unwrap_or_else(|| panic!("missing expected path {want}"))
+        };
+
+        let c_child = find_path(r"C:\Work\Sub\child.txt");
+        assert_eq!(idx.size_of(c_child), 1024);
+
+        let c_sub = find_path(r"C:\Work\Sub");
+        assert!(idx.hot_entry(c_sub).is_dir());
+        assert_eq!(idx.mtime_of(c_sub), 9999);
+        assert_eq!(idx.ctime_of(c_sub), 8888);
+        assert_eq!(idx.file_attrs_of(c_sub), 18);
+
+        let d_file = find_path(r"D:\Archive\data.bin");
+        assert_eq!(idx.size_of(d_file), 2048);
+
+        let unc_file = find_path(r"\\server\share\Docs\note.md");
+        assert_eq!(idx.size_of(unc_file), 512);
+
+        let no_attr_dir = find_path(r"D:\NoAttrFolder");
+        assert!(idx.hot_entry(no_attr_dir).is_dir());
+
+        // Multi-root synthetic container root must NOT surface as a blank row in empty or `folder:` searches.
+        let tok = crate::query::QueryCancelToken::never();
+        let all_res = crate::query::search_volume(&idx, &crate::query::CompiledQuery::parse(""), None, &tok);
+        assert!(all_res.total_matches > 0);
+        assert!(all_res.hits.iter().all(|&id| !idx.full_path(id).is_empty() && !idx.name_of(id).is_empty()));
+        let dir_res = crate::query::search_volume(&idx, &crate::query::CompiledQuery::parse("folder:"), None, &tok);
+        assert!(dir_res.total_matches > 0);
+        assert!(dir_res.hits.iter().all(|&id| !idx.full_path(id).is_empty() && !idx.name_of(id).is_empty()));
+
+        // 2. Single-root UNC EFU preserves leading `\\server\share`.
+        let unc_path = dir.join("unc_only.efu");
+        std::fs::write(
+            &unc_path,
+            "Filename,Size,Date Modified,Date Created,Attributes\n\"\\\\nas\\media\\clip.mp4\",4096,100,100,32\n",
+        )
+        .unwrap();
+        let unc_idx = import_efu(&unc_path, 0).unwrap();
+        let clip = (0..unc_idx.len_slots() as u32)
+            .find(|&id| unc_idx.name_of(id) == "clip.mp4")
+            .unwrap();
+        assert_eq!(unc_idx.full_path(clip), r"\\nas\media\clip.mp4");
+
+        // 3. RFC 4180 multiline quoted CSV parsing.
+        let recs = parse_csv_records("\"a\nb\",123\n\"c\"\"d\",456\n");
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0], vec!["a\nb", "123"]);
+        assert_eq!(recs[1], vec!["c\"d", "456"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

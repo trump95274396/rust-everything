@@ -119,12 +119,15 @@ pub fn parse_usn_buffer(buf: &[u8]) -> Result<(i64, Vec<UsnRecord>)> {
         if rec_len == 0 {
             break;
         }
-        if rec_len < 8 || pos + rec_len > buf.len() {
+        let rec_end = pos
+            .checked_add(rec_len)
+            .ok_or(NtfsError::InvalidUsnRecord("USN record length overflow"))?;
+        if rec_len < 8 || rec_end > buf.len() {
             return Err(NtfsError::InvalidUsnRecord("truncated USN record"));
         }
 
         let major = u16::from_le_bytes(buf[pos + 4..pos + 6].try_into().unwrap());
-        let slice = &buf[pos..pos + rec_len];
+        let slice = &buf[pos..rec_end];
 
         match major {
             2 => {
@@ -139,6 +142,9 @@ pub fn parse_usn_buffer(buf: &[u8]) -> Result<(i64, Vec<UsnRecord>)> {
                 let file_attributes = u32::from_le_bytes(slice[0x34..0x38].try_into().unwrap());
                 let name_len = u16::from_le_bytes(slice[0x38..0x3A].try_into().unwrap()) as usize;
                 let name_off = u16::from_le_bytes(slice[0x3A..0x3C].try_into().unwrap()) as usize;
+                if name_off < 60 {
+                    return Err(NtfsError::InvalidUsnRecord("V2 name offset inside header"));
+                }
                 let name_end = name_off
                     .checked_add(name_len)
                     .ok_or(NtfsError::InvalidUsnRecord("V2 name offset overflow"))?;
@@ -169,6 +175,9 @@ pub fn parse_usn_buffer(buf: &[u8]) -> Result<(i64, Vec<UsnRecord>)> {
                 let file_attributes = u32::from_le_bytes(slice[0x44..0x48].try_into().unwrap());
                 let name_len = u16::from_le_bytes(slice[0x48..0x4A].try_into().unwrap()) as usize;
                 let name_off = u16::from_le_bytes(slice[0x4A..0x4C].try_into().unwrap()) as usize;
+                if name_off < 76 {
+                    return Err(NtfsError::InvalidUsnRecord("V3 name offset inside header"));
+                }
                 let name_end = name_off
                     .checked_add(name_len)
                     .ok_or(NtfsError::InvalidUsnRecord("V3 name offset overflow"))?;
@@ -191,101 +200,163 @@ pub fn parse_usn_buffer(buf: &[u8]) -> Result<(i64, Vec<UsnRecord>)> {
             }
         }
 
-        pos += rec_len;
+        pos = rec_end;
     }
 
     Ok((next_cursor, records))
 }
 
-/// Converts a sequential stream of raw `UsnRecord`s into normalized, paired `UsnChange` operations.
-///
-/// Tracks `RENAME_OLD_NAME` -> `RENAME_NEW_NAME` pairs by `FileRef` across records in the batch.
-pub fn normalize_usn_records(records: &[UsnRecord]) -> Vec<UsnChange> {
-    use std::collections::HashMap;
+/// Stateful normalizer that pairs `RENAME_OLD_NAME` -> `RENAME_NEW_NAME` across
+/// consecutive USN read batches and properly handles combined reason bitmasks.
+#[derive(Debug, Default, Clone)]
+pub struct UsnNormalizer {
+    pending_old_names: std::collections::HashMap<FileRef, (FileRef, String)>,
+}
 
-    let mut pending_old_names: HashMap<FileRef, (FileRef, String)> = HashMap::new();
-    let mut changes = Vec::with_capacity(records.len());
+impl UsnNormalizer {
+    const MAX_PENDING_OLD_NAMES: usize = 16_384;
 
-    for rec in records {
-        let r = rec.reason;
-
-        // Hard link additions/removals need an authoritative MFT record sync.
-        if (r & reason::HARD_LINK_CHANGE) != 0 {
-            changes.push(UsnChange::HardLinkChanged {
-                file_ref: rec.file_ref,
-            });
-            continue;
-        }
-
-        // Pair RENAME_OLD_NAME with subsequent RENAME_NEW_NAME for the same FileRef.
-        if (r & reason::RENAME_OLD_NAME) != 0 {
-            pending_old_names.insert(rec.file_ref, (rec.parent_ref, rec.name.clone()));
-            continue;
-        }
-
-        if (r & reason::RENAME_NEW_NAME) != 0 {
-            let old = pending_old_names.remove(&rec.file_ref);
-            let (old_parent_ref, old_name) = match old {
-                Some((p, n)) => (Some(p), Some(n)),
-                None => (None, None),
-            };
-            changes.push(UsnChange::Rename {
-                file_ref: rec.file_ref,
-                old_parent_ref,
-                old_name,
-                new_parent_ref: rec.parent_ref,
-                new_name: rec.name.clone(),
-                is_dir: rec.is_dir(),
-                file_attributes: rec.file_attributes,
-                timestamp: rec.timestamp,
-            });
-            continue;
-        }
-
-        // Deletion (prefer CLOSE or explicit FILE_DELETE).
-        if (r & reason::FILE_DELETE) != 0 {
-            // If created and deleted before CLOSE in same record, still emit Delete (idempotent).
-            changes.push(UsnChange::Delete {
-                file_ref: rec.file_ref,
-                parent_ref: rec.parent_ref,
-                name: rec.name.clone(),
-            });
-            continue;
-        }
-
-        // Creation.
-        if (r & reason::FILE_CREATE) != 0 {
-            changes.push(UsnChange::Create {
-                file_ref: rec.file_ref,
-                parent_ref: rec.parent_ref,
-                name: rec.name.clone(),
-                is_dir: rec.is_dir(),
-                file_attributes: rec.file_attributes,
-                timestamp: rec.timestamp,
-            });
-            continue;
-        }
-
-        // Data or basic info modifications: emit on CLOSE to avoid write storms.
-        let is_meta_mod = (r
-            & (reason::DATA_OVERWRITE
-                | reason::DATA_EXTEND
-                | reason::DATA_TRUNCATION
-                | reason::BASIC_INFO_CHANGE))
-            != 0;
-        if is_meta_mod && (r & reason::CLOSE) != 0 {
-            changes.push(UsnChange::MetadataChanged {
-                file_ref: rec.file_ref,
-                parent_ref: rec.parent_ref,
-                name: rec.name.clone(),
-                is_dir: rec.is_dir(),
-                file_attributes: rec.file_attributes,
-                timestamp: rec.timestamp,
-            });
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    changes
+    pub fn pending_renames_len(&self) -> usize {
+        self.pending_old_names.len()
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending_old_names.clear();
+    }
+
+    /// Normalizes a batch of sequential `UsnRecord`s while preserving unpaired
+    /// `RENAME_OLD_NAME` state for subsequent batches.
+    pub fn normalize_batch(&mut self, records: &[UsnRecord]) -> Vec<UsnChange> {
+        let mut changes = Vec::with_capacity(records.len());
+
+        for rec in records {
+            let r = rec.reason;
+            let is_meta_mod = (r
+                & (reason::DATA_OVERWRITE
+                    | reason::DATA_EXTEND
+                    | reason::DATA_TRUNCATION
+                    | reason::BASIC_INFO_CHANGE))
+                != 0;
+            let has_close = (r & reason::CLOSE) != 0;
+
+            // Hard link additions/removals need an authoritative MFT record sync.
+            if (r & reason::HARD_LINK_CHANGE) != 0 {
+                self.pending_old_names.remove(&rec.file_ref);
+                changes.push(UsnChange::HardLinkChanged {
+                    file_ref: rec.file_ref,
+                });
+                continue;
+            }
+
+            // Deletion MUST be checked before RENAME_* / FILE_CREATE so combined masks like
+            // `RENAME_NEW_NAME | FILE_DELETE` never emit a ghost Rename without Delete.
+            if (r & reason::FILE_DELETE) != 0 {
+                if let Some((old_parent, old_name)) = self.pending_old_names.remove(&rec.file_ref)
+                    && (old_parent != rec.parent_ref || old_name != rec.name)
+                {
+                    changes.push(UsnChange::Delete {
+                        file_ref: rec.file_ref,
+                        parent_ref: old_parent,
+                        name: old_name,
+                    });
+                }
+                changes.push(UsnChange::Delete {
+                    file_ref: rec.file_ref,
+                    parent_ref: rec.parent_ref,
+                    name: rec.name.clone(),
+                });
+                continue;
+            }
+
+            // Record RENAME_OLD_NAME so a matching RENAME_NEW_NAME (even in a later batch) pairs up.
+            if (r & reason::RENAME_OLD_NAME) != 0 && (r & reason::RENAME_NEW_NAME) == 0 {
+                if self.pending_old_names.len() >= Self::MAX_PENDING_OLD_NAMES {
+                    self.pending_old_names.clear();
+                }
+                self.pending_old_names
+                    .insert(rec.file_ref, (rec.parent_ref, rec.name.clone()));
+                continue;
+            }
+
+            if (r & reason::RENAME_NEW_NAME) != 0 {
+                let old = self.pending_old_names.remove(&rec.file_ref);
+                let (old_parent_ref, old_name) = match old {
+                    Some((p, n)) => (Some(p), Some(n)),
+                    None => (None, None),
+                };
+                changes.push(UsnChange::Rename {
+                    file_ref: rec.file_ref,
+                    old_parent_ref,
+                    old_name,
+                    new_parent_ref: rec.parent_ref,
+                    new_name: rec.name.clone(),
+                    is_dir: rec.is_dir(),
+                    file_attributes: rec.file_attributes,
+                    timestamp: rec.timestamp,
+                });
+                if is_meta_mod && has_close {
+                    changes.push(UsnChange::MetadataChanged {
+                        file_ref: rec.file_ref,
+                        parent_ref: rec.parent_ref,
+                        name: rec.name.clone(),
+                        is_dir: rec.is_dir(),
+                        file_attributes: rec.file_attributes,
+                        timestamp: rec.timestamp,
+                    });
+                }
+                continue;
+            }
+
+            // Creation (may co-occur with DATA_EXTEND | CLOSE on single-handle write + close).
+            if (r & reason::FILE_CREATE) != 0 {
+                changes.push(UsnChange::Create {
+                    file_ref: rec.file_ref,
+                    parent_ref: rec.parent_ref,
+                    name: rec.name.clone(),
+                    is_dir: rec.is_dir(),
+                    file_attributes: rec.file_attributes,
+                    timestamp: rec.timestamp,
+                });
+                if is_meta_mod && has_close {
+                    changes.push(UsnChange::MetadataChanged {
+                        file_ref: rec.file_ref,
+                        parent_ref: rec.parent_ref,
+                        name: rec.name.clone(),
+                        is_dir: rec.is_dir(),
+                        file_attributes: rec.file_attributes,
+                        timestamp: rec.timestamp,
+                    });
+                }
+                continue;
+            }
+
+            // Data or basic info modifications: emit on CLOSE to avoid write storms.
+            if is_meta_mod && has_close {
+                changes.push(UsnChange::MetadataChanged {
+                    file_ref: rec.file_ref,
+                    parent_ref: rec.parent_ref,
+                    name: rec.name.clone(),
+                    is_dir: rec.is_dir(),
+                    file_attributes: rec.file_attributes,
+                    timestamp: rec.timestamp,
+                });
+            }
+        }
+
+        changes
+    }
+}
+
+/// Converts a single batch of raw `UsnRecord`s into normalized, paired `UsnChange` operations.
+///
+/// For streaming multi-batch watchers where `RENAME_OLD_NAME` and `RENAME_NEW_NAME` may span
+/// separate read buffers, prefer persisting a [`UsnNormalizer`] across batches.
+pub fn normalize_usn_records(records: &[UsnRecord]) -> Vec<UsnChange> {
+    UsnNormalizer::new().normalize_batch(records)
 }
 
 #[cfg(test)]
@@ -390,5 +461,108 @@ mod tests {
                 ..
             } if *op == root && on == "draft.md" && *new_parent_ref == dir2 && new_name == "最终稿.md"
         ));
+    }
+
+    #[test]
+    fn test_normalize_combined_reasons_and_cross_batch_renames() {
+        let root = FileRef::new(MFT_RECORD_ROOT, 5);
+        let dir2 = FileRef::new(200, 1);
+        let f1 = FileRef::new(501, 1);
+        let f2 = FileRef::new(502, 1);
+        let f3 = FileRef::new(503, 1);
+
+        let mut normalizer = UsnNormalizer::new();
+
+        // Batch 1:
+        // - f1 created, written, and closed in one USN record -> Create + MetadataChanged
+        // - f2 renamed and deleted in same record -> Delete only (no ghost Rename)
+        // - f3 RENAME_OLD_NAME at end of batch 1 (paired in batch 2)
+        let batch1 = vec![
+            UsnRecord {
+                file_ref: f1,
+                parent_ref: root,
+                usn: 10,
+                timestamp: 1000,
+                reason: reason::FILE_CREATE | reason::DATA_EXTEND | reason::CLOSE,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                name: "written.bin".into(),
+            },
+            UsnRecord {
+                file_ref: f2,
+                parent_ref: root,
+                usn: 20,
+                timestamp: 2000,
+                reason: reason::RENAME_NEW_NAME | reason::FILE_DELETE | reason::CLOSE,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                name: "gone.tmp".into(),
+            },
+            UsnRecord {
+                file_ref: f3,
+                parent_ref: root,
+                usn: 30,
+                timestamp: 3000,
+                reason: reason::RENAME_OLD_NAME,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                name: "old_split.txt".into(),
+            },
+        ];
+
+        let c1 = normalizer.normalize_batch(&batch1);
+        assert_eq!(c1.len(), 3);
+        assert!(matches!(&c1[0], UsnChange::Create { name, .. } if name == "written.bin"));
+        assert!(matches!(&c1[1], UsnChange::MetadataChanged { name, .. } if name == "written.bin"));
+        assert!(matches!(&c1[2], UsnChange::Delete { name, .. } if name == "gone.tmp"));
+        assert_eq!(normalizer.pending_renames_len(), 1);
+
+        // Batch 2: f3 RENAME_NEW_NAME | DATA_EXTEND | CLOSE -> paired Rename + MetadataChanged
+        let batch2 = vec![UsnRecord {
+            file_ref: f3,
+            parent_ref: dir2,
+            usn: 40,
+            timestamp: 4000,
+            reason: reason::RENAME_NEW_NAME | reason::DATA_EXTEND | reason::CLOSE,
+            file_attributes: FILE_ATTR_ARCHIVE,
+            name: "new_split.txt".into(),
+        }];
+        let c2 = normalizer.normalize_batch(&batch2);
+        assert_eq!(c2.len(), 2);
+        assert!(matches!(
+            &c2[0],
+            UsnChange::Rename {
+                old_parent_ref: Some(op),
+                old_name: Some(on),
+                new_parent_ref,
+                new_name,
+                ..
+            } if *op == root && on == "old_split.txt" && *new_parent_ref == dir2 && new_name == "new_split.txt"
+        ));
+        assert!(matches!(&c2[1], UsnChange::MetadataChanged { name, .. } if name == "new_split.txt"));
+        assert_eq!(normalizer.pending_renames_len(), 0);
+    }
+
+    #[test]
+    fn test_parse_usn_buffer_rejects_header_overlap_and_overflow() {
+        let root = FileRef::new(MFT_RECORD_ROOT, 5);
+        let file = FileRef::new(100, 1);
+
+        // V2 with name_off = 58 (< 60)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&123i64.to_le_bytes());
+        push_usn_v2(&mut buf, file, root, 1, 1, reason::FILE_CREATE, FILE_ATTR_ARCHIVE, "a.txt");
+        buf[8 + 0x3A..8 + 0x3C].copy_from_slice(&58u16.to_le_bytes());
+        assert!(parse_usn_buffer(&buf).is_err());
+
+        // V3 with name_off = 72 (< 76)
+        let mut v3 = vec![0u8; 8 + 88];
+        v3[8..12].copy_from_slice(&88u32.to_le_bytes());
+        v3[12..14].copy_from_slice(&3u16.to_le_bytes());
+        v3[8 + 0x48..8 + 0x4A].copy_from_slice(&4u16.to_le_bytes());
+        v3[8 + 0x4A..8 + 0x4C].copy_from_slice(&72u16.to_le_bytes());
+        assert!(parse_usn_buffer(&v3).is_err());
+
+        // rec_len overflow
+        let mut ov = vec![0u8; 24];
+        ov[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_usn_buffer(&ov).is_err());
     }
 }

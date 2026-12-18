@@ -31,4 +31,6 @@ pub use store::{
     ApplyUsnStats, HotEntry, IndexMemoryStats, NO_PARENT, VolumeIndex, cmp_name_ci,
     format_attributes, has_cased_unicode,
 };
-pub use time_util::{format_filetime, now_filetime, system_time_to_filetime};
+pub use time_util::{
+    format_filetime, local_utc_offset_secs, now_filetime, system_time_to_filetime,
+};

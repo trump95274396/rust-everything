@@ -1,10 +1,12 @@
 use std::ffi::c_void;
-use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HBRUSH};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CALCRECT, DeleteObject, DrawTextW, HBRUSH, HDC,
+};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::core::{PCWSTR, w};
@@ -178,4 +180,27 @@ pub fn apply_window_theme(main_hwnd: HWND, listview_hwnd: HWND, palette: ThemePa
         };
         let _ = SetWindowTheme(listview_hwnd, theme, PCWSTR::null());
     }
+}
+
+/// Safe wrapper around Win32 `DrawTextW`.
+///
+/// Empty Rust `Vec<u16>` buffers hold a non-null dangling aligned pointer (`0x2`),
+/// which `USER32.dll!DrawTextW` dereferences under `DT_END_ELLIPSIS` / `DT_PATH_ELLIPSIS`,
+/// causing `0xc0000005` Access Violation. Guarding empty text and degenerate rects prevents it everywhere.
+pub unsafe fn draw_text_safe(
+    hdc: HDC,
+    text: &str,
+    rc: &mut RECT,
+    format: DRAW_TEXT_FORMAT,
+) -> i32 {
+    let is_calc = (format.0 & DT_CALCRECT.0) != 0;
+    if text.is_empty() || (!is_calc && (rc.right <= rc.left || rc.bottom <= rc.top)) {
+        return 0;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return 0;
+    }
+    // SAFETY: `wide` is guaranteed non-empty and properly aligned for `DrawTextW`.
+    unsafe { DrawTextW(hdc, &mut wide, rc, format) }
 }

@@ -12,10 +12,10 @@ mod thumbnails;
 
 use crate::backend::{
     ActiveResults, GuiBackend, QueryParams, WM_APP_INDEX_CHANGED, WM_APP_INDEX_READY,
-    WM_APP_SEARCH_DONE, post_ui,
+    WM_APP_OP_DONE, WM_APP_SEARCH_DONE, post_ui,
 };
 use crate::dialogs::{
-    show_advanced_search_dialog, show_bookmarks_dialog, show_options_dialog,
+    set_run_at_startup, show_advanced_search_dialog, show_bookmarks_dialog, show_options_dialog,
 };
 use crate::everything_ipc::EverythingIpcEndpoint;
 use crate::file_ops::{
@@ -29,13 +29,17 @@ use crate::shell::{
     reveal_in_explorer, show_explorer_context_menu, start_file_drag, system_small_image_list,
     to_wide_null,
 };
-use crate::theme::{ThemeBrushes, ThemePalette, apply_window_theme, detect_system_dark_mode};
+use crate::theme::{
+    ThemeBrushes, ThemePalette, apply_window_theme, detect_system_dark_mode, draw_text_safe,
+};
 use crate::thumbnails::{ThumbCache, ThumbGridState, WM_APP_THUMB_READY};
 use index_engine::{
     AppConfig, BuiltInFilter, DupeMode, SearchRow, SortColumn, SortOrder, format_attributes,
-    format_filetime,
+    format_filetime, local_utc_offset_secs,
 };
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -44,10 +48,10 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FW_NORMAL, FW_SEMIBOLD, FillRect, GetTextExtentPoint32W, HBITMAP, HDC,
-    HFONT, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+    DeleteDC, DeleteObject, Ellipse, EndPaint, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
+    FW_NORMAL, FW_SEMIBOLD, FillRect, GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -57,13 +61,14 @@ use windows::Win32::UI::Controls::{
     ILD_TRANSPARENT, INITCOMMONCONTROLSEX, ImageList_Draw, InitCommonControlsEx,
     LIST_VIEW_ITEM_STATE_FLAGS, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT,
     LVCF_WIDTH, LVCOLUMNW, LVCOLUMNW_FORMAT, LVITEMW, LVIS_FOCUSED, LVIS_SELECTED,
-    LVM_DELETECOLUMN, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-    LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_ITEMACTIVATE,
-    LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA, LVS_OWNERDRAWFIXED, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVNI_SELECTED, MEASUREITEMSTRUCT, NM_CUSTOMDRAW,
-    NM_RCLICK, NMCUSTOMDRAW, NMLISTVIEW, NMLVKEYDOWN, NMHDR, ODS_SELECTED, WC_LISTVIEWW,
+    LVM_DELETECOLUMN, LVM_GETCOLUMNORDERARRAY, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_GETNEXTITEM,
+    LVM_GETSELECTEDCOUNT, LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_ITEMACTIVATE, LVN_ITEMCHANGED,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA,
+    LVS_OWNERDRAWFIXED, LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
+    LVNI_SELECTED, MEASUREITEMSTRUCT, NM_CUSTOMDRAW, NM_RCLICK, NMCUSTOMDRAW, NMLISTVIEW, NMHDR,
+    ODS_SELECTED, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -82,15 +87,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, HICON, HMENU, ICON_BIG, ICON_SMALL,
     IDC_ARROW, IDC_HAND, IDC_SIZEWE, IDI_APPLICATION, LoadCursorW, LoadIconW, MB_ICONINFORMATION,
-    MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MoveWindow, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTALIGN,
-    TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
-    WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE,
+    MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTALIGN,
+    TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -165,6 +171,8 @@ struct PillRect {
 }
 
 struct SearchTab {
+    id: u64,
+    search_gen: u64,
     raw_query: String,
     filter: BuiltInFilter,
     dupe_mode: DupeMode,
@@ -173,9 +181,11 @@ struct SearchTab {
     results: ActiveResults,
 }
 
-impl Default for SearchTab {
-    fn default() -> Self {
+impl SearchTab {
+    fn new(id: u64) -> Self {
         Self {
+            id,
+            search_gen: 0,
             raw_query: String::new(),
             filter: BuiltInFilter::All,
             dupe_mode: DupeMode::None,
@@ -184,9 +194,7 @@ impl Default for SearchTab {
             results: ActiveResults::default(),
         }
     }
-}
 
-impl SearchTab {
     fn title(&self) -> String {
         let q = self.raw_query.trim();
         if q.is_empty() {
@@ -205,22 +213,68 @@ impl SearchTab {
     }
 
     fn effective_query_text(&self) -> String {
-        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        let mut parts: Vec<String> = Vec::with_capacity(4);
         let fp = self.filter.query_prefix();
         if !fp.is_empty() {
-            parts.push(fp);
+            parts.push(fp.to_string());
         }
         match self.dupe_mode {
             DupeMode::None => {}
-            DupeMode::Name => parts.push("dupe:"),
-            DupeMode::Size => parts.push("sizedupe:"),
-            DupeMode::DateModified => parts.push("dmdupe:"),
+            DupeMode::Name => parts.push("dupe:".to_string()),
+            DupeMode::Size => parts.push("sizedupe:".to_string()),
+            DupeMode::DateModified => parts.push("dmdupe:".to_string()),
         }
         let q = self.raw_query.trim();
         if !q.is_empty() {
-            parts.push(q);
+            if parts.is_empty() {
+                parts.push(q.to_string());
+            } else {
+                // Wrap user query in `(...)` so OR operators (`a | b`) inside the query
+                // cannot escape the active filter or dupe prefix.
+                parts.push(format!("({q})"));
+            }
         }
         parts.join(" ")
+    }
+}
+
+struct CreateAppParams {
+    app_icon: HICON,
+    owns_app_icon: bool,
+    taken: bool,
+}
+
+struct AppContext {
+    hwnd: HWND,
+    state: RefCell<AppState>,
+    preview: RefCell<PreviewPane>,
+    modal_depth: Cell<u32>,
+    pending_op_notify: Cell<bool>,
+}
+
+struct ModalGuard<'a> {
+    ctx: &'a AppContext,
+}
+
+impl Drop for ModalGuard<'_> {
+    fn drop(&mut self) {
+        let next = self.ctx.modal_depth.get().saturating_sub(1);
+        self.ctx.modal_depth.set(next);
+        if next == 0 && self.ctx.pending_op_notify.replace(false) {
+            post_ui(self.ctx.hwnd.0 as usize, WM_APP_OP_DONE);
+        }
+    }
+}
+
+impl AppContext {
+    fn is_modal_active(&self) -> bool {
+        self.modal_depth.get() > 0
+    }
+
+    fn enter_modal(&self) -> ModalGuard<'_> {
+        self.modal_depth
+            .set(self.modal_depth.get().saturating_add(1));
+        ModalGuard { ctx: self }
     }
 }
 
@@ -230,6 +284,7 @@ struct AppState {
     list_hwnd: HWND,
     header_hwnd: HWND,
     app_icon: HICON,
+    owns_app_icon: bool,
     sys_imagelist: HIMAGELIST,
 
     font_main: HFONT,
@@ -242,13 +297,16 @@ struct AppState {
     icons: IconCache,
     backend: GuiBackend,
     thumbs: ThumbCache,
-    preview: PreviewPane,
+    preview_visible: bool,
+    preview_width: i32,
+    preview_rect: RECT,
     thumb_grid: ThumbGridState,
     _everything_ipc: Option<EverythingIpcEndpoint>,
     poller_stop: Arc<AtomicBool>,
 
     tabs: Vec<SearchTab>,
     active_tab: usize,
+    next_tab_id: u64,
     visible_columns: Vec<SortColumn>,
     pinyin_enabled: bool,
     thumb_mode: bool,
@@ -257,6 +315,7 @@ struct AppState {
     force_exit: bool,
 
     dpi: u32,
+    utc_offset_secs: i64,
     tab_bar_h: i32,
     top_chrome_bottom: i32,
     search_capsule_rect: RECT,
@@ -272,6 +331,7 @@ struct AppState {
 
     row_mem_dc: HDC,
     row_mem_bmp: HBITMAP,
+    row_mem_old_bmp: HGDIOBJ,
     row_mem_w: i32,
     row_mem_h: i32,
 }
@@ -328,8 +388,13 @@ impl AppState {
         }
     }
 
-    fn trigger_search(&self) {
-        self.backend.request_search(self.current_query_params());
+    fn trigger_search(&mut self) {
+        let params = self.current_query_params();
+        let tab = self.tab_mut();
+        tab.search_gen = tab.search_gen.wrapping_add(1);
+        let tab_id = tab.id;
+        let sgen = tab.search_gen;
+        self.backend.request_search(tab_id, sgen, params);
     }
 
     fn record_history_if_needed(&mut self) {
@@ -341,6 +406,7 @@ impl AppState {
     }
 
     fn rebuild_visible_columns(&mut self) {
+        let old_count = self.visible_columns.len();
         let mut cols = vec![
             SortColumn::Name,
             SortColumn::Path,
@@ -359,12 +425,20 @@ impl AppState {
         self.visible_columns = cols;
 
         unsafe {
-            for _ in 0..10 {
-                if SendMessageW(self.list_hwnd, LVM_DELETECOLUMN, Some(WPARAM(0)), None).0 == 0 {
-                    break;
+            // Never delete column 0 on SysListView32 (preserves user-resized base widths & avoids comctl32 issues).
+            let insert_from = if old_count >= 4 {
+                for idx in (4..old_count).rev() {
+                    SendMessageW(self.list_hwnd, LVM_DELETECOLUMN, Some(WPARAM(idx)), None);
                 }
-            }
-            for (idx, &col_kind) in self.visible_columns.iter().enumerate() {
+                4
+            } else {
+                for idx in (0..old_count).rev() {
+                    SendMessageW(self.list_hwnd, LVM_DELETECOLUMN, Some(WPARAM(idx)), None);
+                }
+                0
+            };
+
+            for (idx, &col_kind) in self.visible_columns.iter().enumerate().skip(insert_from) {
                 let (title, base_w, fmt) = col_spec(col_kind);
                 let mut w_title = to_wide_null(title);
                 let col = LVCOLUMNW {
@@ -389,25 +463,93 @@ impl AppState {
         }
     }
 
+    fn rescale_column_widths(&self, old_dpi: u32, new_dpi: u32) {
+        let old_dpi = old_dpi.max(96) as i64;
+        let new_dpi = new_dpi.max(96) as i64;
+        if old_dpi == new_dpi {
+            return;
+        }
+        unsafe {
+            for idx in 0..self.visible_columns.len() {
+                let cur_w = SendMessageW(
+                    self.list_hwnd,
+                    LVM_GETCOLUMNWIDTH,
+                    Some(WPARAM(idx)),
+                    None,
+                )
+                .0 as i64;
+                let scaled = ((cur_w * new_dpi) / old_dpi).max(24) as isize;
+                SendMessageW(
+                    self.list_hwnd,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(idx)),
+                    Some(LPARAM(scaled)),
+                );
+            }
+            let _ = InvalidateRect(Some(self.list_hwnd), None, false);
+            if !self.header_hwnd.is_invalid() {
+                let _ = InvalidateRect(Some(self.header_hwnd), None, false);
+            }
+        }
+    }
+
+    fn column_order(&self) -> Vec<usize> {
+        let n = self.visible_columns.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut raw = vec![0i32; n];
+        let ok = unsafe {
+            SendMessageW(
+                self.list_hwnd,
+                LVM_GETCOLUMNORDERARRAY,
+                Some(WPARAM(n)),
+                Some(LPARAM(raw.as_mut_ptr() as isize)),
+            )
+            .0 != 0
+        };
+        if ok {
+            let mut seen = vec![false; n];
+            let mut out = Vec::with_capacity(n);
+            let mut valid = true;
+            for &c in &raw {
+                if c >= 0 && (c as usize) < n && !seen[c as usize] {
+                    seen[c as usize] = true;
+                    out.push(c as usize);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && out.len() == n {
+                return out;
+            }
+        }
+        (0..n).collect()
+    }
+
     fn is_pill_active(&self, action: PillAction) -> bool {
         match action {
             PillAction::Filter => self.tab().filter != BuiltInFilter::All,
             PillAction::Pinyin => self.pinyin_enabled,
             PillAction::Dupes => self.tab().dupe_mode != DupeMode::None,
             PillAction::ViewMode => self.thumb_mode,
-            PillAction::Preview => self.preview.visible,
+            PillAction::Preview => self.preview_visible,
             PillAction::Tab(i) => i == self.active_tab,
             _ => false,
         }
     }
 
-    fn update_layout(&mut self) {
+    fn update_layout(&mut self) -> RECT {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
-        let w = (rc.right - rc.left).max(480);
-        let h = (rc.bottom - rc.top).max(280);
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return self.preview_rect;
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
 
         self.tab_bar_h = if self.tabs.len() > 1 { self.s(30) } else { 0 };
         let toolbar_h = self.s(54);
@@ -542,29 +684,48 @@ impl AppState {
             bottom: h,
         };
 
-        if self.preview.visible {
-            let max_pw = (w / 2).max(self.s(220));
-            let pw = self.s(self.preview.width).clamp(self.s(220), max_pw);
-            let split_w = self.s(SPLITTER_W).max(4);
-            let list_r = (w - pw - split_w).max(self.s(260));
-            self.list_area_rect = RECT {
-                left: 0,
-                top: content_top,
-                right: list_r,
-                bottom: content_bottom,
-            };
-            self.splitter_rect = RECT {
-                left: list_r,
-                top: content_top,
-                right: list_r + split_w,
-                bottom: content_bottom,
-            };
-            self.preview.set_rect(RECT {
-                left: list_r + split_w,
-                top: content_top,
-                right: w,
-                bottom: content_bottom,
-            });
+        if self.preview_visible {
+            let (list_r, split_r) = compute_split_layout(
+                w,
+                self.s(self.preview_width),
+                self.s(SPLITTER_W),
+                self.s(260),
+                self.s(220),
+            );
+            if split_r < w {
+                self.list_area_rect = RECT {
+                    left: 0,
+                    top: content_top,
+                    right: list_r,
+                    bottom: content_bottom,
+                };
+                self.splitter_rect = RECT {
+                    left: list_r,
+                    top: content_top,
+                    right: split_r,
+                    bottom: content_bottom,
+                };
+                self.preview_rect = RECT {
+                    left: split_r,
+                    top: content_top,
+                    right: w,
+                    bottom: content_bottom,
+                };
+            } else {
+                self.list_area_rect = RECT {
+                    left: 0,
+                    top: content_top,
+                    right: w,
+                    bottom: content_bottom,
+                };
+                self.splitter_rect = RECT::default();
+                self.preview_rect = RECT {
+                    left: w,
+                    top: content_top,
+                    right: w,
+                    bottom: content_bottom,
+                };
+            }
         } else {
             self.list_area_rect = RECT {
                 left: 0,
@@ -573,9 +734,12 @@ impl AppState {
                 bottom: content_bottom,
             };
             self.splitter_rect = RECT::default();
-            self.preview.set_rect(RECT::default());
+            self.preview_rect = RECT::default();
         }
 
+        // Pass `bRepaint = false` to `MoveWindow` so child controls do not synchronously pump
+        // `NM_CUSTOMDRAW` / `WM_PAINT` while `AppState` is mutably borrowed; `InvalidateRect`
+        // schedules clean async repaints right after the borrow drops.
         unsafe {
             let _ = MoveWindow(
                 self.edit_hwnd,
@@ -583,7 +747,7 @@ impl AppState {
                 edit_top,
                 (edit_right - edit_left).max(60),
                 edit_h,
-                true,
+                false,
             );
             let _ = MoveWindow(
                 self.list_hwnd,
@@ -591,17 +755,23 @@ impl AppState {
                 self.list_area_rect.top,
                 self.list_area_rect.right - self.list_area_rect.left,
                 self.list_area_rect.bottom - self.list_area_rect.top,
-                true,
+                false,
             );
             let _ = ShowWindow(
                 self.list_hwnd,
                 if self.thumb_mode { SW_HIDE } else { SW_SHOW },
             );
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = InvalidateRect(Some(self.edit_hwnd), None, true);
+            let _ = InvalidateRect(Some(self.list_hwnd), None, false);
+            if !self.header_hwnd.is_invalid() {
+                let _ = InvalidateRect(Some(self.header_hwnd), None, false);
+            }
         }
+        self.preview_rect
     }
 
-    fn apply_theme(&mut self, dark: bool) {
+    fn apply_theme(&mut self, dark: bool) -> RECT {
         self.palette = ThemePalette::for_mode(dark);
         self.brushes = ThemeBrushes::new(self.palette);
         self.config.dark_mode = Some(dark);
@@ -627,7 +797,7 @@ impl AppState {
                 Some(LPARAM(self.palette.text_fg.0 as isize)),
             );
         }
-        self.update_layout();
+        let preview_rc = self.update_layout();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
             let _ = InvalidateRect(Some(self.edit_hwnd), None, true);
@@ -636,6 +806,7 @@ impl AppState {
                 let _ = InvalidateRect(Some(self.header_hwnd), None, true);
             }
         }
+        preview_rc
     }
 
     fn invalidate_chrome(&self) {
@@ -664,8 +835,11 @@ impl AppState {
             } else {
                 let _ = InvalidateRect(Some(self.list_hwnd), None, false);
             }
-            if self.preview.visible {
-                self.preview.invalidate(self.hwnd);
+            if self.preview_visible
+                && self.preview_rect.right > self.preview_rect.left
+                && self.preview_rect.bottom > self.preview_rect.top
+            {
+                let _ = InvalidateRect(Some(self.hwnd), Some(&self.preview_rect), false);
             }
         }
     }
@@ -695,24 +869,43 @@ impl AppState {
     fn ensure_row_buffer(&mut self, target_dc: HDC, w: i32, h: i32) {
         let w = w.max(1);
         let h = h.max(1);
-        if !self.row_mem_dc.is_invalid() && self.row_mem_w >= w && self.row_mem_h >= h {
+        if !self.row_mem_dc.is_invalid()
+            && !self.row_mem_bmp.is_invalid()
+            && self.row_mem_w >= w
+            && self.row_mem_h >= h
+        {
             return;
         }
         unsafe {
-            if !self.row_mem_bmp.is_invalid() {
-                let _ = DeleteObject(self.row_mem_bmp.into());
-            }
             if self.row_mem_dc.is_invalid() {
                 self.row_mem_dc = CreateCompatibleDC(Some(target_dc));
+                if self.row_mem_dc.is_invalid() {
+                    return;
+                }
             }
-            self.row_mem_bmp = CreateCompatibleBitmap(target_dc, w, h);
-            let _ = SelectObject(self.row_mem_dc, self.row_mem_bmp.into());
+            if !self.row_mem_bmp.is_invalid() {
+                // Must unselect bitmap before deleting it, otherwise Win32 silently leaks it.
+                if !self.row_mem_old_bmp.is_invalid() {
+                    let _ = SelectObject(self.row_mem_dc, self.row_mem_old_bmp);
+                }
+                let _ = DeleteObject(self.row_mem_bmp.into());
+                self.row_mem_bmp = HBITMAP::default();
+            }
+            let new_bmp = CreateCompatibleBitmap(target_dc, w, h);
+            if new_bmp.is_invalid() {
+                return;
+            }
+            let prev = SelectObject(self.row_mem_dc, new_bmp.into());
+            if self.row_mem_old_bmp.is_invalid() {
+                self.row_mem_old_bmp = prev;
+            }
+            self.row_mem_bmp = new_bmp;
         }
         self.row_mem_w = w;
         self.row_mem_h = h;
     }
 
-    fn paint_all(&mut self, hdc: HDC, client: RECT) {
+    fn paint_all(&mut self, hdc: HDC, client: RECT, preview_cell: &RefCell<PreviewPane>) {
         self.paint_chrome(hdc, client);
         if self.thumb_mode {
             let area = self.list_area_rect;
@@ -734,18 +927,20 @@ impl AppState {
                 sys_il,
             );
         }
-        if self.preview.visible {
+        if self.preview_visible {
             unsafe {
                 FillRect(hdc, &self.splitter_rect, self.brushes.chrome_bg);
             }
-            self.preview.paint(
-                hdc,
-                self.palette,
-                self.font_bold,
-                self.font_small,
-                &self.thumbs,
-                self.dpi,
-            );
+            if let Ok(pv) = preview_cell.try_borrow() {
+                pv.paint(
+                    hdc,
+                    self.palette,
+                    self.font_bold,
+                    self.font_small,
+                    &self.thumbs,
+                    self.dpi,
+                );
+            }
         }
     }
 
@@ -821,9 +1016,8 @@ impl AppState {
                         self.palette.muted_fg
                     },
                 );
-                let mut x_txt: Vec<u16> = "×".encode_utf16().collect();
                 let mut crc = self.clear_btn_rect;
-                let _ = DrawTextW(mem_dc, &mut x_txt, &mut crc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+                let _ = draw_text_safe(mem_dc, "×", &mut crc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
             }
             SetTextColor(
                 mem_dc,
@@ -833,9 +1027,8 @@ impl AppState {
                     self.palette.muted_fg
                 },
             );
-            let mut h_txt: Vec<u16> = "▾".encode_utf16().collect();
             let mut hrc = self.history_btn_rect;
-            let _ = DrawTextW(mem_dc, &mut h_txt, &mut hrc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            let _ = draw_text_safe(mem_dc, "▾", &mut hrc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 
             // Tabs & Toolbar pills.
             for pill in &self.pills {
@@ -849,9 +1042,13 @@ impl AppState {
                             self.palette.muted_fg
                         },
                     );
-                    let mut lbl: Vec<u16> = pill.label.encode_utf16().collect();
                     let mut trc = pill.rect;
-                    let _ = DrawTextW(mem_dc, &mut lbl, &mut trc, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+                    let _ = draw_text_safe(
+                        mem_dc,
+                        &pill.label,
+                        &mut trc,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                    );
                     continue;
                 }
 
@@ -897,7 +1094,6 @@ impl AppState {
                 let _ = DeleteObject(p.into());
 
                 SetTextColor(mem_dc, fg);
-                let mut lbl: Vec<u16> = pill.label.encode_utf16().collect();
                 let mut trc = if matches!(pill.action, PillAction::Tab(_)) {
                     RECT {
                         left: pill.rect.left + self.s(8),
@@ -913,7 +1109,7 @@ impl AppState {
                 } else {
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX
                 };
-                let _ = DrawTextW(mem_dc, &mut lbl, &mut trc, flags);
+                let _ = draw_text_safe(mem_dc, &pill.label, &mut trc, flags);
             }
 
             // Hairline dividers under top chrome and above status bar.
@@ -950,16 +1146,15 @@ impl AppState {
                 right: client.right / 2,
                 bottom: self.status_rect.bottom,
             };
-            let mut lw: Vec<u16> = left_str.encode_utf16().collect();
-            let _ = DrawTextW(
+            let _ = draw_text_safe(
                 mem_dc,
-                &mut lw,
+                &left_str,
                 &mut left_rc,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
 
             let right_str = format!("{}    ·    Ctrl+Alt+F", self.backend.mode_info().label());
-            let mut rw: Vec<u16> = right_str.encode_utf16().collect();
+            let rw: Vec<u16> = right_str.encode_utf16().collect();
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(mem_dc, &rw, &mut sz);
             let mut right_rc = RECT {
@@ -968,9 +1163,9 @@ impl AppState {
                 right: client.right - self.s(14),
                 bottom: self.status_rect.bottom,
             };
-            let _ = DrawTextW(
+            let _ = draw_text_safe(
                 mem_dc,
-                &mut rw,
+                &right_str,
                 &mut right_rc,
                 DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
@@ -1020,16 +1215,13 @@ impl AppState {
         let rc = dis.rcItem;
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
-
-        let active = self.active_tab;
-        let Some(row) = self.backend.get_row(&mut self.tabs[active].results, row_idx) else {
-            return;
-        };
-        let icon_idx = self.icons.icon_for(&row.name, row.is_dir);
         let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
 
         self.ensure_row_buffer(dis.hDC, w, h);
         let mem = self.row_mem_dc;
+        if mem.is_invalid() || self.row_mem_bmp.is_invalid() {
+            return;
+        }
         let local_rc = RECT {
             left: 0,
             top: 0,
@@ -1063,10 +1255,23 @@ impl AppState {
                 let _ = DeleteObject(bar_br.into());
             }
 
+            let active = self.active_tab;
+            let Some(row) = self.backend.get_row(&mut self.tabs[active].results, row_idx) else {
+                // Always blit the cleared background so missing/outage rows never leave stale pixels.
+                let _ = BitBlt(dis.hDC, rc.left, rc.top, w, h, Some(mem), 0, 0, SRCCOPY);
+                return;
+            };
+            let icon_idx = self.icons.icon_for(&row.name, row.is_dir);
+            let col_order = self.column_order();
+            let tz_off = self.utc_offset_secs;
+
             SetBkMode(mem, TRANSPARENT);
             let mut x = 0i32;
 
-            for (col_idx, &col_kind) in self.visible_columns.iter().enumerate() {
+            for col_idx in col_order {
+                let Some(&col_kind) = self.visible_columns.get(col_idx) else {
+                    continue;
+                };
                 let cw = SendMessageW(
                     self.list_hwnd,
                     LVM_GETCOLUMNWIDTH,
@@ -1134,7 +1339,7 @@ impl AppState {
                         }
                     }
                     SortColumn::DateModified => {
-                        let txt = format_filetime(row.mtime, 8 * 3600);
+                        let txt = format_filetime(row.mtime, tz_off);
                         draw_muted_cell(
                             mem,
                             self.font_small,
@@ -1147,7 +1352,7 @@ impl AppState {
                         );
                     }
                     SortColumn::DateCreated => {
-                        let txt = format_filetime(row.ctime, 8 * 3600);
+                        let txt = format_filetime(row.ctime, tz_off);
                         draw_muted_cell(
                             mem,
                             self.font_small,
@@ -1245,7 +1450,9 @@ impl AppState {
                 let rc = nmcd.rc;
                 let mut hdr_rc = RECT::default();
                 let _ = GetClientRect(self.header_hwnd, &mut hdr_rc);
-                let is_last = col_idx + 1 >= col_count;
+                // Check visual last column (respecting LVS_EX_HEADERDRAGDROP reordering).
+                let visual_last = self.column_order().last().copied();
+                let is_last = visual_last == Some(col_idx);
                 let fill_rc = if is_last {
                     RECT {
                         right: hdr_rc.right.max(rc.right),
@@ -1309,10 +1516,9 @@ impl AppState {
                 } else {
                     DT_LEFT
                 };
-                let mut w_lbl: Vec<u16> = label.encode_utf16().collect();
-                let _ = DrawTextW(
+                let _ = draw_text_safe(
                     hdc,
-                    &mut w_lbl,
+                    &label,
                     &mut text_rc,
                     align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
                 );
@@ -1344,110 +1550,91 @@ impl AppState {
         None
     }
 
-    fn handle_pill_click(&mut self, action: PillAction) {
-        match action {
-            PillAction::ClearSearch => {
-                self.set_query_text("");
-                unsafe {
-                    let _ = SetFocus(Some(self.edit_hwnd));
-                }
+    fn preview_row_candidate(&mut self) -> Option<Option<SearchRow>> {
+        if !self.preview_visible {
+            return None;
+        }
+        let row = self.first_selected_row().or_else(|| {
+            let active = self.active_tab;
+            self.backend.get_row(&mut self.tabs[active].results, 0)
+        });
+        Some(row)
+    }
+
+    fn invalidate_header(&self) {
+        if !self.header_hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.header_hwnd), None, false);
             }
-            PillAction::History => self.show_history_menu(),
-            PillAction::Filter => self.show_filter_menu(),
-            PillAction::Pinyin => {
-                self.pinyin_enabled = !self.pinyin_enabled;
-                self.config.pinyin_enabled = self.pinyin_enabled;
-                self.invalidate_chrome();
-                self.trigger_search();
-            }
-            PillAction::Dupes => {
-                let next = match self.tab().dupe_mode {
-                    DupeMode::None => DupeMode::Name,
-                    DupeMode::Name => DupeMode::Size,
-                    DupeMode::Size => DupeMode::DateModified,
-                    DupeMode::DateModified => DupeMode::None,
-                };
-                self.tab_mut().dupe_mode = next;
-                self.update_layout();
-                self.trigger_search();
-            }
-            PillAction::ViewMode => self.toggle_thumb_mode(),
-            PillAction::Preview => self.toggle_preview_pane(),
-            PillAction::Menu => self.show_overflow_menu(),
-            PillAction::Tab(i) => self.switch_tab(i),
-            PillAction::TabClose(i) => self.close_tab(i),
-            PillAction::TabNew => self.new_tab(),
         }
     }
 
-    fn new_tab(&mut self) {
-        self.tabs.push(SearchTab::default());
+    fn new_tab(&mut self) -> (HWND, RECT) {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        self.tabs.push(SearchTab::new(id));
         self.active_tab = self.tabs.len() - 1;
         self.set_query_text_silent("");
         self.thumb_grid.scroll_y = 0;
         self.thumb_grid.selected_idx = None;
-        self.update_layout();
+        self.thumb_grid.wheel_accum_x120 = 0;
+        self.sync_listview_count();
+        self.invalidate_header();
+        self.search_focused = true;
+        let rc = self.update_layout();
         self.trigger_search();
-        unsafe {
-            let _ = SetFocus(Some(self.edit_hwnd));
-        }
+        (self.edit_hwnd, rc)
     }
 
-    fn switch_tab(&mut self, idx: usize) {
+    fn switch_tab(&mut self, idx: usize) -> Option<RECT> {
         if idx >= self.tabs.len() || idx == self.active_tab {
-            return;
+            return None;
         }
         self.active_tab = idx;
         let q = self.tab().raw_query.clone();
         self.set_query_text_silent(&q);
         self.thumb_grid.scroll_y = 0;
         self.thumb_grid.selected_idx = None;
+        self.thumb_grid.wheel_accum_x120 = 0;
         self.sync_listview_count();
-        self.update_layout();
+        self.invalidate_header();
+        let rc = self.update_layout();
         self.trigger_search();
+        Some(rc)
     }
 
-    fn close_tab(&mut self, idx: usize) {
+    fn close_tab(&mut self, idx: usize) -> Option<RECT> {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
-            return;
+            return None;
         }
         self.tabs.remove(idx);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        }
+        self.active_tab = adjusted_active_tab_after_close(self.active_tab, idx, self.tabs.len());
         let q = self.tab().raw_query.clone();
         self.set_query_text_silent(&q);
-        self.sync_listview_count();
-        self.update_layout();
-        self.trigger_search();
-    }
-
-    fn toggle_preview_pane(&mut self) {
-        self.preview.visible = !self.preview.visible;
-        self.config.show_preview = self.preview.visible;
-        if !self.preview.visible {
-            self.preview.unload_handler();
-        }
-        self.update_layout();
-        if self.preview.visible {
-            let row = self.first_selected_row();
-            self.preview.set_row(self.hwnd, row);
-        }
-        let _ = self.config.save_default();
-    }
-
-    fn toggle_thumb_mode(&mut self) {
-        self.thumb_mode = !self.thumb_mode;
         self.thumb_grid.scroll_y = 0;
-        self.update_layout();
-        self.invalidate_content();
+        self.thumb_grid.selected_idx = None;
+        self.thumb_grid.wheel_accum_x120 = 0;
+        self.sync_listview_count();
+        self.invalidate_header();
+        let rc = self.update_layout();
+        self.trigger_search();
+        Some(rc)
     }
 
-    fn show_filter_menu(&self) {
+    fn toggle_thumb_mode(&mut self) -> RECT {
+        self.thumb_mode = !self.thumb_mode;
+        self.config.thumbnail_view = self.thumb_mode;
+        self.thumb_grid.scroll_y = 0;
+        self.thumb_grid.wheel_accum_x120 = 0;
+        let rc = self.update_layout();
+        self.invalidate_content();
+        let _ = self.config.save_default();
+        rc
+    }
+
+    fn build_filter_menu(&self) -> Option<(HMENU, TRACK_POPUP_MENU_FLAGS, POINT)> {
         unsafe {
-            let Ok(popup) = CreatePopupMenu() else {
-                return;
-            };
+            let popup = CreatePopupMenu().ok()?;
             let cur = self.tab().filter;
             for f in BuiltInFilter::ALL {
                 let flag = if f == cur { MF_CHECKED } else { MF_UNCHECKED };
@@ -1470,31 +1657,20 @@ impl AppState {
                 .unwrap_or(POINT { x: 400, y: 48 });
             let mut pt = anchor;
             let _ = ClientToScreen(self.hwnd, &mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
-                popup,
-                TPM_LEFTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(popup);
+            Some((popup, TPM_LEFTALIGN | TPM_TOPALIGN, pt))
         }
     }
 
-    fn show_history_menu(&self) {
+    fn build_history_menu(&self) -> Option<(HMENU, TRACK_POPUP_MENU_FLAGS, POINT)> {
         unsafe {
-            let Ok(popup) = CreatePopupMenu() else {
-                return;
-            };
+            let popup = CreatePopupMenu().ok()?;
             if self.config.search_history.is_empty() {
                 let _ = AppendMenuW(popup, MF_STRING, 0, w!("（暂无搜索历史）"));
             } else {
                 for (i, item) in self.config.search_history.iter().take(20).enumerate() {
                     let w = to_wide_null(item);
-                    let _ = AppendMenuW(popup, MF_STRING, IDM_HISTORY_BASE + i, PCWSTR(w.as_ptr()));
+                    let _ =
+                        AppendMenuW(popup, MF_STRING, IDM_HISTORY_BASE + i, PCWSTR(w.as_ptr()));
                 }
             }
             let mut pt = POINT {
@@ -1502,81 +1678,158 @@ impl AppState {
                 y: self.search_capsule_rect.bottom + 4,
             };
             let _ = ClientToScreen(self.hwnd, &mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
-                popup,
-                TPM_RIGHTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(popup);
+            Some((popup, TPM_RIGHTALIGN | TPM_TOPALIGN, pt))
         }
     }
 
-    fn show_column_menu(&self) {
+    fn build_column_menu(&self) -> Option<(HMENU, TRACK_POPUP_MENU_FLAGS, POINT)> {
         unsafe {
-            let Ok(popup) = CreatePopupMenu() else {
-                return;
+            let popup = CreatePopupMenu().ok()?;
+            let f_ext = if (self.config.extra_columns_mask & 1) != 0 {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
             };
-            let f_ext = if (self.config.extra_columns_mask & 1) != 0 { MF_CHECKED } else { MF_UNCHECKED };
-            let f_dc = if (self.config.extra_columns_mask & 2) != 0 { MF_CHECKED } else { MF_UNCHECKED };
-            let f_at = if (self.config.extra_columns_mask & 4) != 0 { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(popup, MF_STRING | f_ext, IDM_COL_EXT, w!("扩展名 (Extension)"));
-            let _ = AppendMenuW(popup, MF_STRING | f_dc, IDM_COL_CREATED, w!("创建时间 (Date Created)"));
-            let _ = AppendMenuW(popup, MF_STRING | f_at, IDM_COL_ATTRS, w!("属性 (Attributes)"));
+            let f_dc = if (self.config.extra_columns_mask & 2) != 0 {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let f_at = if (self.config.extra_columns_mask & 4) != 0 {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING | f_ext,
+                IDM_COL_EXT,
+                w!("扩展名 (Extension)"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING | f_dc,
+                IDM_COL_CREATED,
+                w!("创建时间 (Date Created)"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING | f_at,
+                IDM_COL_ATTRS,
+                w!("属性 (Attributes)"),
+            );
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
-                popup,
-                TPM_LEFTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(popup);
+            Some((popup, TPM_LEFTALIGN | TPM_TOPALIGN, pt))
         }
     }
 
-    fn show_overflow_menu(&self) {
+    fn build_overflow_menu(&self) -> Option<(HMENU, TRACK_POPUP_MENU_FLAGS, POINT)> {
         unsafe {
-            let Ok(popup) = CreatePopupMenu() else {
-                return;
-            };
+            let popup = CreatePopupMenu().ok()?;
             let _ = AppendMenuW(popup, MF_STRING, IDM_TAB_NEW, w!("新建搜索标签页\tCtrl+T"));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_SEARCH_ADV, w!("高级搜索构造器...\tCtrl+Shift+F"));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_SEARCH_BOOKMARKS, w!("书签管理...\tCtrl+B"));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_SEARCH_ADD_BM, w!("将当前搜索加入书签\tCtrl+Shift+D"));
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_SEARCH_ADV,
+                w!("高级搜索构造器...\tCtrl+Shift+F"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_SEARCH_BOOKMARKS,
+                w!("书签管理...\tCtrl+B"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_SEARCH_ADD_BM,
+                w!("将当前搜索加入书签\tCtrl+Shift+D"),
+            );
             let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
 
             let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_OPEN, w!("打开选中项\tEnter"));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_REVEAL, w!("打开所在文件夹\tCtrl+Enter"));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_RENAME, w!("重命名 / 批量正则重命名...\tF2"));
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_REVEAL,
+                w!("打开所在文件夹\tCtrl+Enter"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_RENAME,
+                w!("重命名 / 批量正则重命名...\tF2"),
+            );
             let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_CUT_FILE, w!("剪切文件\tCtrl+X"));
             let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_COPY_FILE, w!("复制文件\tCtrl+C"));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_COPY_PATH, w!("复制完整路径\tCtrl+Shift+C"));
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_COPY_PATH,
+                w!("复制完整路径\tCtrl+Shift+C"),
+            );
             let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_DELETE, w!("删除到回收站\tDel"));
             let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
 
-            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_EXPORT, w!("导出结果 (.efu / .csv / .txt)...\tCtrl+S"));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_LOAD_EFU, w!("导入离线 .efu 文件列表..."));
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_EXPORT,
+                w!("导出结果 (.efu / .csv / .txt)...\tCtrl+S"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_LOAD_EFU,
+                w!("导入离线 .efu 文件列表..."),
+            );
             let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_RESCAN, w!("强制重新扫描索引\tF5"));
             let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
 
-            let prev_f = if self.preview.visible { MF_CHECKED } else { MF_UNCHECKED };
-            let th_f = if self.thumb_mode { MF_CHECKED } else { MF_UNCHECKED };
-            let dk_f = if self.palette.dark { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(popup, MF_STRING | prev_f, IDM_VIEW_PREVIEW, w!("右侧预览窗格\tAlt+P"));
-            let _ = AppendMenuW(popup, MF_STRING | th_f, IDM_VIEW_THUMBS, w!("缩略图网格视图\tCtrl+Shift+2"));
-            let _ = AppendMenuW(popup, MF_STRING | dk_f, IDM_VIEW_DARK, w!("暗黑模式\tCtrl+D"));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_VIEW_OPTIONS, w!("选项与索引设置...\tCtrl+P"));
+            let prev_f = if self.preview_visible {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let th_f = if self.thumb_mode {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let dk_f = if self.palette.dark {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING | prev_f,
+                IDM_VIEW_PREVIEW,
+                w!("右侧预览窗格\tAlt+P"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING | th_f,
+                IDM_VIEW_THUMBS,
+                w!("缩略图网格视图\tCtrl+Shift+2"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING | dk_f,
+                IDM_VIEW_DARK,
+                w!("暗黑模式\tCtrl+D"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_VIEW_OPTIONS,
+                w!("选项与索引设置...\tCtrl+P"),
+            );
             let _ = AppendMenuW(popup, MF_STRING, IDM_VIEW_STATS, w!("索引与内存统计..."));
-            let _ = AppendMenuW(popup, MF_STRING, IDM_SVC_WEB, w!("打开网页检索 (127.0.0.1:8080)"));
+            let url = self.effective_http_url();
+            let web_lbl = to_wide_null(&format!("打开网页检索 ({url})"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_SVC_WEB, PCWSTR(web_lbl.as_ptr()));
             let _ = AppendMenuW(popup, MF_STRING, IDM_SEARCH_HELP, w!("完整搜索语法速查..."));
             let _ = AppendMenuW(popup, MF_STRING, IDM_SVC_ELEVATE, w!("以管理员身份重启"));
             let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1592,17 +1845,16 @@ impl AppState {
                 })
                 .unwrap_or(POINT { x: 900, y: 48 });
             let _ = ClientToScreen(self.hwnd, &mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
-                popup,
-                TPM_RIGHTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(popup);
+            Some((popup, TPM_RIGHTALIGN | TPM_TOPALIGN, pt))
+        }
+    }
+
+    fn effective_http_url(&self) -> &str {
+        let u = self.config.http_url.trim();
+        if u.is_empty() {
+            "http://127.0.0.1:8080/"
+        } else {
+            u
         }
     }
 
@@ -1610,7 +1862,8 @@ impl AppState {
         if self.thumb_mode {
             return self.thumb_grid.selected_idx.into_iter().collect();
         }
-        let mut out = Vec::new();
+        let approx = unsafe { SendMessageW(self.list_hwnd, LVM_GETSELECTEDCOUNT, None, None).0 };
+        let mut out = Vec::with_capacity((approx.max(0) as usize).min(65_536));
         let mut idx: isize = -1;
         unsafe {
             loop {
@@ -1621,14 +1874,11 @@ impl AppState {
                     Some(LPARAM(LVNI_SELECTED as isize)),
                 )
                 .0;
-                if next < 0 {
+                if next < 0 || next <= idx {
                     break;
                 }
                 out.push(next as usize);
                 idx = next;
-                if out.len() >= 1024 {
-                    break;
-                }
             }
         }
         out
@@ -1685,93 +1935,554 @@ impl AppState {
                 _ => SortOrder::Asc,
             };
         }
-        unsafe {
-            if !self.header_hwnd.is_invalid() {
-                let _ = InvalidateRect(Some(self.header_hwnd), None, false);
-            }
-        }
+        self.invalidate_header();
         self.trigger_search();
     }
+}
 
-    fn do_delete_selected(&mut self, permanent: bool) {
-        let paths = self.selected_paths();
-        if !paths.is_empty() && delete_paths(self.hwnd, &paths, permanent) {
-            self.trigger_search();
+/// Runs a Win32 popup menu with KB135788 `PostMessageW(WM_NULL)` dismissal fix and `enter_modal()`
+/// guard while NO `AppState` borrow is held.
+fn run_popup_menu_ctx(
+    ctx: &AppContext,
+    hwnd: HWND,
+    popup: HMENU,
+    flags: TRACK_POPUP_MENU_FLAGS,
+    pt: POINT,
+) {
+    if ctx.is_modal_active() {
+        unsafe {
+            let _ = DestroyMenu(popup);
+        }
+        return;
+    }
+    let _guard = ctx.enter_modal();
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(popup, flags, pt.x, pt.y, None, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(popup);
+    }
+}
+
+fn run_explorer_context_menu_ctx(ctx: &AppContext, hwnd: HWND, path: &str, pt: POINT) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let _guard = ctx.enter_modal();
+    show_explorer_context_menu(hwnd, path, pt);
+}
+
+fn run_file_drag_ctx(ctx: &AppContext, hwnd: HWND, path: &str) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let _guard = ctx.enter_modal();
+    start_file_drag(hwnd, path);
+}
+
+fn sync_preview_rect_ctx(ctx: &AppContext, rc: RECT) {
+    if let Ok(mut pv) = ctx.preview.try_borrow_mut() {
+        pv.set_rect(rc);
+    }
+}
+
+fn update_layout_ctx(ctx: &AppContext) {
+    let rc_opt = ctx
+        .state
+        .try_borrow_mut()
+        .ok()
+        .map(|mut st| st.update_layout());
+    if let Some(rc) = rc_opt {
+        sync_preview_rect_ctx(ctx, rc);
+    }
+}
+
+fn set_preview_row_ctx(ctx: &AppContext, row: Option<SearchRow>) {
+    if let Ok(mut pv) = ctx.preview.try_borrow_mut() {
+        pv.set_row(ctx.hwnd, row);
+    }
+}
+
+fn unload_preview_ctx(ctx: &AppContext) {
+    if let Ok(mut pv) = ctx.preview.try_borrow_mut() {
+        pv.unload_handler();
+        pv.invalidate(ctx.hwnd);
+    }
+}
+
+fn refresh_preview_ctx(ctx: &AppContext) {
+    let target = ctx
+        .state
+        .try_borrow_mut()
+        .ok()
+        .map(|mut st| st.preview_row_candidate());
+    match target {
+        Some(Some(row)) => set_preview_row_ctx(ctx, row),
+        Some(None) => unload_preview_ctx(ctx),
+        None => {}
+    }
+}
+
+fn toggle_preview_pane_ctx(ctx: &AppContext) {
+    let toggled = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+        st.preview_visible = !st.preview_visible;
+        st.config.show_preview = st.preview_visible;
+        let vis = st.preview_visible;
+        let rc = st.update_layout();
+        let row = if vis {
+            st.preview_row_candidate().flatten()
+        } else {
+            None
+        };
+        let _ = st.config.save_default();
+        Some((vis, rc, row))
+    } else {
+        None
+    };
+    if let Some((vis, rc, row)) = toggled
+        && let Ok(mut pv) = ctx.preview.try_borrow_mut()
+    {
+        pv.visible = vis;
+        if !vis {
+            pv.unload_handler();
+        }
+        pv.set_rect(rc);
+        if vis {
+            pv.set_row(ctx.hwnd, row);
         }
     }
+}
 
-    fn do_rename_selected(&mut self) {
-        let paths = self.selected_paths();
-        if !paths.is_empty() && show_rename_dialog(self.hwnd, &paths, self.palette) > 0 {
-            self.trigger_search();
+fn toggle_thumb_mode_ctx(ctx: &AppContext) {
+    let rc_opt = ctx
+        .state
+        .try_borrow_mut()
+        .ok()
+        .map(|mut st| st.toggle_thumb_mode());
+    if let Some(rc) = rc_opt {
+        sync_preview_rect_ctx(ctx, rc);
+    }
+}
+
+fn apply_theme_ctx(ctx: &AppContext, dark: bool, save: bool) {
+    let rc_opt = ctx.state.try_borrow_mut().ok().map(|mut st| {
+        let rc = st.apply_theme(dark);
+        if save {
+            let _ = st.config.save_default();
+        }
+        rc
+    });
+    if let Some(rc) = rc_opt {
+        sync_preview_rect_ctx(ctx, rc);
+    }
+}
+
+fn new_tab_ctx(ctx: &AppContext) {
+    let created = ctx.state.try_borrow_mut().ok().map(|mut st| st.new_tab());
+    if let Some((edit_hwnd, rc)) = created {
+        unload_preview_ctx(ctx);
+        sync_preview_rect_ctx(ctx, rc);
+        // SetFocus outside `RefMut<AppState>` so synchronous `EN_SETFOCUS` never collides.
+        unsafe {
+            let _ = SetFocus(Some(edit_hwnd));
         }
     }
+}
 
-    fn do_export_results(&mut self) {
-        let params = self.current_query_params();
-        let rows = self.backend.fetch_rows_for_export(&params, 50_000);
-        match export_results_dialog(self.hwnd, &rows) {
-            Ok(Some(path)) => {
-                show_info_box(
-                    self.hwnd,
-                    "导出完成",
-                    &format!("已成功导出 {} 条结果至：\n{}", rows.len(), path.display()),
-                );
+fn switch_tab_ctx(ctx: &AppContext, idx: usize) {
+    let rc_opt = ctx
+        .state
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut st| st.switch_tab(idx));
+    if let Some(rc) = rc_opt {
+        sync_preview_rect_ctx(ctx, rc);
+        refresh_preview_ctx(ctx);
+    }
+}
+
+fn close_tab_ctx(ctx: &AppContext, idx: usize) {
+    let rc_opt = ctx
+        .state
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut st| st.close_tab(idx));
+    if let Some(rc) = rc_opt {
+        sync_preview_rect_ctx(ctx, rc);
+        refresh_preview_ctx(ctx);
+    }
+}
+
+fn show_filter_menu_ctx(ctx: &AppContext) {
+    let built = ctx
+        .state
+        .try_borrow()
+        .ok()
+        .and_then(|st| st.build_filter_menu().map(|m| (st.hwnd, m)));
+    if let Some((hwnd, (popup, flags, pt))) = built {
+        run_popup_menu_ctx(ctx, hwnd, popup, flags, pt);
+    }
+}
+
+fn show_history_menu_ctx(ctx: &AppContext) {
+    let built = ctx
+        .state
+        .try_borrow()
+        .ok()
+        .and_then(|st| st.build_history_menu().map(|m| (st.hwnd, m)));
+    if let Some((hwnd, (popup, flags, pt))) = built {
+        run_popup_menu_ctx(ctx, hwnd, popup, flags, pt);
+    }
+}
+
+fn show_column_menu_ctx(ctx: &AppContext) {
+    let built = ctx
+        .state
+        .try_borrow()
+        .ok()
+        .and_then(|st| st.build_column_menu().map(|m| (st.hwnd, m)));
+    if let Some((hwnd, (popup, flags, pt))) = built {
+        run_popup_menu_ctx(ctx, hwnd, popup, flags, pt);
+    }
+}
+
+fn show_overflow_menu_ctx(ctx: &AppContext) {
+    let built = ctx
+        .state
+        .try_borrow()
+        .ok()
+        .and_then(|st| st.build_overflow_menu().map(|m| (st.hwnd, m)));
+    if let Some((hwnd, (popup, flags, pt))) = built {
+        run_popup_menu_ctx(ctx, hwnd, popup, flags, pt);
+    }
+}
+
+fn handle_pill_click_ctx(ctx: &AppContext, action: PillAction) {
+    match action {
+        PillAction::History => show_history_menu_ctx(ctx),
+        PillAction::Filter => show_filter_menu_ctx(ctx),
+        PillAction::Menu => show_overflow_menu_ctx(ctx),
+        PillAction::ClearSearch => {
+            let edit_hwnd = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+                st.set_query_text("");
+                Some(st.edit_hwnd)
+            } else {
+                None
+            };
+            if let Some(eh) = edit_hwnd {
+                unsafe {
+                    let _ = SetFocus(Some(eh));
+                }
             }
-            Ok(None) => {}
-            Err(err) => show_info_box(self.hwnd, "导出失败", &err),
         }
-    }
-
-    fn open_options(&mut self) {
-        let saved = show_options_dialog(self.hwnd, &mut self.config, &self.backend, self.palette);
-        if saved {
-            self.pinyin_enabled = self.config.pinyin_enabled;
-            let want_dark = self.config.dark_mode.unwrap_or_else(detect_system_dark_mode);
-            if want_dark != self.palette.dark {
-                self.apply_theme(want_dark);
+        PillAction::Pinyin => {
+            if let Ok(mut st) = ctx.state.try_borrow_mut() {
+                st.pinyin_enabled = !st.pinyin_enabled;
+                st.config.pinyin_enabled = st.pinyin_enabled;
+                st.invalidate_chrome();
+                st.trigger_search();
             }
-            self.rebuild_visible_columns();
-            self.invalidate_chrome();
-            self.trigger_search();
         }
-    }
-
-    fn open_bookmarks(&mut self) {
-        let cur_q = self.tab().raw_query.clone();
-        let cur_f = self.tab().filter;
-        let cur_sc = self.tab().sort_col;
-        let cur_so = self.tab().sort_order;
-        if let Some(bm) = show_bookmarks_dialog(
-            self.hwnd,
-            &mut self.config,
-            &cur_q,
-            cur_f,
-            cur_sc,
-            cur_so,
-            self.palette,
-        ) {
-            {
-                let t = self.tab_mut();
-                t.filter = BuiltInFilter::from_u8(bm.filter_id);
-                t.sort_col = SortColumn::from_u8(bm.sort_col);
-                t.sort_order = if bm.sort_desc {
-                    SortOrder::Desc
-                } else {
-                    SortOrder::Asc
+        PillAction::Dupes => {
+            let rc_opt = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+                let next = match st.tab().dupe_mode {
+                    DupeMode::None => DupeMode::Name,
+                    DupeMode::Name => DupeMode::Size,
+                    DupeMode::Size => DupeMode::DateModified,
+                    DupeMode::DateModified => DupeMode::None,
                 };
-                t.raw_query = bm.query.clone();
+                st.tab_mut().dupe_mode = next;
+                let rc = st.update_layout();
+                st.trigger_search();
+                Some(rc)
+            } else {
+                None
+            };
+            if let Some(rc) = rc_opt {
+                sync_preview_rect_ctx(ctx, rc);
             }
-            self.set_query_text_silent(&bm.query);
-            self.update_layout();
-            self.trigger_search();
+        }
+        PillAction::ViewMode => toggle_thumb_mode_ctx(ctx),
+        PillAction::Preview => toggle_preview_pane_ctx(ctx),
+        PillAction::Tab(i) => switch_tab_ctx(ctx, i),
+        PillAction::TabClose(i) => close_tab_ctx(ctx, i),
+        PillAction::TabNew => new_tab_ctx(ctx),
+    }
+}
+
+fn show_info_box_ctx(ctx: &AppContext, hwnd: HWND, title: &str, body: &str) {
+    let _guard = ctx.enter_modal();
+    show_info_box(hwnd, title, body);
+}
+
+fn do_delete_selected_ctx(ctx: &AppContext, permanent: bool) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let snapshot = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+        let paths = st.selected_paths();
+        if paths.is_empty() {
+            None
+        } else {
+            Some((st.hwnd, paths))
+        }
+    } else {
+        None
+    };
+    let Some((hwnd, paths)) = snapshot else {
+        return;
+    };
+    let _guard = ctx.enter_modal();
+    if delete_paths(hwnd, &paths, permanent)
+        && let Ok(mut st) = ctx.state.try_borrow_mut()
+    {
+        st.trigger_search();
+    }
+}
+
+fn do_rename_selected_ctx(ctx: &AppContext) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let snapshot = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+        let paths = st.selected_paths();
+        if paths.is_empty() {
+            None
+        } else {
+            Some((st.hwnd, paths, st.palette))
+        }
+    } else {
+        None
+    };
+    let Some((hwnd, paths, palette)) = snapshot else {
+        return;
+    };
+    let _guard = ctx.enter_modal();
+    if show_rename_dialog(hwnd, &paths, palette) > 0
+        && let Ok(mut st) = ctx.state.try_borrow_mut()
+    {
+        st.trigger_search();
+    }
+}
+
+fn do_export_results_ctx(ctx: &AppContext) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let snapshot = if let Ok(st) = ctx.state.try_borrow() {
+        Some((st.hwnd, st.current_query_params(), st.backend.clone()))
+    } else {
+        None
+    };
+    let Some((hwnd, params, backend)) = snapshot else {
+        return;
+    };
+    let _guard = ctx.enter_modal();
+    let rows = backend.fetch_rows_for_export(&params, 50_000);
+    match export_results_dialog(hwnd, &rows) {
+        Ok(Some(path)) => {
+            show_info_box(
+                hwnd,
+                "导出完成",
+                &format!("已成功导出 {} 条结果至：\n{}", rows.len(), path.display()),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => show_info_box(hwnd, "导出失败", &err),
+    }
+}
+
+fn do_load_efu_ctx(ctx: &AppContext) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let snapshot = if let Ok(st) = ctx.state.try_borrow() {
+        Some((st.hwnd, st.backend.clone()))
+    } else {
+        None
+    };
+    let Some((hwnd, backend)) = snapshot else {
+        return;
+    };
+    let picked = {
+        let _guard = ctx.enter_modal();
+        open_efu_dialog(hwnd)
+    };
+    if let Some(efu) = picked {
+        if let Ok(mut st) = ctx.state.try_borrow_mut() {
+            let p_str = efu.to_string_lossy().into_owned();
+            if !st.config.efu_files.contains(&p_str) {
+                st.config.efu_files.push(p_str);
+                let _ = st.config.save_default();
+            }
+        }
+        backend.request_load_efu(efu, true);
+    }
+}
+
+fn open_options_ctx(ctx: &AppContext) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let snapshot = if let Ok(st) = ctx.state.try_borrow() {
+        Some((st.hwnd, st.config.clone(), st.palette))
+    } else {
+        None
+    };
+    let Some((hwnd, initial_cfg, palette)) = snapshot else {
+        return;
+    };
+    let opt_res = {
+        let _guard = ctx.enter_modal();
+        show_options_dialog(hwnd, initial_cfg, palette)
+    };
+    if let Some(res) = opt_res {
+        set_run_at_startup(res.startup_enabled);
+        let rc_opt = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+            st.config = res.config;
+            st.pinyin_enabled = st.config.pinyin_enabled;
+            st.backend
+                .set_exclusions(st.config.excluded_fragments.clone());
+            for folder in res.added_folders {
+                st.backend.request_add_folder(folder, true);
+            }
+            for efu in res.added_efus {
+                st.backend.request_load_efu(efu, true);
+            }
+            let _ = st.config.save_default();
+            let want_dark = st.config.dark_mode.unwrap_or_else(detect_system_dark_mode);
+            let rc = if want_dark != st.palette.dark {
+                Some(st.apply_theme(want_dark))
+            } else {
+                None
+            };
+            st.rebuild_visible_columns();
+            st.invalidate_chrome();
+            st.trigger_search();
+            rc
+        } else {
+            None
+        };
+        if let Some(rc) = rc_opt {
+            sync_preview_rect_ctx(ctx, rc);
         }
     }
+}
 
-    fn open_advanced_search(&mut self) {
-        if let Some(q) = show_advanced_search_dialog(self.hwnd, self.palette) {
-            self.set_query_text(&q);
+fn open_bookmarks_ctx(ctx: &AppContext) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let snapshot = if let Ok(st) = ctx.state.try_borrow() {
+        Some((
+            st.hwnd,
+            st.config.bookmarks.clone(),
+            st.tab().raw_query.clone(),
+            st.tab().filter,
+            st.tab().sort_col,
+            st.tab().sort_order,
+            st.palette,
+        ))
+    } else {
+        None
+    };
+    let Some((hwnd, initial_bms, cur_q, cur_f, cur_sc, cur_so, palette)) = snapshot else {
+        return;
+    };
+    let bm_res = {
+        let _guard = ctx.enter_modal();
+        show_bookmarks_dialog(hwnd, initial_bms, &cur_q, cur_f, cur_sc, cur_so, palette)
+    };
+    if let Some(res) = bm_res {
+        let rc_opt = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+            if res.modified {
+                st.config.bookmarks = res.bookmarks;
+                let _ = st.config.save_default();
+            }
+            if let Some(bm) = res.chosen {
+                {
+                    let t = st.tab_mut();
+                    t.filter = BuiltInFilter::from_u8(bm.filter_id);
+                    t.sort_col = SortColumn::from_u8(bm.sort_col);
+                    t.sort_order = if bm.sort_desc {
+                        SortOrder::Desc
+                    } else {
+                        SortOrder::Asc
+                    };
+                    t.raw_query = bm.query.clone();
+                }
+                st.set_query_text_silent(&bm.query);
+                st.invalidate_header();
+                let rc = st.update_layout();
+                st.trigger_search();
+                Some(rc)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(rc) = rc_opt {
+            sync_preview_rect_ctx(ctx, rc);
         }
+    }
+}
+
+fn open_advanced_search_ctx(ctx: &AppContext) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let snapshot = if let Ok(st) = ctx.state.try_borrow() {
+        Some((st.hwnd, st.palette))
+    } else {
+        None
+    };
+    let Some((hwnd, palette)) = snapshot else {
+        return;
+    };
+    let query_opt = {
+        let _guard = ctx.enter_modal();
+        show_advanced_search_dialog(hwnd, palette)
+    };
+    if let Some(q) = query_opt
+        && let Ok(mut st) = ctx.state.try_borrow_mut()
+    {
+        st.set_query_text(&q);
+    }
+}
+
+fn compute_split_layout(
+    w: i32,
+    desired_pw: i32,
+    split_w: i32,
+    min_list_w: i32,
+    min_preview_w: i32,
+) -> (i32, i32) {
+    let w = w.max(1);
+    let split_w = split_w.max(4).min(w);
+    let min_list = min_list_w.min((w - split_w).max(0));
+    let avail_preview = (w - split_w - min_list).max(0);
+    if avail_preview < (min_preview_w / 2).max(80) {
+        return (w, w);
+    }
+    let max_pw = (w / 2).max(min_preview_w).min(avail_preview);
+    let min_pw = min_preview_w.min(max_pw);
+    let pw = desired_pw.clamp(min_pw, max_pw);
+    let list_r = (w - pw - split_w).clamp(0, w);
+    let split_r = (list_r + split_w).min(w);
+    (list_r, split_r)
+}
+
+fn adjusted_active_tab_after_close(active_tab: usize, closed_idx: usize, new_len: usize) -> usize {
+    if new_len == 0 {
+        return 0;
+    }
+    if closed_idx < active_tab {
+        active_tab - 1
+    } else if active_tab >= new_len {
+        new_len - 1
+    } else {
+        active_tab
     }
 }
 
@@ -1779,7 +2490,6 @@ impl Drop for AppState {
     fn drop(&mut self) {
         self.poller_stop.store(true, Ordering::SeqCst);
         let _ = self.config.save_default();
-        self.preview.unload_handler();
         self.thumbs.shutdown();
         self.backend.shutdown();
         unsafe {
@@ -1790,13 +2500,22 @@ impl Drop for AppState {
                     let _ = DeleteObject(f.into());
                 }
             }
-            if !self.row_mem_bmp.is_invalid() {
+            if !self.row_mem_dc.is_invalid() {
+                if !self.row_mem_old_bmp.is_invalid() {
+                    let _ = SelectObject(self.row_mem_dc, self.row_mem_old_bmp);
+                }
+                if !self.row_mem_bmp.is_invalid() {
+                    let _ = DeleteObject(self.row_mem_bmp.into());
+                    self.row_mem_bmp = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.row_mem_dc);
+                self.row_mem_dc = HDC::default();
+            } else if !self.row_mem_bmp.is_invalid() {
                 let _ = DeleteObject(self.row_mem_bmp.into());
             }
-            if !self.row_mem_dc.is_invalid() {
-                let _ = DeleteDC(self.row_mem_dc);
-            }
-            if !self.app_icon.is_invalid() {
+            if self.owns_app_icon && !self.app_icon.is_invalid() {
+                SendMessageW(self.hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(0)));
+                SendMessageW(self.hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(0)));
                 let _ = DestroyIcon(self.app_icon);
             }
         }
@@ -1826,19 +2545,21 @@ unsafe fn draw_muted_cell(
     h: i32,
     align_flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) {
+    if text.is_empty() || right <= left || h <= 0 {
+        return;
+    }
     unsafe {
         let old_f = SelectObject(hdc, font.into());
         SetTextColor(hdc, color);
         let mut rc = RECT {
             left,
             top: 0,
-            right: right.max(left),
+            right,
             bottom: h,
         };
-        let mut w: Vec<u16> = text.encode_utf16().collect();
-        let _ = DrawTextW(
+        let _ = draw_text_safe(
             hdc,
-            &mut w,
+            text,
             &mut rc,
             align_flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
@@ -1857,6 +2578,9 @@ unsafe fn draw_highlighted_name(
     normal_fg: COLORREF,
     highlight_fg: COLORREF,
 ) {
+    if name.is_empty() || rc.right <= rc.left || rc.bottom <= rc.top {
+        return;
+    }
     let match_span = if !terms.is_empty() {
         let lower = name.to_lowercase();
         let mut best: Option<(usize, usize)> = None;
@@ -1884,10 +2608,9 @@ unsafe fn draw_highlighted_name(
         let old_f = SelectObject(hdc, font_regular.into());
         let Some((start, end)) = match_span else {
             SetTextColor(hdc, normal_fg);
-            let mut w: Vec<u16> = name.encode_utf16().collect();
-            let _ = DrawTextW(
+            let _ = draw_text_safe(
                 hdc,
-                &mut w,
+                name,
                 &mut rc,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
@@ -1896,12 +2619,12 @@ unsafe fn draw_highlighted_name(
         };
 
         let segs = [
-            (&name[..start], false),
-            (&name[start..end], true),
-            (&name[end..], false),
+            (&name[..start], false, 0usize),
+            (&name[start..end], true, start),
+            (&name[end..], false, end),
         ];
         let mut cur_x = rc.left;
-        for (idx, (part, is_hi)) in segs.iter().enumerate() {
+        for (idx, (part, is_hi, byte_off)) in segs.iter().enumerate() {
             if part.is_empty() || cur_x >= rc.right {
                 continue;
             }
@@ -1914,21 +2637,42 @@ unsafe fn draw_highlighted_name(
                 },
             );
             SetTextColor(hdc, if *is_hi { highlight_fg } else { normal_fg });
-            let mut w: Vec<u16> = part.encode_utf16().collect();
+            let wide: Vec<u16> = part.encode_utf16().collect();
+            let mut sz = SIZE::default();
+            if !wide.is_empty() {
+                let _ = GetTextExtentPoint32W(hdc, &wide, &mut sz);
+            }
+            let has_more = segs[idx + 1..].iter().any(|(p, _, _)| !p.is_empty());
+            let avail = rc.right - cur_x;
+            let overflows = sz.cx > avail || (has_more && sz.cx >= avail);
             let mut seg_rc = RECT {
                 left: cur_x,
                 top: rc.top,
                 right: rc.right,
                 bottom: rc.bottom,
             };
-            let flags = if idx == 2 {
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX
-            } else {
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX
-            };
-            let _ = DrawTextW(hdc, &mut w, &mut seg_rc, flags);
-            let mut sz = SIZE::default();
-            let _ = GetTextExtentPoint32W(hdc, &w, &mut sz);
+            if overflows || !has_more {
+                // If this segment overflows (or is the last visible segment), draw with DT_END_ELLIPSIS
+                // via `draw_text_safe` so long names always ellipsize cleanly regardless of match position.
+                let text_to_draw = if overflows && has_more {
+                    &name[*byte_off..]
+                } else {
+                    *part
+                };
+                let _ = draw_text_safe(
+                    hdc,
+                    text_to_draw,
+                    &mut seg_rc,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                break;
+            }
+            let _ = draw_text_safe(
+                hdc,
+                part,
+                &mut seg_rc,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
             cur_x += sz.cx;
         }
         let _ = SelectObject(hdc, old_f);
@@ -1975,32 +2719,46 @@ fn format_thousands(n: usize) -> String {
 
 fn main() {
     unsafe {
-        let _ = OleInitialize(None);
+        // Track COM/OLE initialization result and only uninitialize if it succeeded (`S_OK`/`S_FALSE`).
+        let ole_ok = OleInitialize(None).is_ok();
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
 
-        let hinstance = GetModuleHandleW(None).unwrap();
-        let custom_icon = create_app_icon()
-            .unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+        let Ok(hinstance) = GetModuleHandleW(None) else {
+            if ole_ok {
+                OleUninitialize();
+            }
+            return;
+        };
+        let (custom_icon, owns_app_icon) = match create_app_icon() {
+            Some(ic) => (ic, true),
+            None => (LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), false),
+        };
 
         let class_name = w!("RustEverythingFluentWindow");
+        // Leave class `hIcon`/`hIconSm` empty and assign per-window via `WM_SETICON` so
+        // `AppState::drop` destroying an owned custom icon never invalidates a class handle.
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: windows::Win32::UI::WindowsAndMessaging::CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: custom_icon,
-            hIconSm: custom_icon,
             lpszClassName: class_name,
             ..Default::default()
         };
         RegisterClassExW(&wc);
 
-        let hwnd = CreateWindowExW(
+        let mut create_params = CreateAppParams {
+            app_icon: custom_icon,
+            owns_app_icon,
+            taken: false,
+        };
+
+        let Ok(hwnd) = CreateWindowExW(
             Default::default(),
             class_name,
             w!("rust-everything"),
@@ -2012,9 +2770,16 @@ fn main() {
             None,
             None,
             Some(hinstance.into()),
-            Some(custom_icon.0),
-        )
-        .expect("CreateWindowExW failed");
+            Some(&mut create_params as *mut CreateAppParams as *const c_void),
+        ) else {
+            if owns_app_icon && !create_params.taken && !custom_icon.is_invalid() {
+                let _ = DestroyIcon(custom_icon);
+            }
+            if ole_ok {
+                OleUninitialize();
+            }
+            return;
+        };
 
         SendMessageW(
             hwnd,
@@ -2033,14 +2798,21 @@ fn main() {
         let _ = UpdateWindow(hwnd);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            // Check `> 0` so `GetMessageW` returning `-1` never spins forever.
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
             if !handle_global_key_accel(hwnd, &msg) {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
 
-        OleUninitialize();
+        if ole_ok {
+            OleUninitialize();
+        }
     }
 }
 
@@ -2048,11 +2820,13 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
         return false;
     }
-    let ptr = unsafe { GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) } as *mut AppState;
-    if ptr.is_null() {
+    let Some(ctx) = get_ctx(main_hwnd) else {
+        return false;
+    };
+    if ctx.is_modal_active() {
         return false;
     }
-    let state = unsafe { &mut *ptr };
+
     let vk = msg.wParam.0 as u16;
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -2061,11 +2835,11 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
     // Alt+P -> toggle Preview Pane; Alt+Down -> Search History popup.
     if alt && !ctrl {
         if vk == VK_P.0 {
-            state.toggle_preview_pane();
+            toggle_preview_pane_ctx(&ctx);
             return true;
         }
         if vk == VK_DOWN.0 {
-            state.show_history_menu();
+            show_history_menu_ctx(&ctx);
             return true;
         }
     }
@@ -2073,177 +2847,295 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
     // Global Ctrl shortcuts
     if ctrl && !alt {
         if shift && vk == VK_F.0 {
-            state.open_advanced_search();
+            open_advanced_search_ctx(&ctx);
             return true;
         }
         if shift && vk == VK_D.0 {
-            let name = state.tab().title();
-            let bm = index_engine::Bookmark {
-                name,
-                query: state.tab().raw_query.clone(),
-                filter_id: state.tab().filter as u8,
-                sort_col: state.tab().sort_col as u8,
-                sort_desc: state.tab().sort_order == SortOrder::Desc,
-            };
-            state.config.bookmarks.push(bm);
-            let _ = state.config.save_default();
+            if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                let name = state.tab().title();
+                let bm = index_engine::Bookmark {
+                    name,
+                    query: state.tab().raw_query.clone(),
+                    filter_id: state.tab().filter as u8,
+                    sort_col: state.tab().sort_col as u8,
+                    sort_desc: state.tab().sort_order == SortOrder::Desc,
+                };
+                state.config.bookmarks.push(bm);
+                let _ = state.config.save_default();
+            }
             return true;
         }
         if shift && (vk == b'2' as u16 || vk == b'6' as u16) {
-            state.toggle_thumb_mode();
+            toggle_thumb_mode_ctx(&ctx);
             return true;
         }
         if vk == VK_F.0 || vk == VK_L.0 {
-            unsafe {
-                let _ = SetFocus(Some(state.edit_hwnd));
-                SendMessageW(state.edit_hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+            let edit_hwnd = ctx.state.try_borrow().ok().map(|s| s.edit_hwnd);
+            if let Some(eh) = edit_hwnd {
+                unsafe {
+                    let _ = SetFocus(Some(eh));
+                    SendMessageW(eh, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+                }
             }
             return true;
         }
         if vk == VK_T.0 {
-            state.new_tab();
+            new_tab_ctx(&ctx);
             return true;
         }
-        if vk == VK_W.0 && state.tabs.len() > 1 {
-            state.close_tab(state.active_tab);
-            return true;
+        if vk == VK_W.0 {
+            let close_idx = ctx
+                .state
+                .try_borrow()
+                .ok()
+                .filter(|s| s.tabs.len() > 1)
+                .map(|s| s.active_tab);
+            if let Some(cur) = close_idx {
+                close_tab_ctx(&ctx, cur);
+                return true;
+            }
         }
-        if vk == VK_TAB.0 && state.tabs.len() > 1 {
-            let next = (state.active_tab + 1) % state.tabs.len();
-            state.switch_tab(next);
-            return true;
+        if vk == VK_TAB.0 {
+            let next_idx = ctx
+                .state
+                .try_borrow()
+                .ok()
+                .filter(|s| s.tabs.len() > 1)
+                .map(|s| (s.active_tab + 1) % s.tabs.len());
+            if let Some(next) = next_idx {
+                switch_tab_ctx(&ctx, next);
+                return true;
+            }
         }
         if vk == VK_P.0 {
-            state.open_options();
+            open_options_ctx(&ctx);
             return true;
         }
         if vk == VK_B.0 {
-            state.open_bookmarks();
+            open_bookmarks_ctx(&ctx);
             return true;
         }
         if vk == VK_S.0 {
-            state.do_export_results();
+            do_export_results_ctx(&ctx);
             return true;
         }
         if vk == VK_D.0 {
-            let next = !state.palette.dark;
-            state.apply_theme(next);
+            let next_dark = ctx.state.try_borrow().ok().map(|s| !s.palette.dark);
+            if let Some(next) = next_dark {
+                apply_theme_ctx(&ctx, next, true);
+            }
             return true;
         }
     }
 
     if vk == VK_F5.0 {
-        state.backend.request_rescan();
+        if let Ok(state) = ctx.state.try_borrow() {
+            state.backend.request_rescan();
+        }
         return true;
     }
 
-    if msg.hwnd == state.edit_hwnd {
+    let (edit_hwnd, list_hwnd, thumb_mode) = match ctx.state.try_borrow() {
+        Ok(s) => (s.edit_hwnd, s.list_hwnd, s.thumb_mode),
+        Err(_) => return false,
+    };
+
+    if msg.hwnd == edit_hwnd {
         if vk == VK_DOWN.0 {
-            if state.thumb_mode {
-                state.thumb_grid.selected_idx = Some(0);
-                state.invalidate_content();
-                unsafe {
-                    let _ = SetFocus(Some(main_hwnd));
+            let (is_thumb, total, preview_row_opt) = match ctx.state.try_borrow_mut() {
+                Ok(mut state) => {
+                    let total = state.tab().results.total_matches;
+                    if state.thumb_mode {
+                        let pv_row = if total > 0 {
+                            state.thumb_grid.selected_idx = Some(0);
+                            let area = state.list_area_rect;
+                            let dpi = state.dpi;
+                            state.thumb_grid.ensure_visible(0, total, area, dpi);
+                            if state.preview_visible {
+                                Some(state.first_selected_row())
+                            } else {
+                                None
+                            }
+                        } else {
+                            state.thumb_grid.selected_idx = None;
+                            None
+                        };
+                        state.invalidate_content();
+                        (true, total, pv_row)
+                    } else {
+                        (false, total, None)
+                    }
                 }
-            } else {
-                unsafe {
-                    let _ = SetFocus(Some(state.list_hwnd));
-                    select_row(state.list_hwnd, 0);
+                Err(_) => return true,
+            };
+            if let Some(row) = preview_row_opt {
+                set_preview_row_ctx(&ctx, row);
+            }
+            unsafe {
+                if is_thumb {
+                    let _ = SetFocus(Some(main_hwnd));
+                } else {
+                    let _ = SetFocus(Some(list_hwnd));
+                    if total > 0 {
+                        select_row(list_hwnd, 0);
+                    }
                 }
             }
             return true;
         }
         if vk == VK_RETURN.0 {
-            state.record_history_if_needed();
-            let active = state.active_tab;
-            if let Some(row) = state.backend.get_row(&mut state.tabs[active].results, 0) {
+            let open_target = if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                let st = &mut *state;
+                st.record_history_if_needed();
+                let active = st.active_tab;
+                st.backend
+                    .get_row(&mut st.tabs[active].results, 0)
+                    .map(|r| r.full_path)
+            } else {
+                None
+            };
+            if let Some(full_path) = open_target {
                 if ctrl {
-                    reveal_in_explorer(&row.full_path);
+                    reveal_in_explorer(&full_path);
                 } else {
-                    open_path(main_hwnd, &row.full_path);
+                    open_path(main_hwnd, &full_path);
                 }
             }
             return true;
         }
         if vk == VK_ESCAPE.0 {
-            if !state.tab().raw_query.is_empty() {
-                state.set_query_text("");
-            } else if state.config.minimize_to_tray {
+            let should_hide = if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                if !state.tab().raw_query.is_empty() {
+                    state.set_query_text("");
+                    false
+                } else {
+                    state.config.minimize_to_tray
+                }
+            } else {
+                false
+            };
+            if should_hide {
                 unsafe {
                     let _ = ShowWindow(main_hwnd, SW_HIDE);
                 }
             }
             return true;
         }
-    } else if msg.hwnd == state.list_hwnd || (state.thumb_mode && msg.hwnd == main_hwnd) {
+    } else if msg.hwnd == list_hwnd || (thumb_mode && msg.hwnd == main_hwnd) {
         if vk == VK_ESCAPE.0 {
             unsafe {
-                let _ = SetFocus(Some(state.edit_hwnd));
+                let _ = SetFocus(Some(edit_hwnd));
             }
             return true;
         }
         if vk == VK_DELETE.0 {
-            state.do_delete_selected(shift);
+            do_delete_selected_ctx(&ctx, shift);
             return true;
         }
         if vk == VK_F2.0 {
-            state.do_rename_selected();
+            do_rename_selected_ctx(&ctx);
             return true;
         }
         if ctrl && shift && vk == VK_C.0 {
-            let paths = state.selected_paths();
+            let paths = ctx
+                .state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.selected_paths())
+                .unwrap_or_default();
             if !paths.is_empty() {
                 copy_text_to_clipboard(main_hwnd, &paths.join("\r\n"));
             }
             return true;
         }
         if ctrl && vk == VK_C.0 {
-            let paths = state.selected_paths();
+            let paths = ctx
+                .state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.selected_paths())
+                .unwrap_or_default();
             if !paths.is_empty() {
                 copy_files_to_clipboard(main_hwnd, &paths);
             }
             return true;
         }
         if ctrl && vk == VK_X.0 {
-            let paths = state.selected_paths();
+            let paths = ctx
+                .state
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.selected_paths())
+                .unwrap_or_default();
             if !paths.is_empty() {
                 cut_files_to_clipboard(main_hwnd, &paths);
             }
             return true;
         }
         if ctrl && vk == VK_RETURN.0 {
-            if let Some(p) = state.first_selected_path() {
+            let path = ctx
+                .state
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut s| s.first_selected_path());
+            if let Some(p) = path {
                 reveal_in_explorer(&p);
             }
             return true;
         }
-        if state.thumb_mode {
-            let total = state.tab().results.total_matches;
-            if total > 0 {
-                let cols = state
-                    .thumb_grid
-                    .cols_for_width(state.list_area_rect.right - state.list_area_rect.left, state.dpi);
-                let cur = state.thumb_grid.selected_idx.unwrap_or(0);
-                let next_opt = match vk {
-                    k if k == VK_RIGHT.0 => Some((cur + 1).min(total - 1)),
-                    k if k == VK_LEFT.0 => Some(cur.saturating_sub(1)),
-                    k if k == VK_DOWN.0 => Some((cur + cols).min(total - 1)),
-                    k if k == VK_UP.0 => Some(cur.saturating_sub(cols)),
-                    k if k == VK_RETURN.0 => {
-                        if let Some(p) = state.first_selected_path() {
-                            open_path(main_hwnd, &p);
-                        }
-                        return true;
-                    }
-                    _ => None,
-                };
-                if let Some(nxt) = next_opt {
-                    state.thumb_grid.selected_idx = Some(nxt);
-                    let row = state.first_selected_row();
-                    state.preview.set_row(main_hwnd, row);
-                    state.invalidate_content();
-                    return true;
+        if thumb_mode {
+            if vk == VK_RETURN.0 {
+                let path = ctx
+                    .state
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut s| s.first_selected_path());
+                if let Some(p) = path {
+                    open_path(main_hwnd, &p);
                 }
+                return true;
+            }
+            let nav_result = if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                let total = state.tab().results.total_matches;
+                if total > 0 {
+                    let cols = state.thumb_grid.cols_for_width(
+                        state.list_area_rect.right - state.list_area_rect.left,
+                        state.dpi,
+                    );
+                    let cur = state.thumb_grid.selected_idx.unwrap_or(0);
+                    let next_opt = match vk {
+                        k if k == VK_RIGHT.0 => Some((cur + 1).min(total - 1)),
+                        k if k == VK_LEFT.0 => Some(cur.saturating_sub(1)),
+                        k if k == VK_DOWN.0 => Some((cur + cols).min(total - 1)),
+                        k if k == VK_UP.0 => Some(cur.saturating_sub(cols)),
+                        _ => None,
+                    };
+                    if let Some(nxt) = next_opt {
+                        state.thumb_grid.selected_idx = Some(nxt);
+                        let area = state.list_area_rect;
+                        let dpi = state.dpi;
+                        state.thumb_grid.ensure_visible(nxt, total, area, dpi);
+                        let pv_row = if state.preview_visible {
+                            Some(state.first_selected_row())
+                        } else {
+                            None
+                        };
+                        state.invalidate_content();
+                        Some(pv_row)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(pv_row_opt) = nav_result {
+                if let Some(row) = pv_row_opt {
+                    set_preview_row_ctx(&ctx, row);
+                }
+                return true;
             }
         }
     }
@@ -2306,11 +3198,22 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => unsafe {
+            if lparam.0 == 0 {
+                return LRESULT(-1);
+            }
             let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
-            let app_icon = HICON(cs.lpCreateParams);
-            let hinst = GetModuleHandleW(None).unwrap();
+            let (app_icon, owns_app_icon) = if !cs.lpCreateParams.is_null() {
+                let cp = &mut *(cs.lpCreateParams as *mut CreateAppParams);
+                cp.taken = true;
+                (cp.app_icon, cp.owns_app_icon)
+            } else {
+                (HICON::default(), false)
+            };
+            let Ok(hinst) = GetModuleHandleW(None) else {
+                return LRESULT(-1);
+            };
 
-            let edit_hwnd = CreateWindowExW(
+            let Ok(edit_hwnd) = CreateWindowExW(
                 Default::default(),
                 w!("EDIT"),
                 PCWSTR::null(),
@@ -2323,10 +3226,11 @@ unsafe extern "system" fn wnd_proc(
                 Some(HMENU(ID_EDIT_SEARCH as *mut c_void)),
                 Some(hinst.into()),
                 None,
-            )
-            .expect("create search edit");
+            ) else {
+                return LRESULT(-1);
+            };
 
-            let list_hwnd = CreateWindowExW(
+            let Ok(list_hwnd) = CreateWindowExW(
                 Default::default(),
                 WC_LISTVIEWW,
                 PCWSTR::null(),
@@ -2345,8 +3249,9 @@ unsafe extern "system" fn wnd_proc(
                 Some(HMENU(ID_LISTVIEW as *mut c_void)),
                 Some(hinst.into()),
                 None,
-            )
-            .expect("create virtual listview");
+            ) else {
+                return LRESULT(-1);
+            };
 
             let ex_style = LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_HEADERDRAGDROP;
             SendMessageW(
@@ -2373,11 +3278,16 @@ unsafe extern "system" fn wnd_proc(
             let dark = config.dark_mode.unwrap_or_else(detect_system_dark_mode);
             let palette = ThemePalette::for_mode(dark);
             let brushes = ThemeBrushes::new(palette);
-            let backend = GuiBackend::start(hwnd, config.excluded_fragments.clone());
-            let thumbs = ThumbCache::start(hwnd, 512);
-            let preview = PreviewPane::new(config.show_preview, config.preview_width);
-            let everything_ipc = EverythingIpcEndpoint::start(backend.clone());
             let dpi = GetDpiForWindow(hwnd).max(96);
+            let backend = GuiBackend::start(
+                hwnd,
+                config.excluded_fragments.clone(),
+                config.watched_folders.clone(),
+                config.efu_files.clone(),
+            );
+            let thumbs = ThumbCache::start(hwnd, 512);
+            let preview = PreviewPane::new(config.show_preview, config.preview_width, dpi);
+            let everything_ipc = EverythingIpcEndpoint::start(backend.clone());
 
             // Lightweight background index-version poller driving live USN auto-refresh without UI stalls.
             let poller_stop = Arc::new(AtomicBool::new(false));
@@ -2406,12 +3316,17 @@ unsafe extern "system" fn wnd_proc(
             }
 
             let pinyin_init = config.pinyin_enabled;
-            let mut state = Box::new(AppState {
+            let thumb_mode_init = config.thumbnail_view;
+            let preview_visible_init = preview.visible;
+            let preview_width_init = preview.width;
+            let mut preview = preview;
+            let mut state = AppState {
                 hwnd,
                 edit_hwnd,
                 list_hwnd,
                 header_hwnd,
                 app_icon,
+                owns_app_icon,
                 sys_imagelist: system_small_image_list(),
                 font_main: HFONT::default(),
                 font_bold: HFONT::default(),
@@ -2422,19 +3337,23 @@ unsafe extern "system" fn wnd_proc(
                 icons: IconCache::new(),
                 backend,
                 thumbs,
-                preview,
+                preview_visible: preview_visible_init,
+                preview_width: preview_width_init,
+                preview_rect: RECT::default(),
                 thumb_grid: ThumbGridState::default(),
                 _everything_ipc: everything_ipc,
                 poller_stop,
-                tabs: vec![SearchTab::default()],
+                tabs: vec![SearchTab::new(1)],
                 active_tab: 0,
+                next_tab_id: 2,
                 visible_columns: Vec::new(),
                 pinyin_enabled: pinyin_init,
-                thumb_mode: false,
+                thumb_mode: thumb_mode_init,
                 search_focused: true,
                 suppress_edit_change: false,
                 force_exit: false,
                 dpi,
+                utc_offset_secs: local_utc_offset_secs(),
                 tab_bar_h: 0,
                 top_chrome_bottom: 54,
                 search_capsule_rect: RECT::default(),
@@ -2449,13 +3368,15 @@ unsafe extern "system" fn wnd_proc(
                 status_rect: RECT::default(),
                 row_mem_dc: HDC::default(),
                 row_mem_bmp: HBITMAP::default(),
+                row_mem_old_bmp: HGDIOBJ::default(),
                 row_mem_w: 0,
                 row_mem_h: 0,
-            });
+            };
 
             state.rebuild_visible_columns();
             state.recreate_fonts();
-            state.apply_theme(dark);
+            let initial_preview_rc = state.apply_theme(dark);
+            preview.set_rect(initial_preview_rc);
             add_tray_icon(hwnd, app_icon);
             let _ = RegisterHotKey(
                 Some(hwnd),
@@ -2465,13 +3386,24 @@ unsafe extern "system" fn wnd_proc(
             );
             let _ = SetFocus(Some(edit_hwnd));
 
-            let raw_state = Box::into_raw(state);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
-            let _ = SetWindowSubclass(list_hwnd, Some(listview_subclass_proc), 1, raw_state as usize);
+            let ctx = Rc::new(AppContext {
+                hwnd,
+                state: RefCell::new(state),
+                preview: RefCell::new(preview),
+                modal_depth: Cell::new(0),
+                pending_op_notify: Cell::new(false),
+            });
+            let raw_ctx = Rc::into_raw(ctx);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ctx as isize);
+            // Pass main `hwnd` (not raw pointer) so subclass safely looks up via `get_ctx`.
+            let _ = SetWindowSubclass(list_hwnd, Some(listview_subclass_proc), 1, hwnd.0 as usize);
             LRESULT(0)
         },
 
         WM_MEASUREITEM => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
             let mis = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
             if mis.CtlID == ID_LISTVIEW as u32 {
                 let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -2482,9 +3414,13 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_DRAWITEM => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
             let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
             if dis.CtlID == ID_LISTVIEW as u32
-                && let Some(state) = get_state(hwnd)
+                && let Some(ctx) = get_ctx(hwnd)
+                && let Ok(mut state) = ctx.state.try_borrow_mut()
             {
                 state.draw_list_row(dis);
                 return LRESULT(1);
@@ -2493,18 +3429,70 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_SIZE => {
-            if let Some(state) = get_state(hwnd) {
-                state.update_layout();
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                return LRESULT(0);
+            }
+            if let Some(ctx) = get_ctx(hwnd) {
+                let preview_rc = if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                    let rc = state.update_layout();
+                    let total = state.tab().results.total_matches;
+                    let area = state.list_area_rect;
+                    let dpi = state.dpi;
+                    state.thumb_grid.clamp_state(total, area, dpi);
+                    Some(rc)
+                } else {
+                    None
+                };
+                if let Some(rc) = preview_rc {
+                    sync_preview_rect_ctx(&ctx, rc);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_CAPTURECHANGED => {
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(mut state) = ctx.state.try_borrow_mut()
+                && state.dragging_splitter
+            {
+                state.dragging_splitter = false;
+                let _ = state.config.save_default();
             }
             LRESULT(0)
         }
 
         WM_DPICHANGED => {
-            if let Some(state) = get_state(hwnd) {
-                state.dpi = (wparam.0 & 0xFFFF) as u32;
-                state.recreate_fonts();
-                state.rebuild_visible_columns();
-                state.update_layout();
+            let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
+            let suggested_rc = if lparam.0 != 0 {
+                Some(unsafe { *(lparam.0 as *const RECT) })
+            } else {
+                None
+            };
+            if let Some(ctx) = get_ctx(hwnd) {
+                if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                    let old_dpi = state.dpi.max(96);
+                    state.dpi = new_dpi;
+                    state.recreate_fonts();
+                    state.rescale_column_widths(old_dpi, new_dpi);
+                }
+                if let Ok(mut pv) = ctx.preview.try_borrow_mut() {
+                    pv.set_dpi(new_dpi);
+                }
+                // Apply Win32 suggested rect AFTER dropping borrows so synchronous `WM_SIZE` succeeds.
+                if let Some(rc) = suggested_rc {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            rc.left,
+                            rc.top,
+                            (rc.right - rc.left).max(1),
+                            (rc.bottom - rc.top).max(1),
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                update_layout_ctx(&ctx);
             }
             LRESULT(0)
         }
@@ -2512,13 +3500,15 @@ unsafe extern "system" fn wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
 
         WM_PAINT => {
-            if let Some(state) = get_state(hwnd) {
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(mut state) = ctx.state.try_borrow_mut()
+            {
                 let mut ps = PAINTSTRUCT::default();
                 let mut rc = RECT::default();
                 unsafe {
                     let hdc = BeginPaint(hwnd, &mut ps);
                     let _ = GetClientRect(hwnd, &mut rc);
-                    state.paint_all(hdc, rc);
+                    state.paint_all(hdc, rc, &ctx.preview);
                     let _ = EndPaint(hwnd, &ps);
                 }
                 return LRESULT(0);
@@ -2527,7 +3517,9 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_CTLCOLOREDIT => {
-            if let Some(state) = get_state(hwnd) {
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(state) = ctx.state.try_borrow()
+            {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 unsafe {
                     SetTextColor(hdc, state.palette.text_fg);
@@ -2539,36 +3531,48 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_LBUTTONDOWN => {
-            if let Some(state) = get_state(hwnd) {
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if state.preview.visible && pt_in_rect(&state.splitter_rect, x, y) {
-                    state.dragging_splitter = true;
-                    unsafe {
-                        let _ = SetCapture(hwnd);
+            let mut want_capture = false;
+            let mut want_focus = false;
+            let mut preview_row_opt: Option<Option<SearchRow>> = None;
+            if let Some(ctx) = get_ctx(hwnd) {
+                if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if state.preview_visible && pt_in_rect(&state.splitter_rect, x, y) {
+                        state.dragging_splitter = true;
+                        want_capture = true;
+                    } else if state.thumb_mode && pt_in_rect(&state.list_area_rect, x, y) {
+                        let total = state.tab().results.total_matches;
+                        let hit = state
+                            .thumb_grid
+                            .hit_test(total, state.list_area_rect, x, y, state.dpi);
+                        state.thumb_grid.selected_idx = hit;
+                        if state.preview_visible {
+                            preview_row_opt = Some(state.first_selected_row());
+                        }
+                        state.invalidate_content();
+                        want_focus = true;
                     }
-                    return LRESULT(0);
                 }
-                if state.thumb_mode && pt_in_rect(&state.list_area_rect, x, y) {
-                    let total = state.tab().results.total_matches;
-                    let hit = state
-                        .thumb_grid
-                        .hit_test(total, state.list_area_rect, x, y, state.dpi);
-                    state.thumb_grid.selected_idx = hit;
-                    let row = state.first_selected_row();
-                    state.preview.set_row(hwnd, row);
-                    state.invalidate_content();
-                    unsafe {
-                        let _ = SetFocus(Some(hwnd));
-                    }
-                    return LRESULT(0);
+                if let Some(row) = preview_row_opt {
+                    set_preview_row_ctx(&ctx, row);
+                }
+            }
+            if want_capture {
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+            } else if want_focus {
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
                 }
             }
             LRESULT(0)
         }
 
         WM_LBUTTONDBLCLK => {
-            if let Some(state) = get_state(hwnd)
+            let open_target = if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(mut state) = ctx.state.try_borrow_mut()
                 && state.thumb_mode
             {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -2579,52 +3583,62 @@ unsafe extern "system" fn wnd_proc(
                     .hit_test(total, state.list_area_rect, x, y, state.dpi)
                 {
                     state.thumb_grid.selected_idx = Some(idx);
-                    if let Some(p) = state.first_selected_path() {
-                        open_path(hwnd, &p);
-                    }
+                    state.first_selected_path()
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(p) = open_target {
+                open_path(hwnd, &p);
             }
             LRESULT(0)
         }
 
         WM_RBUTTONUP => {
-            if let Some(state) = get_state(hwnd)
-                && state.thumb_mode
-            {
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let total = state.tab().results.total_matches;
-                if let Some(idx) = state
-                    .thumb_grid
-                    .hit_test(total, state.list_area_rect, x, y, state.dpi)
+            if let Some(ctx) = get_ctx(hwnd) {
+                let ctx_path = if let Ok(mut state) = ctx.state.try_borrow_mut()
+                    && state.thumb_mode
                 {
-                    state.thumb_grid.selected_idx = Some(idx);
-                    state.invalidate_content();
-                    if let Some(p) = state.first_selected_path() {
-                        let mut pt = POINT::default();
-                        unsafe {
-                            let _ = GetCursorPos(&mut pt);
-                        }
-                        show_explorer_context_menu(hwnd, &p, pt);
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let total = state.tab().results.total_matches;
+                    if let Some(idx) = state
+                        .thumb_grid
+                        .hit_test(total, state.list_area_rect, x, y, state.dpi)
+                    {
+                        state.thumb_grid.selected_idx = Some(idx);
+                        state.invalidate_content();
+                        state.first_selected_path()
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                // Show Shell context menu AFTER dropping `RefMut` and guarded by `enter_modal()`.
+                if let Some(p) = ctx_path {
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    run_explorer_context_menu_ctx(&ctx, hwnd, &p, pt);
                 }
             }
             LRESULT(0)
         }
 
         WM_MOUSEWHEEL => {
-            if let Some(state) = get_state(hwnd)
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(mut state) = ctx.state.try_borrow_mut()
                 && state.thumb_mode
             {
                 let delta = ((wparam.0 >> 16) as i16) as i32;
-                let step = state.s(80);
-                let max_s = state.thumb_grid.max_scroll(
-                    state.tab().results.total_matches,
-                    state.list_area_rect,
-                    state.dpi,
-                );
-                state.thumb_grid.scroll_y = (state.thumb_grid.scroll_y - (delta / 120) * step)
-                    .clamp(0, max_s);
+                let total = state.tab().results.total_matches;
+                let area = state.list_area_rect;
+                let dpi = state.dpi;
+                state.thumb_grid.scroll_by_wheel(delta, total, area, dpi);
                 state.invalidate_content();
                 return LRESULT(0);
             }
@@ -2632,44 +3646,59 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_MOUSEMOVE => {
-            if let Some(state) = get_state(hwnd) {
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if state.dragging_splitter {
-                    let mut rc = RECT::default();
-                    unsafe {
-                        let _ = GetClientRect(hwnd, &mut rc);
+            if let Some(ctx) = get_ctx(hwnd) {
+                let splitter_update = if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if state.dragging_splitter {
+                        let mut rc = RECT::default();
+                        unsafe {
+                            let _ = GetClientRect(hwnd, &mut rc);
+                        }
+                        let new_px =
+                            (rc.right - x).clamp(state.s(220), (rc.right / 2).max(state.s(240)));
+                        let new_w = ((new_px * 96) / state.dpi.max(96) as i32).clamp(220, 680);
+                        state.preview_width = new_w;
+                        state.config.preview_width = new_w;
+                        let prc = state.update_layout();
+                        Some((new_w, prc))
+                    } else {
+                        let hit = state.hit_test_pill(x, y);
+                        if hit != state.hovered_pill {
+                            state.hovered_pill = hit;
+                            state.invalidate_chrome();
+                        }
+                        if !state.tracking_mouse {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            unsafe {
+                                let _ = TrackMouseEvent(&mut tme);
+                            }
+                            state.tracking_mouse = true;
+                        }
+                        None
                     }
-                    let new_px = (rc.right - x).clamp(state.s(220), (rc.right / 2).max(state.s(240)));
-                    state.preview.width = (new_px * 96) / state.dpi.max(96) as i32;
-                    state.config.preview_width = state.preview.width;
-                    state.update_layout();
-                    return LRESULT(0);
-                }
-
-                let hit = state.hit_test_pill(x, y);
-                if hit != state.hovered_pill {
-                    state.hovered_pill = hit;
-                    state.invalidate_chrome();
-                }
-                if !state.tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
-                    state.tracking_mouse = true;
+                } else {
+                    None
+                };
+                if let Some((new_w, prc)) = splitter_update
+                    && let Ok(mut pv) = ctx.preview.try_borrow_mut()
+                {
+                    pv.width = new_w;
+                    pv.set_rect(prc);
                 }
             }
             LRESULT(0)
         }
 
         WM_MOUSELEAVE => {
-            if let Some(state) = get_state(hwnd) {
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(mut state) = ctx.state.try_borrow_mut()
+            {
                 state.tracking_mouse = false;
                 if state.hovered_pill.is_some() {
                     state.hovered_pill = None;
@@ -2680,14 +3709,16 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_SETCURSOR => {
-            if let Some(state) = get_state(hwnd) {
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(state) = ctx.state.try_borrow()
+            {
                 let mut pt = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
                 }
                 if state.dragging_splitter
-                    || (state.preview.visible && pt_in_rect(&state.splitter_rect, pt.x, pt.y))
+                    || (state.preview_visible && pt_in_rect(&state.splitter_rect, pt.x, pt.y))
                 {
                     unsafe {
                         if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
@@ -2709,22 +3740,36 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_LBUTTONUP => {
-            if let Some(state) = get_state(hwnd) {
-                if state.dragging_splitter {
-                    state.dragging_splitter = false;
+            if let Some(ctx) = get_ctx(hwnd) {
+                let mut released_splitter = false;
+                let mut clicked_pill: Option<PillAction> = None;
+                let mut focus_edit: Option<HWND> = None;
+
+                if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                    if state.dragging_splitter {
+                        state.dragging_splitter = false;
+                        let _ = state.config.save_default();
+                        released_splitter = true;
+                    } else {
+                        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        if let Some(action) = state.hit_test_pill(x, y) {
+                            clicked_pill = Some(action);
+                        } else if pt_in_rect(&state.search_capsule_rect, x, y) {
+                            focus_edit = Some(state.edit_hwnd);
+                        }
+                    }
+                }
+
+                if released_splitter {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
-                    let _ = state.config.save_default();
-                    return LRESULT(0);
-                }
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if let Some(action) = state.hit_test_pill(x, y) {
-                    state.handle_pill_click(action);
-                } else if pt_in_rect(&state.search_capsule_rect, x, y) {
+                } else if let Some(action) = clicked_pill {
+                    handle_pill_click_ctx(&ctx, action);
+                } else if let Some(eh) = focus_edit {
                     unsafe {
-                        let _ = SetFocus(Some(state.edit_hwnd));
+                        let _ = SetFocus(Some(eh));
                     }
                 }
             }
@@ -2732,7 +3777,9 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_APP_INDEX_READY => {
-            if let Some(state) = get_state(hwnd) {
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(mut state) = ctx.state.try_borrow_mut()
+            {
                 state.invalidate_status();
                 state.trigger_search();
             }
@@ -2740,56 +3787,101 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_APP_INDEX_CHANGED => {
-            if let Some(state) = get_state(hwnd) {
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(mut state) = ctx.state.try_borrow_mut()
+            {
                 state.trigger_search();
             }
             LRESULT(0)
         }
 
-        WM_APP_SEARCH_DONE => {
-            if let Some(state) = get_state(hwnd) {
-                let res = state.backend.take_results();
-                state.tab_mut().results = res;
-                state.sync_listview_count();
-                state.invalidate_status();
-                if state.thumb_mode {
-                    state.invalidate_content();
+        WM_APP_OP_DONE => {
+            if let Some(ctx) = get_ctx(hwnd) {
+                // Never pop a MessageBoxW owned by main_hwnd while another modal dialog is active;
+                // defer and re-post automatically when `ModalGuard` drops `modal_depth` to 0.
+                if ctx.is_modal_active() {
+                    ctx.pending_op_notify.set(true);
+                    return LRESULT(0);
                 }
-                if state.preview.visible {
-                    let row = state.first_selected_row().or_else(|| {
-                        let active = state.active_tab;
-                        state.backend.get_row(&mut state.tabs[active].results, 0)
-                    });
-                    state.preview.set_row(hwnd, row);
+                let notes = ctx
+                    .state
+                    .try_borrow()
+                    .ok()
+                    .map(|s| s.backend.take_op_notifications())
+                    .unwrap_or_default();
+                for (title, body) in notes {
+                    show_info_box_ctx(&ctx, hwnd, &title, &body);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_SEARCH_DONE => {
+            if let Some(ctx) = get_ctx(hwnd) {
+                let updated_active = if let Ok(mut state) = ctx.state.try_borrow_mut()
+                    && let Some((tab_id, search_gen, res)) = state.backend.take_results()
+                    && let Some(tab_pos) = state
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == tab_id && t.search_gen == search_gen)
+                {
+                    state.tabs[tab_pos].results = res;
+                    if tab_pos == state.active_tab {
+                        let total = state.tabs[tab_pos].results.total_matches;
+                        let area = state.list_area_rect;
+                        let dpi = state.dpi;
+                        state.thumb_grid.clamp_state(total, area, dpi);
+                        state.sync_listview_count();
+                        state.invalidate_status();
+                        if state.thumb_mode {
+                            state.invalidate_content();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if updated_active {
+                    refresh_preview_ctx(&ctx);
                 }
             }
             LRESULT(0)
         }
 
         WM_APP_THUMB_READY => {
-            if let Some(state) = get_state(hwnd) {
+            if let Some(ctx) = get_ctx(hwnd)
+                && let Ok(state) = ctx.state.try_borrow()
+            {
                 state.invalidate_content();
             }
             LRESULT(0)
         }
 
         WM_APP_HEADER_RCLICK => {
-            if let Some(state) = get_state(hwnd) {
-                state.show_column_menu();
+            if let Some(ctx) = get_ctx(hwnd) {
+                show_column_menu_ctx(&ctx);
             }
             LRESULT(0)
         }
 
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_TOGGLE_ID
-                && let Some(state) = get_state(hwnd)
+                && let Some(ctx) = get_ctx(hwnd)
             {
+                let modal = ctx.is_modal_active();
+                let edit_hwnd = ctx.state.try_borrow().ok().map(|s| s.edit_hwnd);
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     let _ = ShowWindow(hwnd, SW_SHOW);
                     let _ = SetForegroundWindow(hwnd);
-                    let _ = SetFocus(Some(state.edit_hwnd));
-                    SendMessageW(state.edit_hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    if !modal
+                        && let Some(eh) = edit_hwnd
+                    {
+                        let _ = SetFocus(Some(eh));
+                        SendMessageW(eh, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    }
                 }
             }
             LRESULT(0)
@@ -2798,15 +3890,23 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_TRAY => {
             let mouse_msg = (lparam.0 & 0xFFFF) as u32;
             if mouse_msg == WM_LBUTTONUP {
-                if let Some(state) = get_state(hwnd) {
+                if let Some(ctx) = get_ctx(hwnd) {
+                    let modal = ctx.is_modal_active();
+                    let edit_hwnd = ctx.state.try_borrow().ok().map(|s| s.edit_hwnd);
                     unsafe {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = ShowWindow(hwnd, SW_SHOW);
                         let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(Some(state.edit_hwnd));
+                        if !modal
+                            && let Some(eh) = edit_hwnd
+                        {
+                            let _ = SetFocus(Some(eh));
+                        }
                     }
                 }
-            } else if mouse_msg == WM_RBUTTONUP {
+            } else if mouse_msg == WM_RBUTTONUP
+                && let Some(ctx) = get_ctx(hwnd)
+            {
                 unsafe {
                     if let Ok(popup) = CreatePopupMenu() {
                         let _ = AppendMenuW(popup, MF_STRING, IDM_TRAY_SHOW, w!("显示主窗口"));
@@ -2814,17 +3914,7 @@ unsafe extern "system" fn wnd_proc(
                         let _ = AppendMenuW(popup, MF_STRING, IDM_TRAY_EXIT, w!("退出程序"));
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = TrackPopupMenu(
-                            popup,
-                            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                            pt.x,
-                            pt.y,
-                            None,
-                            hwnd,
-                            None,
-                        );
-                        let _ = DestroyMenu(popup);
+                        run_popup_menu_ctx(&ctx, hwnd, popup, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt);
                     }
                 }
             }
@@ -2834,54 +3924,73 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if let Some(state) = get_state(hwnd) {
-                if id == ID_EDIT_SEARCH {
+            let Some(ctx) = get_ctx(hwnd) else {
+                return LRESULT(0);
+            };
+
+            if id == ID_EDIT_SEARCH {
+                if let Ok(mut state) = ctx.state.try_borrow_mut() {
                     match code {
                         EN_CHANGE if !state.suppress_edit_change => {
                             let txt = state.current_raw_text();
                             state.tab_mut().raw_query = txt;
                             state.invalidate_chrome();
                             state.trigger_search();
-                            return LRESULT(0);
                         }
                         EN_SETFOCUS => {
                             state.search_focused = true;
                             state.invalidate_chrome();
-                            return LRESULT(0);
                         }
                         EN_KILLFOCUS => {
                             state.search_focused = unsafe { GetFocus() } == state.edit_hwnd;
                             state.invalidate_chrome();
-                            return LRESULT(0);
                         }
                         _ => {}
                     }
                 }
+                return LRESULT(0);
+            }
 
-                // Built-in filter menu items (2500..2507)
-                if (IDM_FILTER_BASE..IDM_FILTER_BASE + 8).contains(&id) {
+            // Built-in filter menu items (2500..2507)
+            if (IDM_FILTER_BASE..IDM_FILTER_BASE + 8).contains(&id) {
+                let rc_opt = if let Ok(mut state) = ctx.state.try_borrow_mut() {
                     let f = BuiltInFilter::from_u8((id - IDM_FILTER_BASE) as u8);
                     state.tab_mut().filter = f;
-                    state.update_layout();
+                    let rc = state.update_layout();
                     state.trigger_search();
-                    return LRESULT(0);
+                    Some(rc)
+                } else {
+                    None
+                };
+                if let Some(rc) = rc_opt {
+                    sync_preview_rect_ctx(&ctx, rc);
                 }
+                return LRESULT(0);
+            }
 
-                // History popup items (2600..2629)
-                if (IDM_HISTORY_BASE..IDM_HISTORY_BASE + 30).contains(&id) {
+            // History popup items (2600..2629)
+            if (IDM_HISTORY_BASE..IDM_HISTORY_BASE + 30).contains(&id) {
+                if let Ok(mut state) = ctx.state.try_borrow_mut() {
                     let idx = id - IDM_HISTORY_BASE;
                     if let Some(q) = state.config.search_history.get(idx).cloned() {
                         state.set_query_text(&q);
                     }
-                    return LRESULT(0);
                 }
+                return LRESULT(0);
+            }
 
-                match id {
-                    IDM_TAB_NEW => state.new_tab(),
-                    IDM_TAB_CLOSE => state.close_tab(state.active_tab),
-                    IDM_SEARCH_ADV => state.open_advanced_search(),
-                    IDM_SEARCH_BOOKMARKS => state.open_bookmarks(),
-                    IDM_SEARCH_ADD_BM => {
+            match id {
+                IDM_TAB_NEW => new_tab_ctx(&ctx),
+                IDM_TAB_CLOSE => {
+                    let cur = ctx.state.try_borrow().ok().map(|s| s.active_tab);
+                    if let Some(c) = cur {
+                        close_tab_ctx(&ctx, c);
+                    }
+                }
+                IDM_SEARCH_ADV => open_advanced_search_ctx(&ctx),
+                IDM_SEARCH_BOOKMARKS => open_bookmarks_ctx(&ctx),
+                IDM_SEARCH_ADD_BM => {
+                    let added = if let Ok(mut state) = ctx.state.try_borrow_mut() {
                         let name = state.tab().title();
                         let bm = index_engine::Bookmark {
                             name,
@@ -2892,111 +4001,294 @@ unsafe extern "system" fn wnd_proc(
                         };
                         state.config.bookmarks.push(bm);
                         let _ = state.config.save_default();
-                        show_info_box(hwnd, "书签已保存", "当前搜索条件已添加到书签列表（Ctrl+B 管理）。");
+                        true
+                    } else {
+                        false
+                    };
+                    if added {
+                        show_info_box_ctx(
+                            &ctx,
+                            hwnd,
+                            "书签已保存",
+                            "当前搜索条件已添加到书签列表（Ctrl+B 管理）。",
+                        );
                     }
-                    IDM_FILE_OPEN => {
-                        if let Some(p) = state.first_selected_path() {
-                            open_path(hwnd, &p);
+                }
+                IDM_FILE_OPEN => {
+                    let path = ctx
+                        .state
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut s| s.first_selected_path());
+                    if let Some(p) = path {
+                        open_path(hwnd, &p);
+                    }
+                }
+                IDM_FILE_REVEAL => {
+                    let path = ctx
+                        .state
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut s| s.first_selected_path());
+                    if let Some(p) = path {
+                        reveal_in_explorer(&p);
+                    }
+                }
+                IDM_FILE_COPY_PATH => {
+                    let paths = ctx
+                        .state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.selected_paths())
+                        .unwrap_or_default();
+                    if !paths.is_empty() {
+                        copy_text_to_clipboard(hwnd, &paths.join("\r\n"));
+                    }
+                }
+                IDM_FILE_COPY_FILE => {
+                    let paths = ctx
+                        .state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.selected_paths())
+                        .unwrap_or_default();
+                    if !paths.is_empty() {
+                        copy_files_to_clipboard(hwnd, &paths);
+                    }
+                }
+                IDM_FILE_CUT_FILE => {
+                    let paths = ctx
+                        .state
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut s| s.selected_paths())
+                        .unwrap_or_default();
+                    if !paths.is_empty() {
+                        cut_files_to_clipboard(hwnd, &paths);
+                    }
+                }
+                IDM_FILE_RENAME => do_rename_selected_ctx(&ctx),
+                IDM_FILE_DELETE => do_delete_selected_ctx(&ctx, false),
+                IDM_FILE_EXPORT => do_export_results_ctx(&ctx),
+                IDM_FILE_LOAD_EFU => do_load_efu_ctx(&ctx),
+                IDM_FILE_RESCAN => {
+                    if let Ok(state) = ctx.state.try_borrow() {
+                        state.backend.request_rescan();
+                    }
+                }
+                IDM_FILE_EXIT | IDM_TRAY_EXIT => {
+                    // Block destroying main_hwnd while a modal dialog, state borrow, or preview COM call is active.
+                    if ctx.is_modal_active() || ctx.preview.try_borrow_mut().is_err() {
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
                         }
+                        return LRESULT(0);
                     }
-                    IDM_FILE_REVEAL => {
-                        if let Some(p) = state.first_selected_path() {
-                            reveal_in_explorer(&p);
-                        }
-                    }
-                    IDM_FILE_COPY_PATH => {
-                        let paths = state.selected_paths();
-                        if !paths.is_empty() {
-                            copy_text_to_clipboard(hwnd, &paths.join("\r\n"));
-                        }
-                    }
-                    IDM_FILE_COPY_FILE => {
-                        let paths = state.selected_paths();
-                        if !paths.is_empty() {
-                            copy_files_to_clipboard(hwnd, &paths);
-                        }
-                    }
-                    IDM_FILE_CUT_FILE => {
-                        let paths = state.selected_paths();
-                        if !paths.is_empty() {
-                            cut_files_to_clipboard(hwnd, &paths);
-                        }
-                    }
-                    IDM_FILE_RENAME => state.do_rename_selected(),
-                    IDM_FILE_DELETE => state.do_delete_selected(false),
-                    IDM_FILE_EXPORT => state.do_export_results(),
-                    IDM_FILE_LOAD_EFU => {
-                        if let Some(efu) = open_efu_dialog(hwnd) {
-                            match state.backend.load_efu(&efu) {
-                                Ok(msg) => {
-                                    state.trigger_search();
-                                    show_info_box(hwnd, "EFU 加载成功", &msg);
-                                }
-                                Err(e) => show_info_box(hwnd, "EFU 加载失败", &e),
-                            }
-                        }
-                    }
-                    IDM_FILE_RESCAN => state.backend.request_rescan(),
-                    IDM_FILE_EXIT | IDM_TRAY_EXIT => {
+                    let can_exit = if let Ok(mut state) = ctx.state.try_borrow_mut() {
                         state.force_exit = true;
+                        true
+                    } else {
+                        false
+                    };
+                    if can_exit {
                         unsafe {
                             let _ = DestroyWindow(hwnd);
                         }
                     }
-                    IDM_TRAY_SHOW => unsafe {
+                }
+                IDM_TRAY_SHOW => {
+                    let modal = ctx.is_modal_active();
+                    let edit_hwnd = ctx.state.try_borrow().ok().map(|s| s.edit_hwnd);
+                    unsafe {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = ShowWindow(hwnd, SW_SHOW);
                         let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(Some(state.edit_hwnd));
-                    },
-                    IDM_VIEW_PREVIEW => state.toggle_preview_pane(),
-                    IDM_VIEW_THUMBS => state.toggle_thumb_mode(),
-                    IDM_VIEW_DARK => {
-                        let next = !state.palette.dark;
-                        state.apply_theme(next);
-                        let _ = state.config.save_default();
+                        if !modal
+                            && let Some(eh) = edit_hwnd
+                        {
+                            let _ = SetFocus(Some(eh));
+                        }
                     }
-                    IDM_VIEW_OPTIONS => state.open_options(),
-                    IDM_VIEW_STATS => {
-                        let text = state.backend.diagnostics_summary();
-                        show_info_box(hwnd, "索引与内存统计", &text);
+                }
+                IDM_VIEW_PREVIEW => toggle_preview_pane_ctx(&ctx),
+                IDM_VIEW_THUMBS => toggle_thumb_mode_ctx(&ctx),
+                IDM_VIEW_DARK => {
+                    let next_dark = ctx.state.try_borrow().ok().map(|s| !s.palette.dark);
+                    if let Some(next) = next_dark {
+                        apply_theme_ctx(&ctx, next, true);
                     }
-                    IDM_COL_EXT => {
+                }
+                IDM_VIEW_OPTIONS => open_options_ctx(&ctx),
+                IDM_VIEW_STATS => {
+                    let text = ctx
+                        .state
+                        .try_borrow()
+                        .ok()
+                        .map(|s| s.backend.diagnostics_summary());
+                    if let Some(t) = text {
+                        show_info_box_ctx(&ctx, hwnd, "索引与内存统计", &t);
+                    }
+                }
+                IDM_COL_EXT => {
+                    if let Ok(mut state) = ctx.state.try_borrow_mut() {
                         state.config.extra_columns_mask ^= 1;
                         state.rebuild_visible_columns();
                         let _ = state.config.save_default();
                     }
-                    IDM_COL_CREATED => {
+                }
+                IDM_COL_CREATED => {
+                    if let Ok(mut state) = ctx.state.try_borrow_mut() {
                         state.config.extra_columns_mask ^= 2;
                         state.rebuild_visible_columns();
                         let _ = state.config.save_default();
                     }
-                    IDM_COL_ATTRS => {
+                }
+                IDM_COL_ATTRS => {
+                    if let Ok(mut state) = ctx.state.try_borrow_mut() {
                         state.config.extra_columns_mask ^= 4;
                         state.rebuild_visible_columns();
                         let _ = state.config.save_default();
                     }
-                    IDM_SEARCH_HELP => {
-                        show_info_box(
-                            hwnd,
-                            "完整搜索语法速查",
-                            "• 逻辑运算：空格（与）、|（或）、!（非）、(...) 分组\n\
-                             • 通配与正则：*、?、regex:^2026.*\\.pdf$\n\
-                             • 修饰符：path:、case:、ww:、exact:、startwith:、endwith:\n\
-                             • 筛选宏：file:、folder:、ext:rs;md、audio:、zip:、doc:、exe:、pic:、video:\n\
-                             • 大小与时间：size:>10mb、size:1kb..5mb、dm:today、dm:last7days、dc:2026\n\
-                             • 高级函数：content:关键词（全文搜）、attrib:H/S/R、len:>40、depth:3、\n\
-                                         child:Cargo.toml、childcount:>50、empty:、root:\n\
-                             • 查重模式：dupe:（重名）、sizedupe:（同大小）、dmdupe:（同修改时间）\n\
-                             • 快捷键：Alt+P 预览 | Ctrl+T 标签 | Ctrl+B 书签 | Ctrl+P 选项 |\n\
-                                       Ctrl+Shift+F 高级搜索 | F2 批量重命名 | Del 删除 | Ctrl+S 导出",
-                        );
+                }
+                IDM_SEARCH_HELP => {
+                    show_info_box_ctx(
+                        &ctx,
+                        hwnd,
+                        "完整搜索语法速查",
+                        "• 逻辑运算：空格（与）、|（或）、!（非）、(...) 分组\n\
+                         • 通配与正则：*、?、regex:^2026.*\\.pdf$\n\
+                         • 修饰符：path:、case:、ww:、exact:、startwith:、endwith:\n\
+                         • 筛选宏：file:、folder:、ext:rs;md、audio:、zip:、doc:、exe:、pic:、video:\n\
+                         • 大小与时间：size:>10mb、size:1kb..5mb、dm:today、dm:last7days、dc:2026\n\
+                         • 高级函数：content:关键词（全文搜）、attrib:H/S/R、len:>40、depth:3、\n\
+                                     child:Cargo.toml、childcount:>50、empty:、root:\n\
+                         • 查重模式：dupe:（重名）、sizedupe:（同大小）、dmdupe:（同修改时间）\n\
+                         • 快捷键：Alt+P 预览 | Ctrl+T 标签 | Ctrl+B 书签 | Ctrl+P 选项 |\n\
+                                   Ctrl+Shift+F 高级搜索 | F2 批量重命名 | Del 删除 | Ctrl+S 导出",
+                    );
+                }
+                IDM_SVC_WEB => {
+                    let url = ctx
+                        .state
+                        .try_borrow()
+                        .ok()
+                        .map(|s| s.effective_http_url().to_string())
+                        .unwrap_or_else(|| "http://127.0.0.1:8080/".to_string());
+                    open_path(hwnd, &url);
+                }
+                IDM_SVC_ELEVATE => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        launch_elevated(hwnd, &exe.to_string_lossy(), "");
                     }
-                    IDM_SVC_WEB => open_path(hwnd, "http://127.0.0.1:8080/"),
-                    IDM_SVC_ELEVATE => {
-                        if let Ok(exe) = std::env::current_exe() {
-                            launch_elevated(hwnd, &exe.to_string_lossy(), "");
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+
+        WM_NOTIFY => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let Some(ctx) = get_ctx(hwnd) else {
+                return LRESULT(0);
+            };
+            let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+
+            let is_header = ctx
+                .state
+                .try_borrow()
+                .ok()
+                .is_some_and(|s| hdr.hwndFrom == s.header_hwnd);
+            if is_header && hdr.code == NM_CUSTOMDRAW {
+                if let Ok(state) = ctx.state.try_borrow() {
+                    let nmcd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+                    return state.draw_header_custom(nmcd);
+                }
+                return LRESULT(0);
+            }
+
+            if hdr.idFrom == ID_LISTVIEW {
+                match hdr.code {
+                    LVN_COLUMNCLICK => {
+                        let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                        if nmlv.iSubItem >= 0
+                            && let Ok(mut state) = ctx.state.try_borrow_mut()
+                            && let Some(&col) =
+                                state.visible_columns.get(nmlv.iSubItem as usize)
+                        {
+                            state.toggle_sort(col);
                         }
+                        return LRESULT(0);
+                    }
+                    LVN_ITEMCHANGED => {
+                        let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                        let row_opt = if nmlv.iItem >= 0
+                            && (nmlv.uNewState & LVIS_SELECTED.0) != 0
+                            && let Ok(mut state) = ctx.state.try_borrow_mut()
+                            && state.preview_visible
+                        {
+                            let st = &mut *state;
+                            let active = st.active_tab;
+                            Some(
+                                st.backend
+                                    .get_row(&mut st.tabs[active].results, nmlv.iItem as usize),
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(row) = row_opt {
+                            set_preview_row_ctx(&ctx, row);
+                        }
+                        return LRESULT(0);
+                    }
+                    LVN_ITEMACTIVATE => {
+                        // Handles both Enter and double-click (no duplicate LVN_KEYDOWN open!).
+                        let path = ctx
+                            .state
+                            .try_borrow_mut()
+                            .ok()
+                            .and_then(|mut s| s.first_selected_path());
+                        if let Some(p) = path {
+                            open_path(hwnd, &p);
+                        }
+                        return LRESULT(0);
+                    }
+                    LVN_BEGINDRAG => {
+                        let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                        let drag_path = if nmlv.iItem >= 0
+                            && let Ok(mut state) = ctx.state.try_borrow_mut()
+                        {
+                            let st = &mut *state;
+                            let active = st.active_tab;
+                            st.backend
+                                .get_row(&mut st.tabs[active].results, nmlv.iItem as usize)
+                                .map(|r| r.full_path)
+                        } else {
+                            None
+                        };
+                        // Drop `RefMut` and enter modal guard before `DoDragDrop` pumps nested OLE messages!
+                        if let Some(full_path) = drag_path {
+                            run_file_drag_ctx(&ctx, hwnd, &full_path);
+                        }
+                        return LRESULT(0);
+                    }
+                    NM_RCLICK => {
+                        let ctx_path = ctx
+                            .state
+                            .try_borrow_mut()
+                            .ok()
+                            .and_then(|mut s| s.first_selected_path());
+                        // Drop `RefMut` and enter modal guard before `TrackPopupMenuEx` pumps nested messages!
+                        if let Some(p) = ctx_path {
+                            let mut pt = POINT::default();
+                            unsafe {
+                                let _ = GetCursorPos(&mut pt);
+                            }
+                            run_explorer_context_menu_ctx(&ctx, hwnd, &p, pt);
+                        }
+                        return LRESULT(0);
                     }
                     _ => {}
                 }
@@ -3004,99 +4296,39 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
-        WM_NOTIFY => {
-            if let Some(state) = get_state(hwnd) {
-                let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
-
-                if hdr.hwndFrom == state.header_hwnd && hdr.code == NM_CUSTOMDRAW {
-                    let nmcd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
-                    return state.draw_header_custom(nmcd);
-                }
-
-                if hdr.idFrom == ID_LISTVIEW {
-                    match hdr.code {
-                        LVN_COLUMNCLICK => {
-                            let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                            if let Some(&col) = state.visible_columns.get(nmlv.iSubItem as usize) {
-                                state.toggle_sort(col);
-                            }
-                            return LRESULT(0);
-                        }
-                        LVN_ITEMCHANGED => {
-                            let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                            if (nmlv.uNewState & LVIS_SELECTED.0) != 0 && state.preview.visible {
-                                let active = state.active_tab;
-                                let row = state
-                                    .backend
-                                    .get_row(&mut state.tabs[active].results, nmlv.iItem as usize);
-                                state.preview.set_row(hwnd, row);
-                            }
-                            return LRESULT(0);
-                        }
-                        LVN_ITEMACTIVATE => {
-                            if let Some(p) = state.first_selected_path() {
-                                open_path(hwnd, &p);
-                            }
-                            return LRESULT(0);
-                        }
-                        LVN_KEYDOWN => {
-                            let kd = unsafe { &*(lparam.0 as *const NMLVKEYDOWN) };
-                            if kd.wVKey == VK_RETURN.0
-                                && let Some(p) = state.first_selected_path()
-                            {
-                                open_path(hwnd, &p);
-                            }
-                            return LRESULT(0);
-                        }
-                        LVN_BEGINDRAG => {
-                            let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                            let active = state.active_tab;
-                            if let Some(row) = state
-                                .backend
-                                .get_row(&mut state.tabs[active].results, nmlv.iItem as usize)
-                            {
-                                start_file_drag(hwnd, &row.full_path);
-                            }
-                            return LRESULT(0);
-                        }
-                        NM_RCLICK => {
-                            if let Some(p) = state.first_selected_path() {
-                                let mut pt = POINT::default();
-                                unsafe {
-                                    let _ = GetCursorPos(&mut pt);
-                                }
-                                show_explorer_context_menu(hwnd, &p, pt);
-                            }
-                            return LRESULT(0);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            LRESULT(0)
-        }
-
         WM_CLOSE => {
-            if let Some(state) = get_state(hwnd)
-                && !state.force_exit
-                && state.config.minimize_to_tray
-            {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+            if let Some(ctx) = get_ctx(hwnd) {
+                if ctx.is_modal_active() || ctx.preview.try_borrow_mut().is_err() {
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
+                let Ok(s) = ctx.state.try_borrow() else {
+                    return LRESULT(0);
+                };
+                if !s.force_exit && s.config.minimize_to_tray {
+                    drop(s);
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    return LRESULT(0);
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_DESTROY => {
-            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut AppState;
+            // Clear GWLP_USERDATA first so no subsequent callback dereferences it.
+            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const AppContext;
             if !ptr.is_null() {
-                let st = unsafe { Box::from_raw(ptr) };
-                unsafe {
-                    let _ = RemoveWindowSubclass(st.list_hwnd, Some(listview_subclass_proc), 1);
+                let ctx = unsafe { Rc::from_raw(ptr) };
+                if let Ok(mut pv) = ctx.preview.try_borrow_mut() {
+                    pv.unload_handler();
                 }
-                drop(st);
+                if let Ok(st) = ctx.state.try_borrow() {
+                    unsafe {
+                        let _ = RemoveWindowSubclass(st.list_hwnd, Some(listview_subclass_proc), 1);
+                    }
+                }
+                drop(ctx);
             }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -3114,29 +4346,36 @@ unsafe extern "system" fn listview_subclass_proc(
     _uid_subclass: usize,
     ref_data: usize,
 ) -> LRESULT {
-    if msg == WM_NOTIFY && ref_data != 0 {
-        let state = unsafe { &*(ref_data as *const AppState) };
-        let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
-        if hdr.hwndFrom == state.header_hwnd {
-            if hdr.code == NM_CUSTOMDRAW {
-                let nmcd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
-                return state.draw_header_custom(nmcd);
-            }
-            if hdr.code == NM_RCLICK {
-                post_ui(state.hwnd.0 as usize, WM_APP_HEADER_RCLICK);
-                return LRESULT(1);
+    if msg == WM_NOTIFY && ref_data != 0 && lparam.0 != 0 {
+        let main_hwnd = HWND(ref_data as *mut c_void);
+        if let Some(ctx) = get_ctx(main_hwnd)
+            && let Ok(state) = ctx.state.try_borrow()
+        {
+            let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+            if hdr.hwndFrom == state.header_hwnd {
+                if hdr.code == NM_CUSTOMDRAW {
+                    let nmcd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+                    return state.draw_header_custom(nmcd);
+                }
+                if hdr.code == NM_RCLICK {
+                    post_ui(state.hwnd.0 as usize, WM_APP_HEADER_RCLICK);
+                    return LRESULT(1);
+                }
             }
         }
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-fn get_state<'a>(hwnd: HWND) -> Option<&'a mut AppState> {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
+fn get_ctx(hwnd: HWND) -> Option<Rc<AppContext>> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AppContext;
     if ptr.is_null() {
         None
     } else {
-        Some(unsafe { &mut *ptr })
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
     }
 }
 
@@ -3166,5 +4405,51 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_effective_query_wraps_user_query_when_filter_or_dupe_active() {
+        let mut tab = SearchTab::new(1);
+        tab.raw_query = "foo | bar".into();
+        assert_eq!(tab.effective_query_text(), "foo | bar");
+
+        tab.filter = BuiltInFilter::Folder;
+        assert_eq!(tab.effective_query_text(), "folder: (foo | bar)");
+
+        tab.dupe_mode = DupeMode::Size;
+        assert_eq!(tab.effective_query_text(), "folder: sizedupe: (foo | bar)");
+
+        tab.raw_query = "   ".into();
+        assert_eq!(tab.effective_query_text(), "folder: sizedupe:");
+    }
+
+    #[test]
+    fn test_compute_split_layout_never_exceeds_width() {
+        // Very narrow window at 200% DPI: must collapse preview safely instead of exceeding `w`
+        let (list_r, split_r) = compute_split_layout(320, 680, 10, 520, 440);
+        assert!(list_r <= 320);
+        assert!(split_r <= 320);
+        assert!(list_r <= split_r);
+
+        // Normal window: 0 <= list_r < split_r < w
+        let (list_r2, split_r2) = compute_split_layout(1220, 340, 5, 260, 220);
+        assert!(list_r2 > 0 && list_r2 < split_r2 && split_r2 < 1220);
+        assert_eq!(1220 - split_r2, 340);
+    }
+
+    #[test]
+    fn test_adjusted_active_tab_after_close() {
+        // Closing a tab before active_tab decrements active_tab to stay on the same tab
+        assert_eq!(adjusted_active_tab_after_close(2, 0, 3), 1);
+        assert_eq!(adjusted_active_tab_after_close(2, 1, 3), 1);
+        // Closing a tab after active_tab preserves active_tab
+        assert_eq!(adjusted_active_tab_after_close(1, 2, 3), 1);
+        // Closing the last tab when it is active clamps to new_len - 1
+        assert_eq!(adjusted_active_tab_after_close(2, 2, 2), 1);
     }
 }

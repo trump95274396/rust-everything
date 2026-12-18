@@ -1,19 +1,28 @@
+use crate::security::{
+    BoundedLine, ConnectionLimiter, FileAccessError, format_content_disposition,
+    read_bounded_line, resolve_and_open_indexed_file, sanitize_single_line, verify_credentials,
+};
 use index_engine::{
     BuiltInFilter, MultiVolumeEngine, SearchOptions, SortColumn, SortOrder, format_attributes,
-    format_filetime,
+    format_filetime, local_utc_offset_secs,
 };
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+const MAX_HTTP_CONNECTIONS: usize = 64;
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct HttpServerConfig {
     pub bind_addr: String,
     pub basic_auth: Option<(String, String)>,
     pub allow_download: bool,
+    /// Optional opt-in `Access-Control-Allow-Origin` value (omitted by default to prevent cross-origin exfiltration).
+    pub cors_origin: Option<String>,
 }
 
 const INDEX_HTML: &str = r#"<!doctype html>
@@ -124,26 +133,53 @@ pub fn spawn_http_server(
         addr = %config.bind_addr,
         auth = config.basic_auth.is_some(),
         download = config.allow_download,
+        cors = ?config.cors_origin,
         "HTTP web search server listening"
     );
 
     let cfg = Arc::new(config);
+    let limiter = ConnectionLimiter::new(MAX_HTTP_CONNECTIONS);
     let handle = std::thread::Builder::new()
         .name("http-server".into())
         .spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
+                        let Some(permit) = limiter.try_acquire() else {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = write_response(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "text/plain",
+                                b"Too many concurrent connections",
+                                None,
+                            );
+                            continue;
+                        };
                         let eng = engine.clone();
                         let c = Arc::clone(&cfg);
-                        std::thread::spawn(move || {
-                            let _ = handle_connection(stream, &eng, &c);
-                        });
+                        if std::thread::Builder::new()
+                            .name("http-worker".into())
+                            .spawn(move || {
+                                let _permit = permit;
+                                let _ = handle_connection(stream, &eng, &c);
+                            })
+                            .is_err()
+                        {
+                            tracing::warn!("failed to spawn HTTP worker thread");
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        tracing::warn!(error = %e, "transient HTTP accept error; continuing");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         })?;
@@ -157,40 +193,67 @@ fn handle_connection(
     cfg: &HttpServerConfig,
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
-    // Drain remaining HTTP request headers (required on Windows Winsock to avoid TCP RST)
-    // and capture Authorization header when Basic Auth is configured.
-    let mut auth_header: Option<String> = None;
-    let mut hdr_line = String::new();
-    for _ in 0..64 {
-        hdr_line.clear();
-        if reader.read_line(&mut hdr_line)? == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
-            break;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let request_line_bytes = match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES)? {
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLong => {
+            return write_response(
+                &mut stream,
+                "414 URI Too Long",
+                "text/plain",
+                b"Request line too long",
+                cfg.cors_origin.as_deref(),
+            );
         }
-        if let Some((k, v)) = hdr_line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("authorization")
-        {
-            auth_header = Some(v.trim().to_string());
+        BoundedLine::Line(bytes) => bytes,
+    };
+    let request_line = String::from_utf8_lossy(&request_line_bytes).into_owned();
+
+    // Drain remaining HTTP request headers with strict line-length and header-count bounds.
+    let mut auth_header: Option<String> = None;
+    let mut header_count = 0usize;
+    loop {
+        match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                return write_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "text/plain",
+                    b"Header line too large",
+                    cfg.cors_origin.as_deref(),
+                );
+            }
+            BoundedLine::Line(hdr_bytes) => {
+                if hdr_bytes == b"\r\n" || hdr_bytes == b"\n" {
+                    break;
+                }
+                header_count += 1;
+                if header_count > MAX_HTTP_HEADERS {
+                    return write_response(
+                        &mut stream,
+                        "431 Request Header Fields Too Large",
+                        "text/plain",
+                        b"Too many request headers",
+                        cfg.cors_origin.as_deref(),
+                    );
+                }
+                if let Some(colon) = hdr_bytes.iter().position(|&b| b == b':') {
+                    let key = String::from_utf8_lossy(&hdr_bytes[..colon]);
+                    if key.trim().eq_ignore_ascii_case("authorization") {
+                        let val = String::from_utf8_lossy(&hdr_bytes[colon + 1..]);
+                        auth_header = Some(val.trim().to_string());
+                    }
+                }
+            }
         }
     }
 
     if let Some((expected_user, expected_pass)) = &cfg.basic_auth {
-        let ok = auth_header
-            .as_deref()
-            .and_then(|h| h.strip_prefix("Basic "))
-            .and_then(decode_base64)
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|cred| {
-                let (u, p) = cred.split_once(':')?;
-                Some(u == expected_user && p == expected_pass)
-            })
-            .unwrap_or(false);
+        let ok = check_basic_auth(auth_header.as_deref(), expected_user, expected_pass);
         if !ok {
             let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"rust-everything\"\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized";
             stream.write_all(resp.as_bytes())?;
@@ -209,6 +272,7 @@ fn handle_connection(
             "405 Method Not Allowed",
             "text/plain",
             b"Method Not Allowed",
+            cfg.cors_origin.as_deref(),
         );
     }
 
@@ -219,6 +283,7 @@ fn handle_connection(
             "200 OK",
             "text/html; charset=utf-8",
             INDEX_HTML.as_bytes(),
+            cfg.cors_origin.as_deref(),
         ),
         "/api/search" => {
             let params = parse_query_params(query_str);
@@ -227,13 +292,7 @@ fn handle_connection(
                 .get("filter")
                 .and_then(|f| BuiltInFilter::from_key(f))
                 .unwrap_or(BuiltInFilter::All);
-            let effective_q = if filter.query_prefix().is_empty() {
-                raw_q.to_string()
-            } else if raw_q.trim().is_empty() {
-                filter.query_prefix().to_string()
-            } else {
-                format!("{} {raw_q}", filter.query_prefix())
-            };
+            let effective_q = compose_filtered_query(filter, raw_q);
 
             let sort_col = params
                 .get("sort")
@@ -266,6 +325,7 @@ fn handle_connection(
                 },
             );
 
+            let tz_offset = local_utc_offset_secs();
             let mut json = String::with_capacity(res.rows.len() * 192 + 128);
             json.push_str(&format!(
                 r#"{{"total":{},"elapsed_us":{},"index_version":{},"allow_download":{},"rows":["#,
@@ -275,8 +335,8 @@ fn handle_connection(
                 if i > 0 {
                     json.push(',');
                 }
-                let mtime_str = format_filetime(r.mtime, 8 * 3600);
-                let ctime_str = format_filetime(r.ctime, 8 * 3600);
+                let mtime_str = format_filetime(r.mtime, tz_offset);
+                let ctime_str = format_filetime(r.ctime, tz_offset);
                 let attrs = format_attributes(r.file_attributes);
                 json.push_str(&format!(
                     r#"{{"name":"{}","parent_path":"{}","full_path":"{}","extension":"{}","size":{},"mtime":{},"mtime_str":"{}","ctime":{},"ctime_str":"{}","attributes":"{}","is_dir":{}}}"#,
@@ -299,6 +359,7 @@ fn handle_connection(
                 "200 OK",
                 "application/json; charset=utf-8",
                 json.as_bytes(),
+                cfg.cors_origin.as_deref(),
             )
         }
         "/api/stats" => {
@@ -329,6 +390,7 @@ fn handle_connection(
                 "200 OK",
                 "application/json; charset=utf-8",
                 json.as_bytes(),
+                cfg.cors_origin.as_deref(),
             )
         }
         "/download" => {
@@ -338,35 +400,77 @@ fn handle_connection(
                     "403 Forbidden",
                     "text/plain",
                     b"File download is disabled (start service with --http-download)",
+                    cfg.cors_origin.as_deref(),
                 );
             }
             let params = parse_query_params(query_str);
             let Some(file_path) = params.get("path") else {
-                return write_response(&mut stream, "400 Bad Request", "text/plain", b"Missing path");
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"Missing path",
+                    cfg.cors_origin.as_deref(),
+                );
             };
-            let p = Path::new(file_path);
-            let Ok(meta) = std::fs::metadata(p) else {
-                return write_response(&mut stream, "404 Not Found", "text/plain", b"File not found");
-            };
-            if !meta.is_file() {
-                return write_response(&mut stream, "400 Bad Request", "text/plain", b"Not a file");
-            }
-            let Ok(mut f) = std::fs::File::open(p) else {
-                return write_response(&mut stream, "403 Forbidden", "text/plain", b"Cannot open file");
-            };
-            let fname = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("download.bin")
-                .replace(['"', '\r', '\n'], "_");
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{fname}\"\r\nConnection: close\r\n\r\n",
-                meta.len()
+            let (file, meta, canon_path) = match resolve_and_open_indexed_file(file_path, engine) {
+                    Ok(ok) => ok,
+                    Err(FileAccessError::InvalidPath(msg)) => {
+                        return write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "text/plain",
+                            msg.as_bytes(),
+                            cfg.cors_origin.as_deref(),
+                        );
+                    }
+                    Err(FileAccessError::Forbidden(msg)) => {
+                        return write_response(
+                            &mut stream,
+                            "403 Forbidden",
+                            "text/plain",
+                            msg.as_bytes(),
+                            cfg.cors_origin.as_deref(),
+                        );
+                    }
+                    Err(FileAccessError::NotFound) => {
+                        return write_response(
+                            &mut stream,
+                            "404 Not Found",
+                            "text/plain",
+                            b"File not found",
+                            cfg.cors_origin.as_deref(),
+                        );
+                    }
+                    Err(FileAccessError::NotAFile) => {
+                        return write_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "text/plain",
+                            b"Not a file",
+                            cfg.cors_origin.as_deref(),
+                        );
+                    }
+                };
+
+            let len = meta.len();
+            let disposition = format_content_disposition(&canon_path);
+            let mut header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nContent-Disposition: {disposition}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
             );
+            if let Some(origin) = cfg.cors_origin.as_deref() {
+                let clean = sanitize_single_line(origin);
+                header.push_str(&format!("Access-Control-Allow-Origin: {clean}\r\n"));
+            }
+            header.push_str("\r\n");
+
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             stream.write_all(header.as_bytes())?;
+
+            let mut limited = file.take(len);
             let mut buf = [0u8; 64 * 1024];
             loop {
-                let n = f.read(&mut buf)?;
+                let n = limited.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
@@ -376,8 +480,47 @@ fn handle_connection(
             let _ = stream.shutdown(Shutdown::Write);
             Ok(())
         }
-        _ => write_response(&mut stream, "404 Not Found", "text/plain", b"Not Found"),
+        _ => write_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain",
+            b"Not Found",
+            cfg.cors_origin.as_deref(),
+        ),
     }
+}
+
+pub fn compose_filtered_query(filter: BuiltInFilter, raw_q: &str) -> String {
+    if filter.query_prefix().is_empty() {
+        raw_q.to_string()
+    } else if raw_q.trim().is_empty() {
+        filter.query_prefix().to_string()
+    } else {
+        format!("{} ({raw_q})", filter.query_prefix())
+    }
+}
+
+fn check_basic_auth(auth_header: Option<&str>, expected_user: &str, expected_pass: &str) -> bool {
+    let Some(header) = auth_header else {
+        return false;
+    };
+    let Some((scheme, rest)) = header.trim().split_once(|c: char| c.is_ascii_whitespace()) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let token = rest.trim();
+    let Some(bytes) = decode_base64(token) else {
+        return false;
+    };
+    let Ok(cred) = String::from_utf8(bytes) else {
+        return false;
+    };
+    let Some((u, p)) = cred.split_once(':') else {
+        return false;
+    };
+    verify_credentials(u, p, expected_user, expected_pass)
 }
 
 fn write_response(
@@ -385,11 +528,17 @@ fn write_response(
     status: &str,
     content_type: &str,
     body: &[u8],
+    cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    if let Some(origin) = cors_origin {
+        let clean = sanitize_single_line(origin);
+        header.push_str(&format!("Access-Control-Allow-Origin: {clean}\r\n"));
+    }
+    header.push_str("\r\n");
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()?;
@@ -446,41 +595,74 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Zero-dependency RFC 4648 Base64 decoder used for HTTP Basic Authentication.
+/// Strict RFC 4648 Base64 decoder used for HTTP Basic Authentication.
+/// Rejects invalid alphabets, misplaced/mid-string `=` padding, `====`, and non-zero canonical padding bits.
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if !clean.len().is_multiple_of(4) {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
-    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for chunk in clean.as_chunks::<4>().0 {
-        let mut vals = [0u8; 4];
-        let mut pad = 0usize;
-        for (idx, &c) in chunk.iter().enumerate() {
-            if c == b'=' {
-                pad += 1;
-                vals[idx] = 0;
-            } else {
-                vals[idx] = match c {
-                    b'A'..=b'Z' => c - b'A',
-                    b'a'..=b'z' => c - b'a' + 26,
-                    b'0'..=b'9' => c - b'0' + 52,
-                    b'+' => 62,
-                    b'/' => 63,
-                    _ => return None,
-                };
+
+    let chunks = bytes.as_chunks::<4>().0;
+    let total_chunks = chunks.len();
+    let mut out = Vec::with_capacity(total_chunks * 3);
+
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let is_last = chunk_idx + 1 == total_chunks;
+        let decode_char = |c: u8| -> Option<u8> {
+            match c {
+                b'A'..=b'Z' => Some(c - b'A'),
+                b'a'..=b'z' => Some(c - b'a' + 26),
+                b'0'..=b'9' => Some(c - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
             }
-        }
-        out.push((vals[0] << 2) | (vals[1] >> 4));
-        if pad < 2 {
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-        }
-        if pad < 1 {
-            out.push((vals[2] << 6) | vals[3]);
-        }
+        };
+
+        // First two positions in any 4-char quantum may never be '='.
+        let v0 = decode_char(chunk[0])?;
+        let v1 = decode_char(chunk[1])?;
+
+        let pad = match (chunk[2], chunk[3]) {
+            (b'=', b'=') => {
+                if !is_last || (v1 & 0x0F) != 0 {
+                    return None;
+                }
+                2usize
+            }
+            (b'=', _) => {
+                // Reject `XX=Y` misplaced padding.
+                return None;
+            }
+            (c2, b'=') => {
+                if !is_last {
+                    return None;
+                }
+                let v2 = decode_char(c2)?;
+                if (v2 & 0x03) != 0 {
+                    return None;
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+                continue;
+            }
+            (c2, c3) => {
+                let v2 = decode_char(c2)?;
+                let v3 = decode_char(c3)?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+                out.push((v2 << 6) | v3);
+                continue;
+            }
+        };
+
+        debug_assert_eq!(pad, 2);
+        out.push((v0 << 2) | (v1 >> 4));
     }
     Some(out)
 }
@@ -504,32 +686,73 @@ pub fn json_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use index_engine::VolumeIndex;
+    use index_engine::{VolumeIndex, scan_directory_tree};
     use ntfs_core::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FileRef, MftEntry, VolumeIdentity};
 
     #[test]
-    fn test_percent_decode_base64_and_json_escape() {
+    fn test_percent_decode_strict_base64_and_json_escape() {
         assert_eq!(percent_decode("ext%3Ars+%E4%B8%AD%E6%96%87"), "ext:rs 中文");
         assert_eq!(json_escape(r#"C:\Users\"a""#), r#"C:\\Users\\\"a\""#);
         assert_eq!(
             String::from_utf8(decode_base64("dXNlcjpwYXNz").unwrap()).unwrap(),
             "user:pass"
         );
+        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
+        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
+
+        // Strict RFC 4648 rejection cases.
+        assert!(decode_base64("====").is_none());
+        assert!(decode_base64("=AAA").is_none());
+        assert!(decode_base64("A==A").is_none());
+        assert!(decode_base64("AA=A").is_none());
+        assert!(decode_base64("Zg==Zg==").is_none());
+        assert!(decode_base64("Zg=").is_none());
+        assert!(decode_base64("Zh==").is_none()); // non-zero padding bits
+
+        // Case-insensitive Basic scheme (RFC 7617).
+        assert!(check_basic_auth(Some("basic dXNlcjpwYXNz"), "user", "pass"));
+        assert!(check_basic_auth(Some("BASIC dXNlcjpwYXNz"), "user", "pass"));
+        assert!(!check_basic_auth(Some("Bearer dXNlcjpwYXNz"), "user", "pass"));
     }
 
     #[test]
-    fn test_http_search_auth_and_download_loopback() {
-        let tmp_file = std::env::temp_dir().join(format!("re-http-dl-{}.txt", std::process::id()));
-        std::fs::write(&tmp_file, b"hello from rust-everything download").unwrap();
+    fn test_filter_parenthesizes_or_queries() {
+        assert_eq!(
+            compose_filtered_query(BuiltInFilter::Document, "foo | bar"),
+            format!("{} (foo | bar)", BuiltInFilter::Document.query_prefix())
+        );
+    }
+
+    #[test]
+    fn test_http_search_auth_download_security_and_limits() {
+        let base_dir = std::env::temp_dir().join(format!("re-http-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let allowed_dir = base_dir.join("indexed");
+        let secret_dir = allowed_dir.join("secret");
+        let outside_dir = base_dir.join("outside");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let ok_file = allowed_dir.join("项目规划.md");
+        let excl_file = secret_dir.join("keys.txt");
+        let outside_file = outside_dir.join("escape.txt");
+        std::fs::write(&ok_file, b"hello from rust-everything download").unwrap();
+        std::fs::write(&excl_file, b"TOP SECRET").unwrap();
+        std::fs::write(&outside_file, b"OUTSIDE VOLUME").unwrap();
 
         let engine = MultiVolumeEngine::new();
-        let vol = VolumeIndex::from_mft_entries(
+        let folder_idx = scan_directory_tree(&allowed_dir, 0, None).unwrap();
+        engine.upsert_volume(folder_idx);
+
+        // Also add an in-memory volume with an exe and a doc to test filter=doc & OR precedence.
+        let mem_vol = VolumeIndex::from_mft_entries(
             VolumeIdentity {
-                mount_point: "C:".into(),
-                device_path: r"\\.\C:".into(),
-                volume_guid: "http-test".into(),
-                label: "OS".into(),
-                serial_number: 1,
+                mount_point: "Z:".into(),
+                device_path: r"\\.\Z:".into(),
+                volume_guid: "http-filter-test".into(),
+                label: "Test".into(),
+                serial_number: 99,
             },
             None,
             vec![
@@ -546,18 +769,33 @@ mod tests {
                 MftEntry {
                     file_ref: FileRef::new(20, 1),
                     parent_ref: FileRef::new(5, 5),
-                    name: "项目规划.md".into(),
+                    name: "alpha.md".into(),
                     is_dir: false,
                     file_attributes: FILE_ATTR_ARCHIVE,
-                    size: 2048,
+                    size: 10,
+                    mtime: 133_800_000_000_000_000,
+                    ctime: 133_700_000_000_000_000,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(21, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "beta.exe".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 10,
                     mtime: 133_800_000_000_000_000,
                     ctime: 133_700_000_000_000_000,
                 },
             ],
-            0,
+            1,
         )
         .unwrap();
-        engine.upsert_volume(vol);
+        engine.upsert_volume(mem_vol);
+
+        let rules = index_engine::ExclusionRules {
+            excluded_path_fragments: vec![r"\secret\".into()],
+        };
+        engine.set_exclusions(rules);
 
         let probe = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap();
@@ -569,46 +807,114 @@ mod tests {
                 bind_addr: addr.to_string(),
                 basic_auth: Some(("user".into(), "pass".into())),
                 allow_download: true,
+                cors_origin: None,
             },
             engine,
             Arc::clone(&stop),
         )
         .unwrap();
 
+        let send_raw = |raw: &[u8]| -> String {
+            let mut conn = TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            conn.write_all(raw).unwrap();
+            let mut resp = Vec::new();
+            let _ = conn.read_to_end(&mut resp);
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+
         // 1. No auth -> 401
-        let mut conn = TcpStream::connect(addr).unwrap();
-        conn.write_all(b"GET /api/search?q=xmgh HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        let mut resp = String::new();
-        conn.read_to_string(&mut resp).unwrap();
+        let resp = send_raw(b"GET /api/search?q=xmgh HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(resp.starts_with("HTTP/1.1 401 Unauthorized"));
 
-        // 2. With Basic Auth ("user:pass" -> "dXNlcjpwYXNz") -> 200
-        let mut conn = TcpStream::connect(addr).unwrap();
-        conn.write_all(
-            b"GET /api/search?q=xmgh&filter=doc&pinyin=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n",
-        )
-        .unwrap();
-        resp.clear();
-        conn.read_to_string(&mut resp).unwrap();
-        assert!(resp.starts_with("HTTP/1.1 200 OK"));
-        assert!(resp.contains(r#""total":1"#));
-        assert!(resp.contains("项目规划.md"));
-
-        // 3. Download real file -> 200
-        let mut conn = TcpStream::connect(addr).unwrap();
-        let encoded_path = tmp_file.to_string_lossy().replace('\\', "%5C");
-        let req = format!(
-            "GET /download?path={encoded_path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+        // 2. Lowercase "basic" scheme + filter=doc with OR query must NOT return beta.exe, and must NOT send wildcard CORS.
+        let resp = send_raw(
+            b"GET /api/search?q=alpha+%7C+beta&filter=doc HTTP/1.1\r\nHost: localhost\r\nX-Binary: \xff\xfe\r\nAuthorization: basic dXNlcjpwYXNz\r\n\r\n",
         );
-        conn.write_all(req.as_bytes()).unwrap();
-        resp.clear();
-        conn.read_to_string(&mut resp).unwrap();
-        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(!resp.contains("Access-Control-Allow-Origin"), "CORS must be omitted by default");
+        assert!(resp.contains("alpha.md"));
+        assert!(!resp.contains("beta.exe"), "OR query bypassed filter=doc: {resp}");
+
+        // 3. Download real indexed non-excluded file -> 200 + RFC 5987 Content-Disposition
+        let enc_ok = ok_file
+            .to_string_lossy()
+            .replace('\\', "%5C")
+            .replace('项', "%E9%A1%B9")
+            .replace('目', "%E7%9B%AE")
+            .replace('规', "%E8%A7%84")
+            .replace('划', "%E5%88%92");
+        let resp = send_raw(
+            format!(
+                "GET /download?path={enc_ok} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(resp.contains("filename*=UTF-8''%E9%A1%B9%E7%9B%AE%E8%A7%84%E5%88%92.md"));
         assert!(resp.contains("hello from rust-everything download"));
+
+        // 4. Download excluded file -> 403 Forbidden
+        let enc_excl = excl_file.to_string_lossy().replace('\\', "%5C");
+        let resp = send_raw(
+            format!(
+                "GET /download?path={enc_excl} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "excluded file must be 403: {resp}");
+
+        // 5a. Path traversal with `..` is rejected pre-FS as 400 Bad Request (no existence oracle).
+        let traversal = format!(r"{}\..\outside\escape.txt", allowed_dir.display()).replace('\\', "%5C");
+        let resp = send_raw(
+            format!(
+                "GET /download?path={traversal} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "traversal must be 400 pre-FS: {resp}");
+
+        // 5b. Direct absolute path outside indexed folder (no `..`) -> 403 Forbidden.
+        let enc_outside = outside_file.to_string_lossy().replace('\\', "%5C");
+        let resp = send_raw(
+            format!(
+                "GET /download?path={enc_outside} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "outside file must be 403: {resp}");
+
+        // 6. UNC & device & relative paths -> 400 Bad Request (rejected before any FS/SMB access)
+        for bad in [
+            "%5C%5Cattacker%5Cshare%5Ca.txt",
+            "%5C%5C.%5CPhysicalDrive0",
+            "relative%5Cfile.txt",
+        ] {
+            let resp = send_raw(
+                format!(
+                    "GET /download?path={bad} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "bad path {bad} -> {resp}");
+        }
+
+        // 7. >64 headers must return 431 (never silently drop Authorization).
+        let mut many = String::from("GET /api/stats HTTP/1.1\r\nHost: localhost\r\n");
+        for i in 0..70 {
+            many.push_str(&format!("X-Pad-{i}: v\r\n"));
+        }
+        many.push_str("Authorization: Basic dXNlcjpwYXNz\r\n\r\n");
+        let resp = send_raw(many.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 431 "), "expected 431, got: {resp}");
+
+        // 8. Oversized request line must return 414 without OOM.
+        let huge_req = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_HTTP_LINE_BYTES + 256));
+        let resp = send_raw(huge_req.as_bytes());
+        assert!(resp.starts_with("HTTP/1.1 414 "), "expected 414, got: {resp}");
 
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
-        let _ = std::fs::remove_file(&tmp_file);
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

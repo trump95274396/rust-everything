@@ -1,9 +1,17 @@
+use crate::security::{
+    BoundedLine, ConnectionLimiter, read_bounded_line, resolve_and_open_indexed_file,
+    sanitize_single_line, unix_secs_to_mdtm_utc, verify_credentials,
+};
 use index_engine::{MultiVolumeEngine, SearchOptions, SortColumn, SortOrder};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
+
+const MAX_ETP_CONNECTIONS: usize = 64;
+const MAX_ETP_LINE_BYTES: usize = 8 * 1024;
+const MAX_FAILED_AUTH_ATTEMPTS: u32 = 5;
 
 #[derive(Debug, Clone)]
 pub struct EtpServerConfig {
@@ -19,24 +27,50 @@ pub fn spawn_etp_server(
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&config.bind_addr)?;
     listener.set_nonblocking(true)?;
-    tracing::info!(addr = %config.bind_addr, auth = config.auth.is_some(), "ETP/FTP server listening");
+    tracing::info!(
+        addr = %config.bind_addr,
+        auth = config.auth.is_some(),
+        "ETP/FTP server listening"
+    );
 
+    let cfg = Arc::new(config);
+    let limiter = ConnectionLimiter::new(MAX_ETP_CONNECTIONS);
     let handle = std::thread::Builder::new()
         .name("etp-server".into())
         .spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
+                        let Some(permit) = limiter.try_acquire() else {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = send_line(&mut stream, "421 Too many concurrent connections");
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        };
                         let eng = engine.clone();
-                        let auth = config.auth.clone();
-                        std::thread::spawn(move || {
-                            let _ = handle_etp_session(stream, &eng, auth.as_ref());
-                        });
+                        let c = Arc::clone(&cfg);
+                        if std::thread::Builder::new()
+                            .name("etp-worker".into())
+                            .spawn(move || {
+                                let _permit = permit;
+                                let _ = handle_etp_session(stream, &eng, &c);
+                            })
+                            .is_err()
+                        {
+                            tracing::warn!("failed to spawn ETP worker thread");
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        tracing::warn!(error = %e, "transient ETP accept error; continuing");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         })?;
@@ -48,6 +82,7 @@ pub fn spawn_etp_server(
 struct EtpSession {
     authed: bool,
     pending_user: Option<String>,
+    failed_auth_attempts: u32,
     query: String,
     sort_col: SortColumn,
     sort_order: SortOrder,
@@ -76,54 +111,130 @@ impl EtpSession {
         }
     }
 
+    /// Compiles ETP boolean modifiers (`CASE`, `PATH`, `WHOLE_WORD`, `REGEX`) into the exact
+    /// prefix syntax understood by `index_engine::CompiledQuery::parse` (no trailing spaces!).
     fn effective_query(&self) -> String {
-        let mut q = String::new();
+        let raw = self.query.trim();
+        if raw.is_empty() {
+            return String::new();
+        }
+
+        let mut mod_prefix = String::new();
         if self.match_case {
-            q.push_str("case: ");
+            mod_prefix.push_str("case:");
         }
         if self.match_path {
-            q.push_str("path: ");
+            mod_prefix.push_str("path:");
         }
         if self.match_whole_word {
-            q.push_str("ww: ");
+            mod_prefix.push_str("ww:");
         }
-        if self.match_regex && !self.query.is_empty() && !self.query.starts_with("regex:") {
-            q.push_str("regex:");
+
+        if self.match_regex {
+            let pattern = strip_ascii_ci_prefix(raw, "regex:").unwrap_or(raw);
+            // Quote pattern so spaces, `|`, `(`, and `)` stay inside a single regex word token.
+            let safe_pat = pattern.replace('"', "");
+            return format!("{mod_prefix}regex:\"{safe_pat}\"");
         }
-        q.push_str(&self.query);
-        q.trim().to_string()
+
+        if mod_prefix.is_empty() {
+            return raw.to_string();
+        }
+
+        attach_modifiers_to_terms(raw, &mod_prefix)
     }
+}
+
+fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Attaches `mod_prefix` (e.g. `case:path:ww:`) directly onto every search term in `raw`
+/// while preserving boolean operators `|`, `(`, `)`, `!`, and quoted phrase terms.
+fn attach_modifiers_to_terms(raw: &str, mod_prefix: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '|' | '(' | ')' | '!' => {
+                out.push(ch);
+                i += 1;
+            }
+            _ => {
+                // Capture one term (respecting double-quoted segments).
+                let start = i;
+                let mut in_quotes = false;
+                while i < chars.len() {
+                    let c = chars[i];
+                    if c == '"' {
+                        in_quotes = !in_quotes;
+                        i += 1;
+                        continue;
+                    }
+                    if !in_quotes && (c.is_whitespace() || matches!(c, '|' | '(' | ')')) {
+                        break;
+                    }
+                    i += 1;
+                }
+                let term: String = chars[start..i].iter().collect();
+                if !term.is_empty() {
+                    out.push_str(mod_prefix);
+                    out.push_str(&term);
+                }
+            }
+        }
+    }
+
+    out.trim().to_string()
 }
 
 fn handle_etp_session(
     mut stream: TcpStream,
     engine: &MultiVolumeEngine,
-    auth: Option<&(String, String)>,
+    cfg: &EtpServerConfig,
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
     let mut reader = BufReader::new(stream.try_clone()?);
+    let auth = cfg.auth.as_ref();
     let mut session = EtpSession::new(auth.is_some());
 
     send_line(&mut stream, "220 Welcome to Rust Everything ETP/FTP Server")?;
 
-    let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
+        let raw_line = match read_bounded_line(&mut reader, MAX_ETP_LINE_BYTES)? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let _ = send_line(&mut stream, "500 Line too long");
+                break;
+            }
+            BoundedLine::Line(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+
+        let trimmed_eol = raw_line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed_eol.trim().is_empty() {
             continue;
         }
 
-        let (cmd_raw, arg) = trimmed
-            .split_once(' ')
-            .map(|(c, a)| (c, a.trim()))
-            .unwrap_or((trimmed, ""));
-        let cmd = cmd_raw.to_ascii_uppercase();
+        // Preserve exact argument whitespace for PASS, SIZE, and MDTM (strip only the single command separator).
+        let (cmd_raw, raw_arg) = trimmed_eol.split_once(' ').unwrap_or((trimmed_eol, ""));
+        let cmd = cmd_raw.trim().to_ascii_uppercase();
 
         match cmd.as_str() {
             "QUIT" => {
@@ -132,28 +243,49 @@ fn handle_etp_session(
             }
             "NOOP" => send_line(&mut stream, "200 OK")?,
             "SYST" => send_line(&mut stream, "215 UNIX Type: L8")?,
-            "TYPE" => send_line(&mut stream, &format!("200 Type set to {arg}"))?,
+            "TYPE" => {
+                let safe_arg = sanitize_single_line(raw_arg.trim());
+                send_line(&mut stream, &format!("200 Type set to {safe_arg}"))?;
+            }
             "OPTS" => send_line(&mut stream, "200 UTF8 mode enabled")?,
             "PWD" | "XPWD" => send_line(&mut stream, "257 \"/\" is current directory")?,
             "FEAT" => {
-                stream.write_all(b"211-Features:\r\n UTF8\r\n SIZE\r\n MDTM\r\n EVERYTHING\r\n211 End\r\n")?;
+                stream.write_all(
+                    b"211-Features:\r\n UTF8\r\n SIZE\r\n MDTM\r\n EVERYTHING\r\n211 End\r\n",
+                )?;
                 stream.flush()?;
             }
             "USER" => {
-                session.pending_user = Some(arg.to_string());
+                let user_arg = raw_arg.trim();
+                session.pending_user = Some(user_arg.to_string());
                 if auth.is_none() {
                     session.authed = true;
                     send_line(&mut stream, "230 Logged on")?;
                 } else {
+                    // Always reset authentication state on re-login attempt!
+                    session.authed = false;
                     send_line(&mut stream, "331 Password required")?;
                 }
             }
             "PASS" => {
-                if let Some((u, p)) = auth {
-                    if session.pending_user.as_deref() == Some(u.as_str()) && arg == p.as_str() {
+                if let Some((expected_u, expected_p)) = auth {
+                    // Consume pending_user on every PASS attempt so failed login does not retain it.
+                    let pending = session.pending_user.take();
+                    let ok = match pending {
+                        Some(ref u) => verify_credentials(u, raw_arg, expected_u, expected_p),
+                        None => false,
+                    };
+                    if ok {
                         session.authed = true;
+                        session.failed_auth_attempts = 0;
                         send_line(&mut stream, "230 Logged on")?;
                     } else {
+                        session.authed = false;
+                        session.failed_auth_attempts = session.failed_auth_attempts.saturating_add(1);
+                        if session.failed_auth_attempts >= MAX_FAILED_AUTH_ATTEMPTS {
+                            send_line(&mut stream, "421 Too many failed login attempts")?;
+                            break;
+                        }
                         send_line(&mut stream, "530 Login or password incorrect")?;
                     }
                 } else {
@@ -166,11 +298,11 @@ fn handle_etp_session(
                     send_line(&mut stream, "530 Please login with USER and PASS")?;
                     continue;
                 }
-                match std::fs::metadata(arg) {
-                    Ok(meta) if meta.is_file() => {
+                match resolve_and_open_indexed_file(raw_arg, engine) {
+                    Ok((_file, meta, _canon)) => {
                         send_line(&mut stream, &format!("213 {}", meta.len()))?;
                     }
-                    _ => send_line(&mut stream, "550 File not found")?,
+                    Err(_) => send_line(&mut stream, "550 File not found")?,
                 }
             }
             "MDTM" => {
@@ -178,17 +310,14 @@ fn handle_etp_session(
                     send_line(&mut stream, "530 Please login with USER and PASS")?;
                     continue;
                 }
-                match std::fs::metadata(arg)
-                    .and_then(|m| m.modified())
+                match resolve_and_open_indexed_file(raw_arg, engine)
                     .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|(_, meta, _)| meta.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 {
                     Some(dur) => {
-                        let secs = dur.as_secs() as i64;
-                        let ft = (secs + 11_644_473_600) * 10_000_000;
-                        let s = index_engine::format_filetime(ft, 0)
-                            .replace(['-', ' ', ':'], "");
-                        send_line(&mut stream, &format!("213 {s}00"))?;
+                        let mdtm = unix_secs_to_mdtm_utc(dur.as_secs() as i64);
+                        send_line(&mut stream, &format!("213 {mdtm}"))?;
                     }
                     None => send_line(&mut stream, "550 File not found")?,
                 }
@@ -198,7 +327,7 @@ fn handle_etp_session(
                     send_line(&mut stream, "530 Please login with USER and PASS")?;
                     continue;
                 }
-                handle_everything_cmd(&mut stream, engine, &mut session, arg)?;
+                handle_everything_cmd(&mut stream, engine, &mut session, raw_arg)?;
             }
             _ => send_line(&mut stream, "502 Command not implemented")?,
         }
@@ -214,15 +343,14 @@ fn handle_everything_cmd(
     session: &mut EtpSession,
     arg: &str,
 ) -> std::io::Result<()> {
-    let (sub_raw, rest) = arg
-        .split_once(' ')
-        .map(|(s, r)| (s, r.trim()))
-        .unwrap_or((arg, ""));
+    let trimmed_arg = arg.trim_start();
+    let (sub_raw, rest_raw) = trimmed_arg.split_once(' ').unwrap_or((trimmed_arg, ""));
     let sub = sub_raw.to_ascii_uppercase();
+    let rest = rest_raw.trim();
 
     match sub.as_str() {
         "SEARCH" => {
-            session.query = rest.to_string();
+            session.query = rest_raw.to_string();
             send_line(stream, "200 OK")
         }
         "OFFSET" => {
@@ -308,13 +436,15 @@ fn handle_everything_cmd(
             out.push_str(&format!(" TOTALRESULTS {}\r\n", res.total_matches));
             out.push_str(&format!(" ITEMCOUNT {}\r\n", res.rows.len()));
             for r in &res.rows {
+                let safe_name = sanitize_single_line(&r.name);
                 if r.is_dir {
-                    out.push_str(&format!(" FOLDER {}\r\n", r.name));
+                    out.push_str(&format!(" FOLDER {safe_name}\r\n"));
                 } else {
-                    out.push_str(&format!(" FILE {}\r\n", r.name));
+                    out.push_str(&format!(" FILE {safe_name}\r\n"));
                 }
                 if session.col_path {
-                    out.push_str(&format!(" PATH {}\r\n", r.parent_path));
+                    let safe_path = sanitize_single_line(&r.parent_path);
+                    out.push_str(&format!(" PATH {safe_path}\r\n"));
                 }
                 if session.col_size {
                     out.push_str(&format!(" SIZE {}\r\n", r.size));
@@ -338,7 +468,8 @@ fn handle_everything_cmd(
 }
 
 fn send_line(stream: &mut TcpStream, msg: &str) -> std::io::Result<()> {
-    stream.write_all(msg.as_bytes())?;
+    let clean = sanitize_single_line(msg);
+    stream.write_all(clean.as_bytes())?;
     stream.write_all(b"\r\n")?;
     stream.flush()
 }
@@ -346,19 +477,156 @@ fn send_line(stream: &mut TcpStream, msg: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use index_engine::VolumeIndex;
+    use index_engine::{VolumeIndex, scan_directory_tree};
     use ntfs_core::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FileRef, MftEntry, VolumeIdentity};
+    use std::io::BufRead;
 
     #[test]
-    fn test_etp_server_auth_and_query_loopback() {
+    fn test_etp_modifiers_effective_query_and_matching() {
         let engine = MultiVolumeEngine::new();
         let vol = VolumeIndex::from_mft_entries(
             VolumeIdentity {
                 mount_point: "C:".into(),
                 device_path: r"\\.\C:".into(),
-                volume_guid: "etp-test".into(),
+                volume_guid: "etp-mod-test".into(),
                 label: "OS".into(),
-                serial_number: 2,
+                serial_number: 7,
+            },
+            None,
+            vec![
+                MftEntry {
+                    file_ref: FileRef::new(5, 5),
+                    parent_ref: FileRef::new(5, 5),
+                    name: ".".into(),
+                    is_dir: true,
+                    file_attributes: FILE_ATTR_DIRECTORY,
+                    size: 0,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(10, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "AlphaDir".into(),
+                    is_dir: true,
+                    file_attributes: FILE_ATTR_DIRECTORY,
+                    size: 0,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(11, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "OtherDir".into(),
+                    is_dir: true,
+                    file_attributes: FILE_ATTR_DIRECTORY,
+                    size: 0,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(20, 1),
+                    parent_ref: FileRef::new(10, 1),
+                    name: "Report Final.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 100,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(21, 1),
+                    parent_ref: FileRef::new(10, 1),
+                    name: "report_final.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 100,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(22, 1),
+                    parent_ref: FileRef::new(10, 1),
+                    name: "subreport.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 100,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(23, 1),
+                    parent_ref: FileRef::new(11, 1),
+                    name: "other_final.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 100,
+                    mtime: 100,
+                    ctime: 100,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        engine.upsert_volume(vol);
+
+        // CASE 1: must match "Report Final.txt" and NOT "report_final.txt"
+        let mut s = EtpSession::new(false);
+        s.match_case = true;
+        s.query = "Report".into();
+        let res = engine.search_rows(&s.effective_query(), SearchOptions::default());
+        assert_eq!(res.total_matches, 1);
+        assert_eq!(res.rows[0].name, "Report Final.txt");
+
+        // PATH 1: matches parent folder name "AlphaDir" + "final", excluding "OtherDir\other_final.txt"
+        let mut s = EtpSession::new(false);
+        s.match_path = true;
+        s.query = "AlphaDir final".into();
+        let res = engine.search_rows(&s.effective_query(), SearchOptions::default());
+        assert_eq!(res.total_matches, 2);
+        assert!(res.rows.iter().all(|r| r.parent_path.contains("AlphaDir")));
+
+        // WHOLE_WORD 1: matches "Report Final.txt" and "report_final.txt" (or word boundary) but NOT "subreport.txt"
+        let mut s = EtpSession::new(false);
+        s.match_whole_word = true;
+        s.query = "report".into();
+        let res = engine.search_rows(&s.effective_query(), SearchOptions::default());
+        assert!(res.rows.iter().all(|r| r.name != "subreport.txt"));
+        assert!(res.rows.iter().any(|r| r.name == "Report Final.txt"));
+
+        // REGEX 1 + CASE 1 with space inside regex
+        let mut s = EtpSession::new(false);
+        s.match_regex = true;
+        s.match_case = true;
+        s.query = "^Report Final\\.txt$".into();
+        let res = engine.search_rows(&s.effective_query(), SearchOptions::default());
+        assert_eq!(res.total_matches, 1);
+        assert_eq!(res.rows[0].name, "Report Final.txt");
+    }
+
+    #[test]
+    fn test_etp_server_auth_relogin_mdtm_crlf_and_bounds() {
+        let base_dir = std::env::temp_dir().join(format!("re-etp-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let indexed_dir = base_dir.join("idx");
+        let secret_dir = indexed_dir.join("secret");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        let pub_file = indexed_dir.join("ok.txt");
+        let sec_file = secret_dir.join("hidden.txt");
+        std::fs::write(&pub_file, b"123456789").unwrap();
+        std::fs::write(&sec_file, b"secret").unwrap();
+
+        let engine = MultiVolumeEngine::new();
+        engine.upsert_volume(scan_directory_tree(&indexed_dir, 0, None).unwrap());
+        // Add a synthetic entry with embedded CRLF in name to verify protocol injection sanitization.
+        let crlf_vol = VolumeIndex::from_mft_entries(
+            VolumeIdentity {
+                mount_point: "Y:".into(),
+                device_path: r"\\.\Y:".into(),
+                volume_guid: "etp-crlf-test".into(),
+                label: "Y".into(),
+                serial_number: 3,
             },
             None,
             vec![
@@ -375,28 +643,34 @@ mod tests {
                 MftEntry {
                     file_ref: FileRef::new(20, 1),
                     parent_ref: FileRef::new(5, 5),
-                    name: "report.pdf".into(),
+                    name: "evil\r\n200 End\r\nfake.pdf".into(),
                     is_dir: false,
                     file_attributes: FILE_ATTR_ARCHIVE,
-                    size: 9876,
+                    size: 42,
                     mtime: 133_800_000_000_000_000,
                     ctime: 133_700_000_000_000_000,
                 },
             ],
-            0,
+            1,
         )
         .unwrap();
-        engine.upsert_volume(vol);
+        engine.upsert_volume(crlf_vol);
+
+        let excl = index_engine::ExclusionRules {
+            excluded_path_fragments: vec![r"\secret\".into()],
+        };
+        engine.set_exclusions(excl);
 
         let probe = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
 
         let stop = Arc::new(AtomicBool::new(false));
+        // Password deliberately has leading & trailing spaces to verify whitespace preservation!
         let srv = spawn_etp_server(
             EtpServerConfig {
                 bind_addr: addr.to_string(),
-                auth: Some(("admin".into(), "secret".into())),
+                auth: Some(("admin".into(), " sec ret ".into())),
             },
             engine,
             Arc::clone(&stop),
@@ -404,49 +678,108 @@ mod tests {
         .unwrap();
 
         let mut conn = TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(conn.try_clone().unwrap());
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         assert!(line.starts_with("220 "));
 
-        // Unauthenticated query must be rejected.
-        conn.write_all(b"EVERYTHING QUERY\r\n").unwrap();
-        line.clear();
-        reader.read_line(&mut line).unwrap();
-        assert!(line.starts_with("530 "));
-
-        // Authenticate and run ETP query.
+        // Login with whitespace-padded password succeeds.
         conn.write_all(b"USER admin\r\n").unwrap();
         line.clear();
         reader.read_line(&mut line).unwrap();
         assert!(line.starts_with("331 "));
 
-        conn.write_all(b"PASS secret\r\n").unwrap();
+        conn.write_all(b"PASS  sec ret \r\n").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("230 "), "password whitespace lost: {line}");
+
+        // Re-issuing USER MUST reset authed=false!
+        conn.write_all(b"USER bogus\r\n").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("331 "));
+
+        conn.write_all(b"EVERYTHING QUERY\r\n").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("530 "), "USER did not reset authed: {line}");
+
+        // Re-login properly.
+        conn.write_all(b"USER admin\r\n").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        conn.write_all(b"PASS  sec ret \r\n").unwrap();
         line.clear();
         reader.read_line(&mut line).unwrap();
         assert!(line.starts_with("230 "));
 
-        conn.write_all(b"EVERYTHING SEARCH report\r\n").unwrap();
+        // SIZE & MDTM on indexed public file succeed with 14-digit YYYYMMDDHHMMSS.
+        conn.write_all(format!("SIZE {}\r\n", pub_file.display()).as_bytes())
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "213 9");
+
+        conn.write_all(format!("MDTM {}\r\n", pub_file.display()).as_bytes())
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let mdtm_val = line.trim().strip_prefix("213 ").expect("213 prefix");
+        assert_eq!(mdtm_val.len(), 14);
+        assert!(mdtm_val.chars().all(|c| c.is_ascii_digit()));
+
+        // SIZE on excluded file and UNC path must fail with 550.
+        conn.write_all(format!("SIZE {}\r\n", sec_file.display()).as_bytes())
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("550 "), "excluded file exposed: {line}");
+
+        conn.write_all(b"SIZE \\\\attacker\\share\\x\r\n").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("550 "), "UNC path allowed: {line}");
+
+        // Query returning CRLF-containing filename must NOT emit a premature "200 End" line.
+        conn.write_all(b"EVERYTHING SEARCH evil\r\n").unwrap();
         line.clear();
         reader.read_line(&mut line).unwrap();
         assert!(line.starts_with("200 "));
 
         conn.write_all(b"EVERYTHING QUERY\r\n").unwrap();
-        let mut body = String::new();
+        let mut lines = Vec::new();
         loop {
             line.clear();
-            reader.read_line(&mut line).unwrap();
-            body.push_str(&line);
-            if line.starts_with("200 End") {
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            let t = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+            let done = t == "200 End";
+            lines.push(t);
+            if done {
                 break;
             }
         }
-        assert!(body.contains("TOTALRESULTS 1"));
-        assert!(body.contains("FILE report.pdf"));
-        assert!(body.contains("SIZE 9876"));
+        assert!(lines.iter().any(|l| l.starts_with(" FILE evil")));
+        assert!(lines.iter().any(|l| l == " SIZE 42"), "premature 200 End injection occurred: {lines:?}");
 
         conn.write_all(b"QUIT\r\n").unwrap();
+
+        // Separate connection: oversized pre-auth line must be rejected with 500 without OOM.
+        let mut conn2 = TcpStream::connect(addr).unwrap();
+        conn2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r2 = BufReader::new(conn2.try_clone().unwrap());
+        line.clear();
+        r2.read_line(&mut line).unwrap();
+        let huge = format!("USER {}\r\n", "A".repeat(MAX_ETP_LINE_BYTES + 256));
+        conn2.write_all(huge.as_bytes()).unwrap();
+        line.clear();
+        r2.read_line(&mut line).unwrap();
+        assert!(line.starts_with("500 "), "expected 500 Line too long, got: {line}");
+
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

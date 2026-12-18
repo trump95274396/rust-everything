@@ -1,9 +1,11 @@
 use crate::error::{NtfsError, Result};
 use crate::mft::{
     ATTR_DATA, DataRun, FileRef, MFT_RECORD_MFT, MftAssembleOptions, MftEntry, ParseRecordOptions,
-    ParsedMftRecord, assemble_mft_entries, parse_mft_record_in_place,
+    ParsedMftRecord, assemble_mft_entries, assemble_single_file_entries, parse_attribute_list,
+    parse_mft_record_in_place,
 };
 use crate::usn::{UsnRecord, parse_usn_buffer, reason};
+use rayon::prelude::*;
 use std::time::Instant;
 
 /// Persistent identity metadata for an NTFS volume.
@@ -94,10 +96,183 @@ pub fn normalize_drive_letter(input: &str) -> Result<(String, String, String)> {
     ))
 }
 
+/// Validates core NTFS volume geometry fields before performing division or byte-offset math.
+pub(crate) fn validate_volume_geometry(vol: &NtfsVolumeData) -> Result<(usize, u64, usize)> {
+    let record_size = vol.bytes_per_file_record_segment as usize;
+    if record_size < 48 {
+        return Err(NtfsError::InvalidMftRecord(
+            "bytes_per_file_record_segment is smaller than 48",
+        ));
+    }
+    let cluster_size = vol.bytes_per_cluster as u64;
+    if cluster_size == 0 {
+        return Err(NtfsError::InvalidDataRuns("bytes_per_cluster is zero"));
+    }
+    if vol.bytes_per_sector == 0 {
+        return Err(NtfsError::InvalidDataRuns("bytes_per_sector is zero"));
+    }
+    let sector_size = (vol.bytes_per_sector as usize).max(512);
+    Ok((record_size, cluster_size, sector_size))
+}
+
+/// Validates a non-sparse data run's LCN/length against volume cluster bounds and `i64::MAX` seek limits.
+/// Returns `(disk_base_byte_offset, run_total_bytes)`.
+pub(crate) fn validate_run_disk_range(
+    lcn: u64,
+    cluster_count: u64,
+    cluster_size: u64,
+    total_clusters: u64,
+) -> Result<(u64, u64)> {
+    if total_clusters > 0 {
+        let end_lcn = lcn
+            .checked_add(cluster_count)
+            .ok_or(NtfsError::InvalidDataRuns("LCN + cluster_count overflow"))?;
+        if lcn >= total_clusters || end_lcn > total_clusters {
+            return Err(NtfsError::InvalidDataRuns(
+                "data run exceeds volume total_clusters",
+            ));
+        }
+    }
+    let disk_base = lcn
+        .checked_mul(cluster_size)
+        .ok_or(NtfsError::InvalidDataRuns("LCN byte offset overflow"))?;
+    let run_bytes = cluster_count
+        .checked_mul(cluster_size)
+        .ok_or(NtfsError::InvalidDataRuns("run byte size overflow"))?;
+    let disk_end = disk_base
+        .checked_add(run_bytes)
+        .ok_or(NtfsError::InvalidDataRuns("run disk end offset overflow"))?;
+    if disk_end > i64::MAX as u64 {
+        return Err(NtfsError::InvalidDataRuns(
+            "disk offset exceeds i64::MAX",
+        ));
+    }
+    Ok((disk_base, run_bytes))
+}
+
+/// Stateful `$MFT` byte-stream splitter that keeps record boundaries aligned across arbitrary
+/// chunk sizes, straddling runs (`cluster_size < record_size`), sparse runs, and short-read EOFs.
+pub(crate) struct MftStreamParser {
+    record_size: usize,
+    carry: Vec<u8>,
+    carry_start_byte: u64,
+}
+
+impl MftStreamParser {
+    pub(crate) fn new(record_size: usize) -> Self {
+        Self {
+            record_size,
+            carry: Vec::new(),
+            carry_start_byte: 0,
+        }
+    }
+
+    pub(crate) fn reset_carry(&mut self) {
+        self.carry.clear();
+        self.carry_start_byte = 0;
+    }
+
+    /// Feeds a contiguous chunk starting at `base_byte_offset` in the logical `$MFT` stream.
+    pub(crate) fn feed_chunk(
+        &mut self,
+        base_byte_offset: u64,
+        slice: &mut [u8],
+        parsed_records: &mut Vec<ParsedMftRecord>,
+        stats: &mut MftScanStats,
+    ) {
+        let rec_sz = self.record_size;
+        let rec_sz_u64 = rec_sz as u64;
+
+        // If a discontinuity happened (e.g. sparse run or short read), drop stale carry.
+        if !self.carry.is_empty()
+            && self.carry_start_byte.checked_add(self.carry.len() as u64) != Some(base_byte_offset)
+        {
+            self.reset_carry();
+        }
+
+        let parse_start = if !self.carry.is_empty() {
+            let need = rec_sz - self.carry.len();
+            let take = need.min(slice.len());
+            self.carry.extend_from_slice(&slice[..take]);
+            if self.carry.len() == rec_sz {
+                let rec_idx = self.carry_start_byte / rec_sz_u64;
+                stats.total_records_visited += 1;
+                match parse_mft_record_in_place(
+                    &mut self.carry,
+                    rec_idx,
+                    ParseRecordOptions::default(),
+                ) {
+                    Ok(Some(rec)) => {
+                        stats.in_use_records += 1;
+                        parsed_records.push(rec);
+                    }
+                    Ok(None) => {}
+                    Err(_) => stats.fixup_errors += 1,
+                }
+                self.reset_carry();
+            }
+            take
+        } else {
+            // Re-align to the next `record_size` boundary if a sparse gap left us mid-record.
+            let misalign = (base_byte_offset % rec_sz_u64) as usize;
+            if misalign != 0 {
+                (rec_sz - misalign).min(slice.len())
+            } else {
+                0
+            }
+        };
+
+        let body = &mut slice[parse_start..];
+        let body_start_offset = base_byte_offset + parse_start as u64;
+        let full_records = body.len() / rec_sz;
+        let full_bytes = full_records * rec_sz;
+        let first_rec_idx = body_start_offset / rec_sz_u64;
+
+        if full_records > 0 {
+            let (chunk_parsed, chunk_fixup_errs): (Vec<ParsedMftRecord>, u64) = body[..full_bytes]
+                .par_chunks_mut(rec_sz)
+                .enumerate()
+                .fold(
+                    || (Vec::new(), 0u64),
+                    |(mut acc, mut errs), (i, rec_buf)| {
+                        let rec_idx = first_rec_idx + i as u64;
+                        match parse_mft_record_in_place(
+                            rec_buf,
+                            rec_idx,
+                            ParseRecordOptions::default(),
+                        ) {
+                            Ok(Some(rec)) => acc.push(rec),
+                            Ok(None) => {}
+                            Err(_) => errs += 1,
+                        }
+                        (acc, errs)
+                    },
+                )
+                .reduce(
+                    || (Vec::new(), 0u64),
+                    |(mut a, e1), (mut b, e2)| {
+                        a.append(&mut b);
+                        (a, e1 + e2)
+                    },
+                );
+
+            stats.total_records_visited += full_records as u64;
+            stats.in_use_records += chunk_parsed.len() as u64;
+            stats.fixup_errors += chunk_fixup_errs;
+            parsed_records.extend(chunk_parsed);
+        }
+
+        if full_bytes < body.len() {
+            self.carry_start_byte = body_start_offset + full_bytes as u64;
+            self.carry.clear();
+            self.carry.extend_from_slice(&body[full_bytes..]);
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
-    use rayon::prelude::*;
     use std::ffi::c_void;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,6 +302,8 @@ mod win_impl {
 
     /// Read chunk size for sequential `$MFT` extent reads (4 MiB).
     const MFT_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    /// Maximum byte size allowed for a non-resident `$ATTRIBUTE_LIST` stream (64 MiB safety cap).
+    const MAX_ATTR_LIST_BYTES: usize = 64 * 1024 * 1024;
     /// Buffer size for `FSCTL_READ_USN_JOURNAL` and `FSCTL_ENUM_USN_DATA`.
     const USN_IO_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -182,6 +359,12 @@ mod win_impl {
 
         fn event_handle(&self) -> HANDLE {
             self.event.raw()
+        }
+
+        /// Returns the raw Win32 manual-reset event handle signaled when `cancel()` is called.
+        /// Valid for the lifetime of this `UsnCancelHandle` (and its clones).
+        pub fn raw_event_handle(&self) -> *mut c_void {
+            self.event.raw().0
         }
     }
 
@@ -422,11 +605,20 @@ mod win_impl {
             record_size: usize,
             options: ParseRecordOptions,
         ) -> Result<Option<ParsedMftRecord>> {
+            if record_size < 48 {
+                return Err(NtfsError::InvalidMftRecord(
+                    "record_size smaller than 48 bytes",
+                ));
+            }
             let input = NTFS_FILE_RECORD_INPUT_BUFFER {
                 FileReferenceNumber: record_index as i64,
             };
             let header_size = 12usize; // FileReferenceNumber (8) + FileRecordLength (4)
-            let mut out_buf = vec![0u8; header_size + record_size + 64];
+            let buf_len = header_size
+                .checked_add(record_size)
+                .and_then(|n| n.checked_add(64))
+                .ok_or(NtfsError::InvalidMftRecord("record_size overflow"))?;
+            let mut out_buf = vec![0u8; buf_len];
             let mut returned: u32 = 0;
 
             // SAFETY: Input/output buffers are valid and properly sized for `FSCTL_GET_NTFS_FILE_RECORD`.
@@ -446,7 +638,8 @@ mod win_impl {
                 map_win_err("FSCTL_GET_NTFS_FILE_RECORD", e, &self.identity.mount_point)
             })?;
 
-            if (returned as usize) < size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>() {
+            let returned_len = returned as usize;
+            if returned_len < size_of::<NTFS_FILE_RECORD_OUTPUT_BUFFER>() {
                 return Ok(None);
             }
 
@@ -457,11 +650,14 @@ mod win_impl {
                 return Ok(None);
             }
             let rec_len = u32::from_le_bytes(out_buf[8..12].try_into().unwrap()) as usize;
-            if 12 + rec_len > out_buf.len() || rec_len < 48 {
+            let Some(rec_end) = header_size.checked_add(rec_len) else {
+                return Ok(None);
+            };
+            if rec_len < 48 || rec_end > returned_len || rec_end > out_buf.len() {
                 return Ok(None);
             }
 
-            parse_mft_record_in_place(&mut out_buf[12..12 + rec_len], actual_idx, options)
+            parse_mft_record_in_place(&mut out_buf[header_size..rec_end], actual_idx, options)
         }
 
         /// Reads a single file's full authoritative `MftEntry` set (including hard links and extension records)
@@ -483,8 +679,19 @@ mod win_impl {
                 return Ok(Vec::new());
             };
 
-            let mut ext_indices: Vec<u64> = base
-                .attr_list
+            let mut attr_entries = base.attr_list.clone();
+            if !base.attr_list_runs.is_empty() && base.attr_list_size > 0 {
+                let vol = self.volume_data()?;
+                let raw_list = self.read_non_resident_runs(
+                    &vol,
+                    &base.attr_list_runs,
+                    base.attr_list_size,
+                    MAX_ATTR_LIST_BYTES,
+                )?;
+                attr_entries.extend(parse_attribute_list(&raw_list));
+            }
+
+            let mut ext_indices: Vec<u64> = attr_entries
                 .iter()
                 .map(|e| e.mft_ref.record_index())
                 .filter(|&idx| idx != record_index)
@@ -501,11 +708,16 @@ mod win_impl {
                 }
             }
 
-            Ok(assemble_mft_entries(all, assemble_options))
+            Ok(assemble_single_file_entries(all, assemble_options))
         }
 
         /// Reads raw sector-aligned bytes from the volume at `byte_offset`.
         fn read_exact_at(&self, byte_offset: u64, buf: &mut [u8]) -> Result<usize> {
+            if byte_offset > i64::MAX as u64 {
+                return Err(NtfsError::InvalidDataRuns(
+                    "disk byte offset exceeds i64::MAX",
+                ));
+            }
             // SAFETY: `SetFilePointerEx` moves volume read cursor to sector-aligned byte offset.
             unsafe { SetFilePointerEx(self.handle.raw(), byte_offset as i64, None, FILE_BEGIN) }
                 .map_err(|e| map_win_err("SetFilePointerEx", e, &self.identity.mount_point))?;
@@ -532,14 +744,75 @@ mod win_impl {
             Ok(total_read)
         }
 
+        /// Reads a non-resident attribute's full payload (up to `real_size`) from its Data Runs.
+        fn read_non_resident_runs(
+            &self,
+            vol: &NtfsVolumeData,
+            runs: &[DataRun],
+            real_size: u64,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>> {
+            let (_, cluster_size, sector_size) = validate_volume_geometry(vol)?;
+            if real_size > max_bytes as u64 {
+                return Err(NtfsError::InvalidDataRuns(
+                    "non-resident attribute exceeds safety limit",
+                ));
+            }
+            let target_len = real_size as usize;
+            let mut out = Vec::with_capacity(target_len);
+            let mut scratch = Vec::new();
+
+            for run in runs {
+                if out.len() >= target_len {
+                    break;
+                }
+                let remaining = target_len - out.len();
+                let run_bytes_total = run
+                    .cluster_count
+                    .checked_mul(cluster_size)
+                    .ok_or(NtfsError::InvalidDataRuns("run byte size overflow"))?;
+                let take = (run_bytes_total.min(remaining as u64)) as usize;
+                let Some(lcn) = run.lcn else {
+                    out.resize(out.len() + take, 0);
+                    continue;
+                };
+
+                let (disk_base, _) =
+                    validate_run_disk_range(lcn, run.cluster_count, cluster_size, vol.total_clusters)?;
+                let mut run_off = 0usize;
+                while run_off < take {
+                    let want = (take - run_off).min(MFT_READ_CHUNK_BYTES);
+                    let aligned = want.div_ceil(sector_size) * sector_size;
+                    if scratch.len() < aligned {
+                        scratch.resize(aligned, 0);
+                    }
+                    let disk_off = disk_base
+                        .checked_add(run_off as u64)
+                        .ok_or(NtfsError::InvalidDataRuns("run disk offset overflow"))?;
+                    let got = self.read_exact_at(disk_off, &mut scratch[..aligned])?;
+                    if got == 0 {
+                        break;
+                    }
+                    let valid = got.min(want);
+                    out.extend_from_slice(&scratch[..valid]);
+                    run_off += valid;
+                    if got < aligned {
+                        break;
+                    }
+                }
+            }
+            out.truncate(target_len);
+            Ok(out)
+        }
+
         /// Extracts the complete ordered list of `$MFT` Data Runs from Record 0 (and any `$ATTRIBUTE_LIST` extensions).
         fn read_mft_data_runs(&self, vol: &NtfsVolumeData) -> Result<Vec<DataRun>> {
-            let record_size = vol.bytes_per_file_record_segment as usize;
-            let sector_size = (vol.bytes_per_sector as usize).max(512);
+            let (record_size, cluster_size, sector_size) = validate_volume_geometry(vol)?;
             let read_len = record_size.div_ceil(sector_size) * sector_size;
             let mut rec0_buf = vec![0u8; read_len];
 
-            let rec0_offset = vol.mft_start_lcn * (vol.bytes_per_cluster as u64);
+            let (rec0_offset, _) =
+                validate_run_disk_range(vol.mft_start_lcn, 1, cluster_size, vol.total_clusters)?;
             let got = self.read_exact_at(rec0_offset, &mut rec0_buf)?;
             if got < record_size {
                 return Err(NtfsError::InvalidMftRecord("short read on MFT Record 0"));
@@ -556,13 +829,26 @@ mod win_impl {
             .ok_or(NtfsError::InvalidMftRecord("MFT Record 0 is not in-use"))?;
 
             let mut run_segments: Vec<(u64, Vec<DataRun>)> = Vec::new();
-            if !rec0.unnamed_data_runs.is_empty() {
-                run_segments.push((rec0.unnamed_data_lowest_vcn, rec0.unnamed_data_runs));
+            for (vcn, runs) in &rec0.unnamed_data_extents {
+                if !runs.is_empty() {
+                    run_segments.push((*vcn, runs.clone()));
+                }
             }
 
-            // If `$MFT` is severely fragmented, its `$DATA` extents may spill into extension records listed in `$ATTRIBUTE_LIST`.
-            let mut ext_records: Vec<u64> = rec0
-                .attr_list
+            // If `$MFT` is severely fragmented, its `$DATA` extents may spill into extension records listed in `$ATTRIBUTE_LIST`
+            // (which may itself be resident or non-resident).
+            let mut attr_entries = rec0.attr_list.clone();
+            if !rec0.attr_list_runs.is_empty() && rec0.attr_list_size > 0 {
+                let raw_list = self.read_non_resident_runs(
+                    vol,
+                    &rec0.attr_list_runs,
+                    rec0.attr_list_size,
+                    MAX_ATTR_LIST_BYTES,
+                )?;
+                attr_entries.extend(parse_attribute_list(&raw_list));
+            }
+
+            let mut ext_records: Vec<u64> = attr_entries
                 .iter()
                 .filter(|e| {
                     e.attr_type == ATTR_DATA
@@ -582,9 +868,12 @@ mod win_impl {
                         capture_data_runs: true,
                         capture_attr_list: false,
                     },
-                )? && !ext.unnamed_data_runs.is_empty()
-                {
-                    run_segments.push((ext.unnamed_data_lowest_vcn, ext.unnamed_data_runs));
+                )? {
+                    for (vcn, runs) in ext.unnamed_data_extents {
+                        if !runs.is_empty() {
+                            run_segments.push((vcn, runs));
+                        }
+                    }
                 }
             }
 
@@ -596,9 +885,7 @@ mod win_impl {
 
             if runs.is_empty() {
                 // Fallback if Record 0 had an unusual layout: assume single contiguous run from MftStartLcn.
-                let clusters = vol
-                    .mft_valid_data_length
-                    .div_ceil(vol.bytes_per_cluster as u64);
+                let clusters = vol.mft_valid_data_length.div_ceil(cluster_size);
                 return Ok(vec![DataRun {
                     lcn: Some(vol.mft_start_lcn),
                     cluster_count: clusters,
@@ -621,16 +908,14 @@ mod win_impl {
 
             // 2. Read NTFS volume geometry and Record 0 `$MFT` Data Runs.
             let vol = self.volume_data()?;
-            let record_size = vol.bytes_per_file_record_segment as usize;
-            let cluster_size = vol.bytes_per_cluster as u64;
-            let sector_size = (vol.bytes_per_sector as usize).max(512);
+            let (record_size, cluster_size, sector_size) = validate_volume_geometry(&vol)?;
             let runs = self.read_mft_data_runs(&vol)?;
 
             let chunk_aligned = ((MFT_READ_CHUNK_BYTES / record_size).max(1) * record_size)
                 .div_ceil(sector_size)
                 * sector_size;
             let mut io_buf = vec![0u8; chunk_aligned];
-            let mut carry: Vec<u8> = Vec::new();
+            let mut stream = MftStreamParser::new(record_size);
 
             let mut stats = MftScanStats {
                 mft_extents: runs.len(),
@@ -647,15 +932,25 @@ mod win_impl {
                 if mft_byte_pos >= valid_len {
                     break;
                 }
-                let run_bytes_total = run.cluster_count.saturating_mul(cluster_size);
+                let run_bytes_total = run
+                    .cluster_count
+                    .checked_mul(cluster_size)
+                    .ok_or(NtfsError::InvalidDataRuns("run byte size overflow"))?;
                 let run_bytes_to_process = run_bytes_total.min(valid_len - mft_byte_pos);
 
                 let Some(lcn) = run.lcn else {
-                    // Sparse run inside `$MFT`: skip without disk I/O.
-                    carry.clear();
+                    // Sparse run inside `$MFT`: skip without disk I/O and drop any partial carry.
+                    stream.reset_carry();
                     mft_byte_pos += run_bytes_to_process;
                     continue;
                 };
+
+                let (disk_base, _) = validate_run_disk_range(
+                    lcn,
+                    run.cluster_count,
+                    cluster_size,
+                    vol.total_clusters,
+                )?;
 
                 let mut run_offset: u64 = 0;
                 while run_offset < run_bytes_to_process {
@@ -665,91 +960,32 @@ mod win_impl {
                     let aligned_to_read = raw_to_read.div_ceil(sector_size) * sector_size;
                     let aligned_to_read = aligned_to_read.min(io_buf.len());
 
-                    let disk_offset = lcn * cluster_size + run_offset;
+                    let disk_offset = disk_base
+                        .checked_add(run_offset)
+                        .ok_or(NtfsError::InvalidDataRuns("disk offset overflow"))?;
                     let got = self.read_exact_at(disk_offset, &mut io_buf[..aligned_to_read])?;
                     if got == 0 {
+                        stream.reset_carry();
                         break;
                     }
                     let valid_in_buf = got.min(raw_to_read);
                     stats.mft_bytes_read += valid_in_buf as u64;
 
-                    let slice = &mut io_buf[..valid_in_buf];
                     let base_byte_offset = mft_byte_pos + run_offset;
-
-                    // Handle rare case where a record straddles two runs (`cluster_size < record_size`).
-                    let parse_start = if !carry.is_empty() {
-                        let need = record_size - carry.len();
-                        let take = need.min(slice.len());
-                        carry.extend_from_slice(&slice[..take]);
-                        if carry.len() == record_size {
-                            let rec_idx = (base_byte_offset - (record_size - take) as u64)
-                                / (record_size as u64);
-                            stats.total_records_visited += 1;
-                            match parse_mft_record_in_place(
-                                &mut carry,
-                                rec_idx,
-                                ParseRecordOptions::default(),
-                            ) {
-                                Ok(Some(rec)) => {
-                                    stats.in_use_records += 1;
-                                    parsed_records.push(rec);
-                                }
-                                Ok(None) => {}
-                                Err(_) => stats.fixup_errors += 1,
-                            }
-                            carry.clear();
-                        }
-                        take
-                    } else {
-                        0
-                    };
-
-                    let body = &mut slice[parse_start..];
-                    let full_records = body.len() / record_size;
-                    let full_bytes = full_records * record_size;
-                    let first_rec_idx =
-                        (base_byte_offset + parse_start as u64) / (record_size as u64);
-
-                    if full_records > 0 {
-                        let (chunk_parsed, chunk_fixup_errs): (Vec<ParsedMftRecord>, u64) = body
-                            [..full_bytes]
-                            .par_chunks_mut(record_size)
-                            .enumerate()
-                            .fold(
-                                || (Vec::new(), 0u64),
-                                |(mut acc, mut errs), (i, rec_buf)| {
-                                    let rec_idx = first_rec_idx + i as u64;
-                                    match parse_mft_record_in_place(
-                                        rec_buf,
-                                        rec_idx,
-                                        ParseRecordOptions::default(),
-                                    ) {
-                                        Ok(Some(rec)) => acc.push(rec),
-                                        Ok(None) => {}
-                                        Err(_) => errs += 1,
-                                    }
-                                    (acc, errs)
-                                },
-                            )
-                            .reduce(
-                                || (Vec::new(), 0u64),
-                                |(mut a, e1), (mut b, e2)| {
-                                    a.append(&mut b);
-                                    (a, e1 + e2)
-                                },
-                            );
-
-                        stats.total_records_visited += full_records as u64;
-                        stats.in_use_records += chunk_parsed.len() as u64;
-                        stats.fixup_errors += chunk_fixup_errs;
-                        parsed_records.extend(chunk_parsed);
-                    }
-
-                    if full_bytes < body.len() {
-                        carry.extend_from_slice(&body[full_bytes..]);
-                    }
+                    stream.feed_chunk(
+                        base_byte_offset,
+                        &mut io_buf[..valid_in_buf],
+                        &mut parsed_records,
+                        &mut stats,
+                    );
 
                     run_offset += valid_in_buf as u64;
+                    if got < aligned_to_read {
+                        // Underlying volume reached short-read EOF; avoid issuing an unaligned
+                        // subsequent raw volume read or leaking partial carry across runs.
+                        stream.reset_carry();
+                        break;
+                    }
                 }
 
                 mft_byte_pos += run_bytes_to_process;
@@ -1075,5 +1311,74 @@ mod tests {
             ("E:".into(), r"\\.\E:".into(), r"E:\".into())
         );
         assert!(normalize_drive_letter("12:").is_err());
+    }
+
+    #[test]
+    fn test_validate_geometry_and_run_bounds() {
+        let good = NtfsVolumeData {
+            bytes_per_sector: 512,
+            bytes_per_cluster: 4096,
+            bytes_per_file_record_segment: 1024,
+            mft_start_lcn: 10,
+            mft_valid_data_length: 4096,
+            total_clusters: 1000,
+        };
+        assert_eq!(validate_volume_geometry(&good).unwrap(), (1024, 4096, 512));
+
+        let mut bad_rec = good;
+        bad_rec.bytes_per_file_record_segment = 0;
+        assert!(validate_volume_geometry(&bad_rec).is_err());
+
+        let mut bad_cluster = good;
+        bad_cluster.bytes_per_cluster = 0;
+        assert!(validate_volume_geometry(&bad_cluster).is_err());
+
+        let mut bad_sector = good;
+        bad_sector.bytes_per_sector = 0;
+        assert!(validate_volume_geometry(&bad_sector).is_err());
+
+        assert!(validate_run_disk_range(10, 5, 4096, 1000).is_ok());
+        assert!(validate_run_disk_range(1000, 1, 4096, 1000).is_err());
+        assert!(validate_run_disk_range(995, 10, 4096, 1000).is_err());
+        assert!(validate_run_disk_range(u64::MAX / 4096, 1, 4096, 0).is_err());
+    }
+
+    #[test]
+    fn test_mft_stream_parser_straddle_and_sparse_realignment() {
+        use crate::mft::{
+            MFT_FLAG_IN_USE, MFT_RECORD_ROOT, NAMESPACE_WIN32, test_helpers::MftRecordBuilder,
+        };
+
+        let root = FileRef::new(MFT_RECORD_ROOT, 5);
+        let rec0 = MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE)
+            .add_file_name(root, NAMESPACE_WIN32, "rec0.txt", 10, 0)
+            .build(0xAA01);
+        let rec2 = MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE)
+            .add_file_name(root, NAMESPACE_WIN32, "rec2.txt", 20, 0)
+            .build(0xAA02);
+
+        let mut stream = MftStreamParser::new(1024);
+        let mut parsed = Vec::new();
+        let mut stats = MftScanStats::default();
+
+        // Feed rec0 split across two 512-byte chunks (simulating cluster_size = 512 < record_size = 1024).
+        let mut first_half = rec0[..512].to_vec();
+        let mut second_half = rec0[512..].to_vec();
+        stream.feed_chunk(0, &mut first_half, &mut parsed, &mut stats);
+        assert_eq!(parsed.len(), 0);
+        stream.feed_chunk(512, &mut second_half, &mut parsed, &mut stats);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].record_index, 0);
+
+        // Simulate a 512-byte sparse run at byte offset 1024..1536 (leaves stream mid-record at 1536).
+        stream.reset_carry();
+        // Next run starts at byte 1536: 512 bytes of junk for the tail of record 1 + full record 2 at byte 2048.
+        let mut after_sparse = vec![0xCCu8; 512];
+        after_sparse.extend_from_slice(&rec2);
+        stream.feed_chunk(1536, &mut after_sparse, &mut parsed, &mut stats);
+
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].record_index, 2);
+        assert_eq!(parsed[1].file_names[0].name, "rec2.txt");
     }
 }

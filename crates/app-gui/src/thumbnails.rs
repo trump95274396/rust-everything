@@ -3,7 +3,7 @@
 
 use crate::backend::{ActiveResults, GuiBackend, post_ui};
 use crate::shell::{IconCache, to_wide_null};
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, draw_text_safe};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use std::sync::mpsc::{self, Sender};
 use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    FillRect, GetObjectW, HBITMAP, HDC, HFONT, PS_SOLID, RoundRect, SRCCOPY, STRETCH_BLT_MODE,
+    DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_WORDBREAK, DeleteDC, DeleteObject, FillRect,
+    GetObjectW, HBITMAP, HDC, HFONT, PS_SOLID, RoundRect, SRCCOPY, STRETCH_BLT_MODE,
     STRETCH_HALFTONE, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
     TRANSPARENT,
 };
@@ -32,15 +32,47 @@ struct ThumbKey {
     size: i32,
 }
 
-#[derive(Clone, Copy)]
-pub struct CachedBitmap {
-    pub hbmp: usize, // raw HBITMAP pointer stored as usize for Send
+/// Reference-counted RAII wrapper around a Win32 GDI `HBITMAP`.
+///
+/// Wrapping in `Arc<OwnedBitmap>` prevents cross-thread UAF and GDI leaks:
+/// even if the background LRU worker evicts a cache entry while the UI thread
+/// is painting it, `DeleteObject` only executes after the final `Arc` drops.
+pub struct OwnedBitmap {
+    hbmp: HBITMAP,
     pub w: i32,
     pub h: i32,
 }
 
+// SAFETY: Win32 GDI `HBITMAP` handles are process-global objects and may safely be
+// sent/shared across threads so long as the bitmap is never simultaneously selected
+// into two DCs (only the UI thread selects it briefly during paint, and `DeleteObject`
+// runs only after the last `Arc<OwnedBitmap>` reference is dropped).
+unsafe impl Send for OwnedBitmap {}
+unsafe impl Sync for OwnedBitmap {}
+
+impl OwnedBitmap {
+    pub fn new(hbmp: HBITMAP, w: i32, h: i32) -> Self {
+        Self { hbmp, w, h }
+    }
+
+    pub fn raw(&self) -> HBITMAP {
+        self.hbmp
+    }
+}
+
+impl Drop for OwnedBitmap {
+    fn drop(&mut self) {
+        if !self.hbmp.is_invalid() {
+            // SAFETY: Final owner of this GDI bitmap handle; not selected into any DC.
+            unsafe {
+                let _ = DeleteObject(self.hbmp.into());
+            }
+        }
+    }
+}
+
 struct ThumbCacheInner {
-    map: HashMap<ThumbKey, Option<CachedBitmap>>,
+    map: HashMap<ThumbKey, Option<Arc<OwnedBitmap>>>,
     order: VecDeque<ThumbKey>,
     pending: HashSet<ThumbKey>,
     max_entries: usize,
@@ -48,26 +80,25 @@ struct ThumbCacheInner {
 
 impl ThumbCacheInner {
     fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
-            map: HashMap::with_capacity(max_entries),
-            order: VecDeque::with_capacity(max_entries),
+            map: HashMap::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
             pending: HashSet::with_capacity(64),
-            max_entries,
+            max_entries: cap,
         }
     }
 
-    fn insert(&mut self, key: ThumbKey, val: Option<CachedBitmap>) {
+    fn insert(&mut self, key: ThumbKey, val: Option<Arc<OwnedBitmap>>) {
         self.pending.remove(&key);
-        if self.map.contains_key(&key) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            // Replace cleanly so any previous or duplicate `OwnedBitmap` drops and frees its `HBITMAP`.
+            *existing = val;
             return;
         }
         while self.order.len() >= self.max_entries {
-            if let Some(old_k) = self.order.pop_front()
-                && let Some(Some(bmp)) = self.map.remove(&old_k)
-            {
-                unsafe {
-                    let _ = DeleteObject(HBITMAP(bmp.hbmp as *mut _).into());
-                }
+            if let Some(old_k) = self.order.pop_front() {
+                self.map.remove(&old_k);
             }
         }
         self.order.push_back(key.clone());
@@ -75,13 +106,7 @@ impl ThumbCacheInner {
     }
 
     fn clear_all(&mut self) {
-        for (_, v) in self.map.drain() {
-            if let Some(bmp) = v {
-                unsafe {
-                    let _ = DeleteObject(HBITMAP(bmp.hbmp as *mut _).into());
-                }
-            }
-        }
+        self.map.clear();
         self.order.clear();
         self.pending.clear();
     }
@@ -111,40 +136,40 @@ impl ThumbCache {
         let cache_bg = Arc::clone(&inner);
         let hwnd_raw = notify_hwnd.0 as usize;
 
-        std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("gui-thumb-worker".into())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                }
+                // Only call `CoUninitialize` if `CoInitializeEx` succeeded (`S_OK` or `S_FALSE`).
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
                 while let Ok(job) = rx.recv() {
                     match job {
                         ThumbJob::Load(key) => {
-                            let bmp = fetch_shell_thumbnail(&key.path, key.size);
+                            let bmp = fetch_shell_thumbnail(&key.path, key.size).map(Arc::new);
                             cache_bg.lock().insert(key, bmp);
                             post_ui(hwnd_raw, WM_APP_THUMB_READY);
                         }
                         ThumbJob::Shutdown => break,
                     }
                 }
-                unsafe {
-                    CoUninitialize();
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
                 }
-            })
-            .expect("spawn thumb worker");
+            });
 
         Self { inner, tx }
     }
 
-    /// Returns cached bitmap immediately if ready; otherwise queues async extraction and returns `None`.
-    pub fn get_or_request(&self, path: &str, size: i32) -> Option<CachedBitmap> {
+    /// Returns a reference-counted cached bitmap immediately if ready; otherwise queues async extraction.
+    pub fn get_or_request(&self, path: &str, size: i32) -> Option<Arc<OwnedBitmap>> {
         let key = ThumbKey {
             path: path.to_string(),
             size,
         };
         let mut guard = self.inner.lock();
         if let Some(entry) = guard.map.get(&key) {
-            return *entry;
+            return entry.clone();
         }
         if guard.pending.len() < 128 && guard.pending.insert(key.clone()) {
             let _ = self.tx.send(ThumbJob::Load(key));
@@ -157,7 +182,7 @@ impl ThumbCache {
     }
 }
 
-fn fetch_shell_thumbnail(path: &str, size: i32) -> Option<CachedBitmap> {
+fn fetch_shell_thumbnail(path: &str, size: i32) -> Option<OwnedBitmap> {
     let wide = to_wide_null(path);
     unsafe {
         let factory: IShellItemImageFactory =
@@ -165,6 +190,9 @@ fn fetch_shell_thumbnail(path: &str, size: i32) -> Option<CachedBitmap> {
         let hbmp = factory
             .GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT)
             .ok()?;
+        if hbmp.is_invalid() {
+            return None;
+        }
         let mut bm = BITMAP::default();
         let got = GetObjectW(
             hbmp.into(),
@@ -175,16 +203,15 @@ fn fetch_shell_thumbnail(path: &str, size: i32) -> Option<CachedBitmap> {
             let _ = DeleteObject(hbmp.into());
             return None;
         }
-        Some(CachedBitmap {
-            hbmp: hbmp.0 as usize,
-            w: bm.bmWidth,
-            h: bm.bmHeight,
-        })
+        Some(OwnedBitmap::new(hbmp, bm.bmWidth, bm.bmHeight))
     }
 }
 
 /// Draws a bitmap centered inside `target_rc` preserving its aspect ratio using high-quality halftone scaling.
-pub unsafe fn draw_bitmap_fit(hdc: HDC, bmp: CachedBitmap, target_rc: RECT) {
+pub unsafe fn draw_bitmap_fit(hdc: HDC, bmp: &OwnedBitmap, target_rc: RECT) {
+    if bmp.raw().is_invalid() || bmp.w <= 0 || bmp.h <= 0 {
+        return;
+    }
     let avail_w = (target_rc.right - target_rc.left).max(1);
     let avail_h = (target_rc.bottom - target_rc.top).max(1);
     let scale_x = avail_w as f64 / bmp.w as f64;
@@ -197,7 +224,10 @@ pub unsafe fn draw_bitmap_fit(hdc: HDC, bmp: CachedBitmap, target_rc: RECT) {
 
     unsafe {
         let src_dc = CreateCompatibleDC(Some(hdc));
-        let old = SelectObject(src_dc, HBITMAP(bmp.hbmp as *mut _).into());
+        if src_dc.is_invalid() {
+            return;
+        }
+        let old = SelectObject(src_dc, bmp.raw().into());
         let prev_mode = SetStretchBltMode(hdc, STRETCH_HALFTONE);
         let _ = StretchBlt(
             hdc,
@@ -220,8 +250,9 @@ pub unsafe fn draw_bitmap_fit(hdc: HDC, bmp: CachedBitmap, target_rc: RECT) {
 
 /// Virtual thumbnail grid geometry & painting state rendered cleanly inside main window area.
 pub struct ThumbGridState {
-    pub scroll_y: i32,
+    pub scroll_y: i64,
     pub selected_idx: Option<usize>,
+    pub wheel_accum_x120: i64,
     pub cell_w: i32,
     pub cell_h: i32,
     pub pad: i32,
@@ -232,6 +263,7 @@ impl Default for ThumbGridState {
         Self {
             scroll_y: 0,
             selected_idx: None,
+            wheel_accum_x120: 0,
             cell_w: 136,
             cell_h: 146,
             pad: 12,
@@ -240,46 +272,110 @@ impl Default for ThumbGridState {
 }
 
 impl ThumbGridState {
-    pub fn cols_for_width(&self, area_w: i32, dpi: u32) -> usize {
-        let cw = (self.cell_w * dpi as i32) / 96;
-        let pad = (self.pad * dpi as i32) / 96;
-        ((area_w - pad).max(cw) / (cw + pad)).max(1) as usize
+    #[inline]
+    fn metrics(&self, dpi: u32) -> (i64, i64, i64, i64, i64) {
+        let dpi = dpi.max(96) as i64;
+        let cw = ((self.cell_w as i64) * dpi / 96).max(1);
+        let ch = ((self.cell_h as i64) * dpi / 96).max(1);
+        let pad = ((self.pad as i64) * dpi / 96).max(1);
+        let stride_x = (cw + pad).max(1);
+        let stride_y = (ch + pad).max(1);
+        (cw, ch, pad, stride_x, stride_y)
     }
 
-    pub fn max_scroll(&self, total: usize, area: RECT, dpi: u32) -> i32 {
+    pub fn cols_for_width(&self, area_w: i32, dpi: u32) -> usize {
+        let (cw, _, pad, stride_x, _) = self.metrics(dpi);
+        let w = (area_w as i64).max(cw + pad);
+        ((w - pad).max(cw) / stride_x).max(1) as usize
+    }
+
+    pub fn max_scroll(&self, total: usize, area: RECT, dpi: u32) -> i64 {
         let cols = self.cols_for_width(area.right - area.left, dpi);
-        let rows = total.div_ceil(cols);
-        let ch = (self.cell_h * dpi as i32) / 96;
-        let pad = (self.pad * dpi as i32) / 96;
-        let content_h = (rows as i32) * (ch + pad) + pad;
-        (content_h - (area.bottom - area.top)).max(0)
+        let rows = total.div_ceil(cols) as i64;
+        let (_, _, pad, _, stride_y) = self.metrics(dpi);
+        let content_h = rows.saturating_mul(stride_y).saturating_add(pad);
+        let view_h = (area.bottom - area.top).max(0) as i64;
+        (content_h - view_h).max(0)
+    }
+
+    /// Clamps `scroll_y` and `selected_idx` whenever the result set shrinks or window resizes.
+    pub fn clamp_state(&mut self, total: usize, area: RECT, dpi: u32) {
+        if total == 0 {
+            self.selected_idx = None;
+            self.scroll_y = 0;
+            self.wheel_accum_x120 = 0;
+            return;
+        }
+        if let Some(sel) = self.selected_idx
+            && sel >= total
+        {
+            self.selected_idx = None;
+        }
+        let max_s = self.max_scroll(total, area, dpi);
+        self.scroll_y = self.scroll_y.clamp(0, max_s);
+    }
+
+    /// Adjusts `scroll_y` so item `idx` is fully visible inside `area`.
+    pub fn ensure_visible(&mut self, idx: usize, total: usize, area: RECT, dpi: u32) {
+        if total == 0 || idx >= total {
+            return;
+        }
+        let cols = self.cols_for_width(area.right - area.left, dpi);
+        let (_, ch, pad, _, stride_y) = self.metrics(dpi);
+        let row = (idx / cols) as i64;
+        let item_top = pad.saturating_add(row.saturating_mul(stride_y));
+        let item_bottom = item_top.saturating_add(ch).saturating_add(pad);
+        let view_h = (area.bottom - area.top).max(1) as i64;
+
+        if item_top - pad < self.scroll_y {
+            self.scroll_y = (item_top - pad).max(0);
+        } else if item_bottom > self.scroll_y.saturating_add(view_h) {
+            self.scroll_y = (item_bottom - view_h).max(0);
+        }
+        let max_s = self.max_scroll(total, area, dpi);
+        self.scroll_y = self.scroll_y.clamp(0, max_s);
+    }
+
+    /// Smoothly scrolls using precision touchpad or notched mouse wheel deltas with remainder accumulation.
+    pub fn scroll_by_wheel(&mut self, delta: i32, total: usize, area: RECT, dpi: u32) {
+        let dpi = dpi.max(96);
+        let step = ((80 * dpi as i64) / 96).max(1);
+        let added = i64::from(delta).saturating_mul(step);
+        if (added > 0 && self.wheel_accum_x120 < 0) || (added < 0 && self.wheel_accum_x120 > 0) {
+            self.wheel_accum_x120 = 0;
+        }
+        self.wheel_accum_x120 = self.wheel_accum_x120.saturating_add(added);
+        let pixels = self.wheel_accum_x120 / 120;
+        self.wheel_accum_x120 %= 120;
+        if pixels != 0 {
+            let max_s = self.max_scroll(total, area, dpi);
+            self.scroll_y = self.scroll_y.saturating_sub(pixels).clamp(0, max_s);
+        }
     }
 
     pub fn hit_test(&self, total: usize, area: RECT, x: i32, y: i32, dpi: u32) -> Option<usize> {
         if x < area.left || x >= area.right || y < area.top || y >= area.bottom {
             return None;
         }
-        let cw = (self.cell_w * dpi as i32) / 96;
-        let ch = (self.cell_h * dpi as i32) / 96;
-        let pad = (self.pad * dpi as i32) / 96;
+        let (cw, ch, pad, stride_x, stride_y) = self.metrics(dpi);
         let cols = self.cols_for_width(area.right - area.left, dpi);
 
-        let rx = x - area.left - pad;
-        let ry = y - area.top + self.scroll_y - pad;
+        let rx = (x - area.left) as i64 - pad;
+        let ry = (y - area.top) as i64 + self.scroll_y - pad;
         if rx < 0 || ry < 0 {
             return None;
         }
-        let col = (rx / (cw + pad)) as usize;
-        let row = (ry / (ch + pad)) as usize;
+        let col = (rx / stride_x) as usize;
+        let row = (ry / stride_y) as usize;
         if col >= cols {
             return None;
         }
-        let in_x = rx % (cw + pad);
-        let in_y = ry % (ch + pad);
+        let in_x = rx % stride_x;
+        let in_y = ry % stride_y;
         if in_x > cw || in_y > ch {
             return None;
         }
-        let idx = row * cols + col;
+        let idx = row.checked_mul(cols)?.checked_add(col)?;
         if idx < total { Some(idx) } else { None }
     }
 
@@ -297,17 +393,25 @@ impl ThumbGridState {
         icons: &mut IconCache,
         sys_imagelist: HIMAGELIST,
     ) {
+        let dpi = dpi.max(96);
         let area_w = (area.right - area.left).max(1);
         let area_h = (area.bottom - area.top).max(1);
-        let cw = (self.cell_w * dpi as i32) / 96;
-        let ch = (self.cell_h * dpi as i32) / 96;
-        let pad = (self.pad * dpi as i32) / 96;
-        let thumb_sz = (84 * dpi as i32) / 96;
+        let (cw64, ch64, pad64, stride_x64, stride_y64) = self.metrics(dpi);
+        let cw = cw64 as i32;
+        let ch = ch64 as i32;
+        let thumb_sz = ((84 * dpi as i32) / 96).max(16);
         let cols = self.cols_for_width(area_w, dpi);
 
         unsafe {
             let mem = CreateCompatibleDC(Some(hdc));
+            if mem.is_invalid() {
+                return;
+            }
             let bmp = CreateCompatibleBitmap(hdc, area_w, area_h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem);
+                return;
+            }
             let old_bmp = SelectObject(mem, bmp.into());
 
             let full = RECT {
@@ -320,10 +424,13 @@ impl ThumbGridState {
             FillRect(mem, &full, bg_br);
             let _ = DeleteObject(bg_br.into());
 
-            let first_row = (self.scroll_y / (ch + pad)).max(0) as usize;
-            let visible_rows = ((area_h / (ch + pad)) + 2) as usize;
-            let start_idx = first_row * cols;
-            let end_idx = ((first_row + visible_rows) * cols).min(results.total_matches);
+            let first_row = (self.scroll_y / stride_y64).max(0) as usize;
+            let visible_rows = ((area_h as i64 / stride_y64) + 2).max(1) as usize;
+            let start_idx = first_row.saturating_mul(cols);
+            let end_idx = first_row
+                .saturating_add(visible_rows)
+                .saturating_mul(cols)
+                .min(results.total_matches);
 
             SetBkMode(mem, TRANSPARENT);
             let old_f = SelectObject(mem, font_small.into());
@@ -331,11 +438,16 @@ impl ThumbGridState {
             for idx in start_idx..end_idx {
                 let row_i = idx / cols;
                 let col_i = idx % cols;
-                let cx = pad + (col_i as i32) * (cw + pad);
-                let cy = pad + (row_i as i32) * (ch + pad) - self.scroll_y;
-                if cy + ch < 0 || cy > area_h {
+                let cx_i64 = pad64.saturating_add((col_i as i64).saturating_mul(stride_x64));
+                let cy_i64 = pad64
+                    .saturating_add((row_i as i64).saturating_mul(stride_y64))
+                    .saturating_sub(self.scroll_y);
+                if cy_i64 + ch64 < 0 || cy_i64 > area_h as i64 {
                     continue;
                 }
+                let cx = cx_i64 as i32;
+                let cy = cy_i64 as i32;
+
                 let Some(row) = backend.get_row(results, idx) else {
                     continue;
                 };
@@ -370,7 +482,7 @@ impl ThumbGridState {
                 };
 
                 if let Some(tbmp) = thumbs.get_or_request(&row.full_path, 96) {
-                    draw_bitmap_fit(mem, tbmp, img_rc);
+                    draw_bitmap_fit(mem, &tbmp, img_rc);
                 } else if !sys_imagelist.is_invalid() {
                     let icon_idx = icons.icon_for(&row.name, row.is_dir);
                     if icon_idx >= 0 {
@@ -387,10 +499,9 @@ impl ThumbGridState {
                     right: cx + cw - (6 * dpi as i32) / 96,
                     bottom: cy + ch - (6 * dpi as i32) / 96,
                 };
-                let mut nw: Vec<u16> = row.name.encode_utf16().collect();
-                let _ = DrawTextW(
+                let _ = draw_text_safe(
                     mem,
-                    &mut nw,
+                    &row.name,
                     &mut lbl_rc,
                     DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
@@ -412,5 +523,67 @@ impl ThumbGridState {
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(mem);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thumb_grid_large_index_no_overflow() {
+        let mut grid = ThumbGridState::default();
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        // 50 million items would overflow i32 in rows * (ch + pad)
+        let max_s = grid.max_scroll(50_000_000, area, 192);
+        assert!(max_s > i32::MAX as i64);
+
+        grid.scroll_y = max_s;
+        grid.clamp_state(10, area, 192);
+        assert_eq!(grid.scroll_y, grid.max_scroll(10, area, 192));
+
+        // Zero DPI guard (must not divide by zero)
+        assert!(grid.cols_for_width(800, 0) >= 1);
+    }
+
+    #[test]
+    fn test_thumb_grid_precision_touchpad_wheel() {
+        let mut grid = ThumbGridState::default();
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        // 15-unit precision touchpad deltas (<120) must scroll smoothly instead of truncating to 0
+        grid.scroll_by_wheel(-15, 200, area, 96);
+        assert_eq!(grid.scroll_y, 10);
+        grid.scroll_by_wheel(-15, 200, area, 96);
+        assert_eq!(grid.scroll_y, 20);
+        // Very small 1-unit deltas accumulate across events
+        let before = grid.scroll_y;
+        grid.scroll_by_wheel(-1, 200, area, 96);
+        grid.scroll_by_wheel(-1, 200, area, 96);
+        assert!(grid.scroll_y > before);
+    }
+
+    #[test]
+    fn test_thumb_grid_ensure_visible_scrolls() {
+        let mut grid = ThumbGridState::default();
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 500,
+            bottom: 300,
+        };
+        grid.ensure_visible(100, 500, area, 96);
+        assert!(grid.scroll_y > 0);
+        grid.ensure_visible(0, 500, area, 96);
+        assert_eq!(grid.scroll_y, 0);
     }
 }

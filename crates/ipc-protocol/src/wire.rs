@@ -16,8 +16,12 @@ const TAG_RESP_ACK: u8 = 104;
 const TAG_RESP_VERSION: u8 = 105;
 const TAG_RESP_ERROR: u8 = 255;
 
-/// Maximum single IPC frame size (64 MiB safety cap).
+/// Maximum single IPC response frame size (64 MiB safety cap).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum single IPC request frame size enforced server-side (4 MiB safety cap).
+pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap on exclusion rules accepted in a single `SetExclusions` request.
+pub const MAX_EXCLUSION_RULES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcRequest {
@@ -158,7 +162,10 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest> {
         TAG_REQ_GET_VERSION => Ok(IpcRequest::GetIndexVersion),
         TAG_REQ_SET_EXCLUSIONS => {
             let count = r.u32()? as usize;
-            let mut fragments = Vec::with_capacity(count.min(4096));
+            if count > MAX_EXCLUSION_RULES {
+                return Err(IpcError::Protocol("SetExclusions exceeds maximum rule count"));
+            }
+            let mut fragments = Vec::with_capacity(count.min(256));
             for _ in 0..count {
                 fragments.push(r.str()?);
             }
@@ -430,5 +437,21 @@ mod tests {
             total_entries: 2_500_000,
         };
         assert_eq!(decode_response(&encode_response(&ver)).unwrap(), ver);
+    }
+
+    #[test]
+    fn test_set_exclusions_hard_cap_rejected() {
+        let mut crafted = Vec::new();
+        crafted.push(TAG_REQ_SET_EXCLUSIONS);
+        crafted.extend_from_slice(&((MAX_EXCLUSION_RULES as u32) + 1).to_le_bytes());
+        let err = decode_request(&crafted).unwrap_err();
+        assert!(matches!(err, IpcError::Protocol(_)));
+
+        // Boundary: exactly MAX_EXCLUSION_RULES empty strings succeeds.
+        let ok_req = IpcRequest::SetExclusions {
+            fragments: vec!["x".to_string(); MAX_EXCLUSION_RULES],
+        };
+        let decoded = decode_request(&encode_request(&ok_req)).unwrap();
+        assert_eq!(decoded, ok_req);
     }
 }

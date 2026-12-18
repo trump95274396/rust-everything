@@ -110,8 +110,25 @@ impl NameArena {
     #[inline]
     pub fn get_str(&self, loc: NameLoc, len: usize) -> &str {
         let bytes = self.get_bytes(loc, len);
-        // SAFETY: `NameArena` only ever writes valid `&str` bytes (`push`) or validated UTF-8 chunks (`from_raw_chunks`).
+        // SAFETY: `NameArena` only ever writes valid `&str` bytes (`push`) or validated UTF-8 chunks (`from_raw_chunks`),
+        // and snapshot loading validates `off`/`off + len` are UTF-8 char boundaries before constructing `HotEntry`.
         unsafe { std::str::from_utf8_unchecked(bytes) }
+    }
+
+    /// Safely validates bounds and UTF-8 char boundaries for `(loc, len)`, returning `None`
+    /// if the chunk index, byte range, or UTF-8 boundaries are invalid.
+    pub fn get_str_checked(&self, loc: NameLoc, len: usize) -> Option<&str> {
+        let chunk = self.chunks.get(loc.chunk_idx())?;
+        let off = loc.offset();
+        let end = off.checked_add(len)?;
+        if end > chunk.len() {
+            return None;
+        }
+        let chunk_str = std::str::from_utf8(chunk).ok()?;
+        if !chunk_str.is_char_boundary(off) || !chunk_str.is_char_boundary(end) {
+            return None;
+        }
+        Some(&chunk_str[off..end])
     }
 
     #[inline]

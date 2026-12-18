@@ -12,7 +12,8 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GWLP_USERDATA,
-    RegisterClassExW, SendMessageW, SetWindowLongPtrW, WM_COPYDATA, WM_USER, WNDCLASSEXW,
+    RegisterClassExW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, SetWindowLongPtrW,
+    WM_COPYDATA, WM_USER, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -41,6 +42,19 @@ const EVERYTHING_IPC_QUERY2_REQUEST_SIZE: u32 = 0x0000_0010;
 const EVERYTHING_IPC_QUERY2_REQUEST_DATE_CREATED: u32 = 0x0000_0020;
 const EVERYTHING_IPC_QUERY2_REQUEST_DATE_MODIFIED: u32 = 0x0000_0040;
 const EVERYTHING_IPC_QUERY2_REQUEST_ATTRIBUTES: u32 = 0x0000_0100;
+
+/// Bitmask of `EVERYTHING_IPC_QUERY2_REQUEST_*` flags implemented by `encode_ipc_list_v2`.
+pub const SUPPORTED_QUERY2_FLAGS: u32 = EVERYTHING_IPC_QUERY2_REQUEST_NAME
+    | EVERYTHING_IPC_QUERY2_REQUEST_PATH
+    | EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME
+    | EVERYTHING_IPC_QUERY2_REQUEST_EXTENSION
+    | EVERYTHING_IPC_QUERY2_REQUEST_SIZE
+    | EVERYTHING_IPC_QUERY2_REQUEST_DATE_CREATED
+    | EVERYTHING_IPC_QUERY2_REQUEST_DATE_MODIFIED
+    | EVERYTHING_IPC_QUERY2_REQUEST_ATTRIBUTES;
+
+const IPC_MAX_RESULTS_CAP: usize = 10_000;
+const IPC_REPLY_TIMEOUT_MS: u32 = 2_000;
 
 pub struct EverythingIpcEndpoint {
     hwnd: HWND,
@@ -123,20 +137,27 @@ unsafe extern "system" fn ipc_wnd_proc(
             _ => LRESULT(0),
         },
         WM_COPYDATA => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
             let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
             if cds.lpData.is_null() || cds.cbData < 20 {
                 return LRESULT(0);
             }
-            let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+            };
             match cds.dwData {
                 EVERYTHING_IPC_COPYDATAQUERYW => {
-                    if let Some((reply_hwnd, reply_id, reply_buf)) = handle_query_v1(backend, bytes) {
+                    if let Some((reply_hwnd, reply_id, reply_buf)) = handle_query_v1(backend, bytes)
+                    {
                         send_reply_copydata(hwnd, reply_hwnd, reply_id, &reply_buf);
                         return LRESULT(1);
                     }
                 }
                 EVERYTHING_IPC_COPYDATA_QUERY2W => {
-                    if let Some((reply_hwnd, reply_id, reply_buf)) = handle_query_v2(backend, bytes) {
+                    if let Some((reply_hwnd, reply_id, reply_buf)) = handle_query_v2(backend, bytes)
+                    {
                         send_reply_copydata(hwnd, reply_hwnd, reply_id, &reply_buf);
                         return LRESULT(1);
                     }
@@ -150,18 +171,39 @@ unsafe extern "system" fn ipc_wnd_proc(
 }
 
 fn send_reply_copydata(from_hwnd: HWND, reply_hwnd: HWND, reply_id: usize, data: &[u8]) {
+    if reply_hwnd.is_invalid() {
+        return;
+    }
     let cds = COPYDATASTRUCT {
         dwData: reply_id,
-        cbData: data.len() as u32,
+        cbData: u32::try_from(data.len()).unwrap_or(u32::MAX),
         lpData: data.as_ptr() as *mut c_void,
     };
+    let mut result: usize = 0;
+    // SAFETY: Uses `SendMessageTimeoutW` with `SMTO_ABORTIFHUNG` so a hung third-party IPC
+    // client cannot deadlock the main GUI thread.
     unsafe {
-        SendMessageW(
+        let _ = SendMessageTimeoutW(
             reply_hwnd,
             WM_COPYDATA,
-            Some(WPARAM(from_hwnd.0 as usize)),
-            Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+            WPARAM(from_hwnd.0 as usize),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            IPC_REPLY_TIMEOUT_MS,
+            Some(&mut result),
         );
+    }
+}
+
+/// Normalizes Everything SDK `max_results`: `0` requests a count-only query (0 items),
+/// `u32::MAX` (`EVERYTHING_IPC_ALLRESULTS`) caps to `IPC_MAX_RESULTS_CAP`.
+pub fn normalize_ipc_max_results(raw: u32) -> usize {
+    if raw == 0 {
+        0
+    } else if raw == u32::MAX {
+        IPC_MAX_RESULTS_CAP
+    } else {
+        (raw as usize).min(IPC_MAX_RESULTS_CAP)
     }
 }
 
@@ -221,10 +263,13 @@ fn handle_query_v1(backend: &GuiBackend, bytes: &[u8]) -> Option<(HWND, usize, V
     // EVERYTHING_IPC_QUERYW layout (64-bit / 32-bit standard DWORD fields):
     // reply_hwnd (u32), reply_copydata_message (u32), search_flags (u32), offset (u32), max_results (u32), search_string (UTF-16)
     let reply_hwnd = HWND(read_u32(bytes, 0)? as usize as *mut c_void);
+    if reply_hwnd.is_invalid() {
+        return None;
+    }
     let reply_id = read_u32(bytes, 4)? as usize;
     let search_flags = read_u32(bytes, 8)?;
     let offset = read_u32(bytes, 12)? as usize;
-    let max_results = (read_u32(bytes, 16)? as usize).clamp(1, 10_000);
+    let max_results = normalize_ipc_max_results(read_u32(bytes, 16)?);
     let raw_q = decode_utf16_z(bytes.get(20..)?);
 
     let params = QueryParams {
@@ -246,11 +291,14 @@ fn handle_query_v2(backend: &GuiBackend, bytes: &[u8]) -> Option<(HWND, usize, V
         return None;
     }
     let reply_hwnd = HWND(read_u32(bytes, 0)? as usize as *mut c_void);
+    if reply_hwnd.is_invalid() {
+        return None;
+    }
     let reply_id = read_u32(bytes, 4)? as usize;
     let search_flags = read_u32(bytes, 8)?;
     let offset = read_u32(bytes, 12)? as usize;
-    let max_results = (read_u32(bytes, 16)? as usize).clamp(1, 10_000);
-    let request_flags = read_u32(bytes, 20)?;
+    let max_results = normalize_ipc_max_results(read_u32(bytes, 16)?);
+    let request_flags = read_u32(bytes, 20)? & SUPPORTED_QUERY2_FLAGS;
     let sort_type = read_u32(bytes, 24)?;
     let raw_q = decode_utf16_z(bytes.get(28..)?);
 
@@ -308,7 +356,8 @@ pub fn encode_ipc_list_v1(total_matches: usize, offset: usize, rows: &[SearchRow
     out
 }
 
-/// Encodes Voidtools `EVERYTHING_IPC_LIST2` binary buffer with requested column payloads.
+/// Encodes Voidtools `EVERYTHING_IPC_LIST2` binary buffer with the exact 20-byte header
+/// (`totitems`, `numitems`, `offset`, `request_flags`, `sort_type`) and masked `request_flags`.
 pub fn encode_ipc_list_v2(
     total_matches: usize,
     offset: usize,
@@ -316,8 +365,9 @@ pub fn encode_ipc_list_v2(
     sort_type: u32,
     rows: &[SearchRow],
 ) -> Vec<u8> {
-    let header_len = 24usize; // totitems, numitems, offset, request_flags, sort_type, reserved
-    let item_table_len = rows.len() * 8; // flags (u32), data_offset (u32)
+    let effective_flags = request_flags & SUPPORTED_QUERY2_FLAGS;
+    let header_len = 20usize; // 5 * u32: totitems, numitems, offset, request_flags, sort_type
+    let item_table_len = rows.len() * 8; // EVERYTHING_IPC_ITEM2: flags (u32), data_offset (u32)
     let base_off = (header_len + item_table_len) as u32;
     let mut data_pool: Vec<u8> = Vec::with_capacity(rows.len() * 128);
     let mut items_meta: Vec<(u32, u32)> = Vec::with_capacity(rows.len());
@@ -325,28 +375,28 @@ pub fn encode_ipc_list_v2(
     for r in rows {
         let flags = if r.is_dir { EVERYTHING_IPC_FOLDER } else { 0 };
         let data_off = base_off + data_pool.len() as u32;
-        if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_NAME) != 0 {
+        if (effective_flags & EVERYTHING_IPC_QUERY2_REQUEST_NAME) != 0 {
             push_len_utf16_z(&mut data_pool, &r.name);
         }
-        if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_PATH) != 0 {
+        if (effective_flags & EVERYTHING_IPC_QUERY2_REQUEST_PATH) != 0 {
             push_len_utf16_z(&mut data_pool, &r.parent_path);
         }
-        if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME) != 0 {
+        if (effective_flags & EVERYTHING_IPC_QUERY2_REQUEST_FULL_PATH_AND_NAME) != 0 {
             push_len_utf16_z(&mut data_pool, &r.full_path);
         }
-        if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_EXTENSION) != 0 {
+        if (effective_flags & EVERYTHING_IPC_QUERY2_REQUEST_EXTENSION) != 0 {
             push_len_utf16_z(&mut data_pool, &r.extension);
         }
-        if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_SIZE) != 0 {
+        if (effective_flags & EVERYTHING_IPC_QUERY2_REQUEST_SIZE) != 0 {
             data_pool.extend_from_slice(&r.size.to_le_bytes());
         }
-        if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_DATE_CREATED) != 0 {
+        if (effective_flags & EVERYTHING_IPC_QUERY2_REQUEST_DATE_CREATED) != 0 {
             data_pool.extend_from_slice(&r.ctime.to_le_bytes());
         }
-        if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_DATE_MODIFIED) != 0 {
+        if (effective_flags & EVERYTHING_IPC_QUERY2_REQUEST_DATE_MODIFIED) != 0 {
             data_pool.extend_from_slice(&r.mtime.to_le_bytes());
         }
-        if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_ATTRIBUTES) != 0 {
+        if (effective_flags & EVERYTHING_IPC_QUERY2_REQUEST_ATTRIBUTES) != 0 {
             data_pool.extend_from_slice(&r.file_attributes.to_le_bytes());
         }
         items_meta.push((flags, data_off));
@@ -356,9 +406,8 @@ pub fn encode_ipc_list_v2(
     out.extend_from_slice(&(total_matches as u32).to_le_bytes());
     out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
     out.extend_from_slice(&(offset as u32).to_le_bytes());
-    out.extend_from_slice(&request_flags.to_le_bytes());
+    out.extend_from_slice(&effective_flags.to_le_bytes());
     out.extend_from_slice(&sort_type.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
     for (flags, data_off) in items_meta {
         out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&data_off.to_le_bytes());
@@ -387,9 +436,8 @@ fn push_len_utf16_z(out: &mut Vec<u8>, s: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_encode_ipc_list_v1_and_v2_layout() {
-        let rows = vec![SearchRow {
+    fn sample_row() -> SearchRow {
+        SearchRow {
             name: "Cargo.toml".into(),
             parent_path: r"C:\proj".into(),
             full_path: r"C:\proj\Cargo.toml".into(),
@@ -399,7 +447,12 @@ mod tests {
             ctime: 133_700_000_000_000_000,
             is_dir: false,
             file_attributes: 0x20,
-        }];
+        }
+    }
+
+    #[test]
+    fn test_encode_ipc_list_v1_and_v2_20byte_header_layout() {
+        let rows = vec![sample_row()];
 
         let v1 = encode_ipc_list_v1(1, 0, &rows);
         assert_eq!(u32::from_le_bytes(v1[8..12].try_into().unwrap()), 1); // totitems
@@ -409,9 +462,18 @@ mod tests {
 
         let flags = EVERYTHING_IPC_QUERY2_REQUEST_NAME | EVERYTHING_IPC_QUERY2_REQUEST_SIZE;
         let v2 = encode_ipc_list_v2(1, 0, flags, 1, &rows);
-        assert_eq!(u32::from_le_bytes(v2[0..4].try_into().unwrap()), 1); // totitems
-        assert_eq!(u32::from_le_bytes(v2[4..8].try_into().unwrap()), 1); // numitems
-        let data_off = u32::from_le_bytes(v2[28..32].try_into().unwrap()) as usize;
+        // Official EVERYTHING_IPC_LIST2 header is exactly 20 bytes:
+        // [0..4] totitems, [4..8] numitems, [8..12] offset, [12..16] request_flags, [16..20] sort_type
+        assert_eq!(u32::from_le_bytes(v2[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(v2[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(v2[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(v2[12..16].try_into().unwrap()), flags);
+        assert_eq!(u32::from_le_bytes(v2[16..20].try_into().unwrap()), 1);
+        // First EVERYTHING_IPC_ITEM2 begins immediately at offset 20:
+        // [20..24] flags, [24..28] data_offset (must equal 20 + 8 = 28)
+        assert_eq!(u32::from_le_bytes(v2[20..24].try_into().unwrap()), 0);
+        let data_off = u32::from_le_bytes(v2[24..28].try_into().unwrap()) as usize;
+        assert_eq!(data_off, 28);
         let str_len = u32::from_le_bytes(v2[data_off..data_off + 4].try_into().unwrap()) as usize;
         assert_eq!(str_len, "Cargo.toml".len());
         let size_off = data_off + 4 + (str_len + 1) * 2;
@@ -419,5 +481,31 @@ mod tests {
             u64::from_le_bytes(v2[size_off..size_off + 8].try_into().unwrap()),
             1234
         );
+    }
+
+    #[test]
+    fn test_encode_ipc_list_v2_masks_unsupported_request_flags() {
+        let rows = vec![sample_row()];
+        // Include unsupported DATE_ACCESSED (0x80) and HIGHLIGHTED_NAME (0x2000)
+        let raw_flags = EVERYTHING_IPC_QUERY2_REQUEST_NAME | 0x0000_0080 | 0x0000_2000;
+        let v2 = encode_ipc_list_v2(1, 0, raw_flags, 1, &rows);
+        let header_flags = u32::from_le_bytes(v2[12..16].try_into().unwrap());
+        assert_eq!(header_flags, EVERYTHING_IPC_QUERY2_REQUEST_NAME);
+        // Total length: 20 header + 8 item + 4 len + (10+1)*2 UTF-16 = 54 bytes
+        assert_eq!(v2.len(), 20 + 8 + 4 + ("Cargo.toml".len() + 1) * 2);
+    }
+
+    #[test]
+    fn test_ipc_max_results_and_count_only_query() {
+        assert_eq!(normalize_ipc_max_results(0), 0);
+        assert_eq!(normalize_ipc_max_results(u32::MAX), IPC_MAX_RESULTS_CAP);
+        assert_eq!(normalize_ipc_max_results(500), 500);
+        assert_eq!(normalize_ipc_max_results(99_999), IPC_MAX_RESULTS_CAP);
+
+        // Count-only query encodes 20-byte header with totitems=42, numitems=0
+        let v2 = encode_ipc_list_v2(42, 0, EVERYTHING_IPC_QUERY2_REQUEST_NAME, 1, &[]);
+        assert_eq!(v2.len(), 20);
+        assert_eq!(u32::from_le_bytes(v2[0..4].try_into().unwrap()), 42);
+        assert_eq!(u32::from_le_bytes(v2[4..8].try_into().unwrap()), 0);
     }
 }

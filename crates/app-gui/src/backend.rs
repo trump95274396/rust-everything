@@ -5,19 +5,23 @@ use index_engine::{
 };
 use ipc_protocol::{DEFAULT_PIPE_NAME, IpcClient, IpcRequest, IpcResponse};
 use ntfs_core::{
-    MftAssembleOptions, NtfsVolume, UsnCancelHandle, enumerate_ntfs_volumes, normalize_usn_records,
+    MftAssembleOptions, NtfsVolume, UsnCancelHandle, UsnNormalizer, enumerate_ntfs_volumes,
+    normalize_usn_records,
 };
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_APP_SEARCH_DONE: u32 = WM_APP + 1;
 pub const WM_APP_INDEX_READY: u32 = WM_APP + 2;
 pub const WM_APP_INDEX_CHANGED: u32 = WM_APP + 3;
+pub const WM_APP_OP_DONE: u32 = WM_APP + 4;
 
 #[derive(Debug, Clone)]
 pub struct QueryParams {
@@ -38,11 +42,13 @@ pub struct ActiveResults {
 pub enum ResultBacking {
     /// Zero-allocation ID list into in-process `MultiVolumeEngine`.
     LocalIds(Vec<GlobalEntryId>),
-    /// Paged IPC row cache for zero-UAC connection to `everything-svc`.
+    /// Paged IPC row cache for zero-UAC connection to `everything-svc`, with outage backoff.
     IpcPaged {
         query: QueryParams,
         page_offset: usize,
         page_rows: Vec<SearchRow>,
+        last_fail_at: Option<Instant>,
+        consecutive_failures: u32,
     },
 }
 
@@ -70,6 +76,9 @@ pub enum ModeInfo {
     FolderFallback {
         folder: String,
     },
+    Degraded {
+        reason: String,
+    },
     Initializing,
 }
 
@@ -83,30 +92,59 @@ impl ModeInfo {
             Self::FolderFallback { folder } => {
                 format!("目录模式 ({folder} — 安装后台服务可搜全盘)")
             }
+            Self::Degraded { reason } => format!("索引受限 ({reason})"),
             Self::Initializing => "正在加载索引...".to_string(),
         }
     }
 }
 
 enum WorkerCmd {
-    Bootstrap { force_rescan: bool },
-    Search { params: QueryParams, token: QueryCancelToken },
+    Bootstrap {
+        force_rescan: bool,
+    },
+    Search {
+        tab_id: u64,
+        search_gen: u64,
+        params: QueryParams,
+        token: QueryCancelToken,
+    },
+    PushExclusions {
+        fragments: Vec<String>,
+    },
+    AddFolder {
+        path: PathBuf,
+        notify: bool,
+    },
+    LoadEfu {
+        path: PathBuf,
+        notify: bool,
+    },
     Shutdown,
 }
 
-/// Manages background indexing, Named Pipe IPC probing, USN watchers, live auto-refresh, and off-thread search.
+/// Manages background indexing, Named Pipe IPC probing, per-generation USN watchers,
+/// live exclusions/sources, off-thread folder/EFU loading, and off-thread search.
 #[derive(Clone)]
 pub struct GuiBackend {
     local_engine: MultiVolumeEngine,
     mode: Arc<Mutex<ModeInfo>>,
-    latest_results: Arc<Mutex<ActiveResults>>,
+    latest_results: Arc<Mutex<Option<(u64, u64, ActiveResults)>>>,
+    op_notifications: Arc<Mutex<VecDeque<(String, String)>>>,
     use_service: Arc<AtomicBool>,
+    exclusions: Arc<Mutex<Vec<String>>>,
+    watched_folders: Arc<Mutex<Vec<String>>>,
+    efu_files: Arc<Mutex<Vec<String>>>,
     tx: Sender<WorkerCmd>,
-    usn_cancel: UsnCancelHandle,
+    usn_cancel: Arc<Mutex<Option<UsnCancelHandle>>>,
 }
 
 impl GuiBackend {
-    pub fn start(hwnd: HWND, initial_exclusions: Vec<String>) -> Self {
+    pub fn start(
+        hwnd: HWND,
+        initial_exclusions: Vec<String>,
+        initial_folders: Vec<String>,
+        initial_efus: Vec<String>,
+    ) -> Self {
         let local_engine = MultiVolumeEngine::new();
         if !initial_exclusions.is_empty() {
             local_engine.set_exclusions(ExclusionRules {
@@ -114,55 +152,129 @@ impl GuiBackend {
             });
         }
         let mode = Arc::new(Mutex::new(ModeInfo::Initializing));
-        let latest_results = Arc::new(Mutex::new(ActiveResults::default()));
+        let latest_results: Arc<Mutex<Option<(u64, u64, ActiveResults)>>> =
+            Arc::new(Mutex::new(None));
+        let op_notifications: Arc<Mutex<VecDeque<(String, String)>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let use_service = Arc::new(AtomicBool::new(false));
+        let exclusions = Arc::new(Mutex::new(initial_exclusions));
+        let watched_folders = Arc::new(Mutex::new(initial_folders));
+        let efu_files = Arc::new(Mutex::new(initial_efus));
+        let usn_cancel: Arc<Mutex<Option<UsnCancelHandle>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
-        let usn_cancel = UsnCancelHandle::new().expect("CreateEventW failed");
 
         let eng_bg = local_engine.clone();
         let mode_bg = Arc::clone(&mode);
         let res_bg = Arc::clone(&latest_results);
+        let ops_bg = Arc::clone(&op_notifications);
         let svc_flag_bg = Arc::clone(&use_service);
-        let cancel_bg = usn_cancel.clone();
-        let init_excl = initial_exclusions;
+        let excl_bg = Arc::clone(&exclusions);
+        let folders_bg = Arc::clone(&watched_folders);
+        let efus_bg = Arc::clone(&efu_files);
+        let cancel_bg = Arc::clone(&usn_cancel);
         let hwnd_raw = hwnd.0 as usize;
 
-        std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("gui-search-worker".into())
             .spawn(move || {
                 let mut is_svc = false;
-                while let Ok(cmd) = rx.recv() {
+
+                let run_non_search = |cmd: WorkerCmd, is_svc: &mut bool| -> bool {
                     match cmd {
                         WorkerCmd::Bootstrap { force_rescan } => {
-                            is_svc = bootstrap_backend(
+                            let live_excl = excl_bg.lock().clone();
+                            let live_folders = folders_bg.lock().clone();
+                            let live_efus = efus_bg.lock().clone();
+                            *is_svc = bootstrap_backend(
                                 &eng_bg,
                                 &mode_bg,
-                                cancel_bg.clone(),
+                                &cancel_bg,
                                 force_rescan,
-                                &init_excl,
+                                &live_excl,
+                                &live_folders,
+                                &live_efus,
                             );
-                            svc_flag_bg.store(is_svc, Ordering::Release);
+                            svc_flag_bg.store(*is_svc, Ordering::Release);
                             post_ui(hwnd_raw, WM_APP_INDEX_READY);
+                            true
                         }
-                        WorkerCmd::Search { mut params, mut token } => {
+                        WorkerCmd::PushExclusions { fragments } => {
+                            if *is_svc
+                                && let Ok(client) = IpcClient::connect(DEFAULT_PIPE_NAME, 200)
+                            {
+                                let _ = client.request(&IpcRequest::SetExclusions { fragments });
+                            }
+                            true
+                        }
+                        WorkerCmd::AddFolder { path, notify } => {
+                            let outcome = add_folder_sync(&eng_bg, *is_svc, &path);
+                            match outcome {
+                                Ok(msg) => {
+                                    if notify {
+                                        ops_bg.lock().push_back(("已添加目录索引".into(), msg));
+                                        post_ui(hwnd_raw, WM_APP_OP_DONE);
+                                    }
+                                    post_ui(hwnd_raw, WM_APP_INDEX_READY);
+                                }
+                                Err(err) => {
+                                    if notify {
+                                        ops_bg.lock().push_back(("添加目录失败".into(), err));
+                                        post_ui(hwnd_raw, WM_APP_OP_DONE);
+                                    }
+                                }
+                            }
+                            true
+                        }
+                        WorkerCmd::LoadEfu { path, notify } => {
+                            let outcome = load_efu_sync(&eng_bg, *is_svc, &path);
+                            match outcome {
+                                Ok(msg) => {
+                                    if notify {
+                                        ops_bg.lock().push_back(("EFU 加载成功".into(), msg));
+                                        post_ui(hwnd_raw, WM_APP_OP_DONE);
+                                    }
+                                    post_ui(hwnd_raw, WM_APP_INDEX_READY);
+                                }
+                                Err(err) => {
+                                    if notify {
+                                        ops_bg.lock().push_back(("EFU 加载失败".into(), err));
+                                        post_ui(hwnd_raw, WM_APP_OP_DONE);
+                                    }
+                                }
+                            }
+                            true
+                        }
+                        WorkerCmd::Shutdown => false,
+                        WorkerCmd::Search { .. } => true,
+                    }
+                };
+
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WorkerCmd::Search {
+                            mut tab_id,
+                            mut search_gen,
+                            mut params,
+                            mut token,
+                        } => {
                             while let Ok(next) = rx.try_recv() {
                                 match next {
-                                    WorkerCmd::Search { params: p, token: t } => {
+                                    WorkerCmd::Search {
+                                        tab_id: tid,
+                                        search_gen: sgen,
+                                        params: p,
+                                        token: t,
+                                    } => {
+                                        tab_id = tid;
+                                        search_gen = sgen;
                                         params = p;
                                         token = t;
                                     }
-                                    WorkerCmd::Bootstrap { force_rescan } => {
-                                        is_svc = bootstrap_backend(
-                                            &eng_bg,
-                                            &mode_bg,
-                                            cancel_bg.clone(),
-                                            force_rescan,
-                                            &init_excl,
-                                        );
-                                        svc_flag_bg.store(is_svc, Ordering::Release);
-                                        post_ui(hwnd_raw, WM_APP_INDEX_READY);
+                                    other => {
+                                        if !run_non_search(other, &mut is_svc) {
+                                            return;
+                                        }
                                     }
-                                    WorkerCmd::Shutdown => return,
                                 }
                             }
                             if token.is_cancelled() {
@@ -170,7 +282,24 @@ impl GuiBackend {
                             }
 
                             let next_res = if is_svc {
-                                query_service_page(&params, 0, 256)
+                                match query_service_page(&params, 0, 256) {
+                                    Some(res) => res,
+                                    None => ActiveResults {
+                                        total_matches: 0,
+                                        elapsed_us: 0,
+                                        highlight_terms: index_engine::CompiledQuery::parse(
+                                            &params.text,
+                                        )
+                                        .highlight_terms,
+                                        source: ResultBacking::IpcPaged {
+                                            query: params.clone(),
+                                            page_offset: 0,
+                                            page_rows: Vec::new(),
+                                            last_fail_at: Some(Instant::now()),
+                                            consecutive_failures: 1,
+                                        },
+                                    },
+                                }
                             } else {
                                 let ids = eng_bg.search_ids(
                                     &params.text,
@@ -194,39 +323,59 @@ impl GuiBackend {
                                 }
                             };
 
-                            *res_bg.lock() = next_res;
+                            *res_bg.lock() = Some((tab_id, search_gen, next_res));
                             post_ui(hwnd_raw, WM_APP_SEARCH_DONE);
                         }
-                        WorkerCmd::Shutdown => break,
+                        other => {
+                            if !run_non_search(other, &mut is_svc) {
+                                break;
+                            }
+                        }
                     }
                 }
-            })
-            .expect("spawn gui worker");
+            });
 
         let backend = Self {
             local_engine,
             mode,
             latest_results,
+            op_notifications,
             use_service,
+            exclusions,
+            watched_folders,
+            efu_files,
             tx,
             usn_cancel,
         };
-        let _ = backend.tx.send(WorkerCmd::Bootstrap { force_rescan: false });
+        let _ = backend
+            .tx
+            .send(WorkerCmd::Bootstrap { force_rescan: false });
         backend
     }
 
-    pub fn request_search(&self, params: QueryParams) {
+    pub fn request_search(&self, tab_id: u64, search_gen: u64, params: QueryParams) {
         let token = self.local_engine.coordinator().next_token();
-        let _ = self.tx.send(WorkerCmd::Search { params, token });
+        let _ = self.tx.send(WorkerCmd::Search {
+            tab_id,
+            search_gen,
+            params,
+            token,
+        });
     }
 
     pub fn request_rescan(&self) {
         let _ = self.tx.send(WorkerCmd::Bootstrap { force_rescan: true });
     }
 
-    pub fn take_results(&self) -> ActiveResults {
-        let mut guard = self.latest_results.lock();
-        std::mem::take(&mut *guard)
+    /// Takes the latest completed `(tab_id, search_gen, results)` if present.
+    /// Returns `None` when a duplicate `WM_APP_SEARCH_DONE` drains an already-consumed result.
+    pub fn take_results(&self) -> Option<(u64, u64, ActiveResults)> {
+        self.latest_results.lock().take()
+    }
+
+    /// Drains pending background operation notifications (`AddFolder`/`LoadEfu`).
+    pub fn take_op_notifications(&self) -> Vec<(String, String)> {
+        self.op_notifications.lock().drain(..).collect()
     }
 
     pub fn mode_info(&self) -> ModeInfo {
@@ -265,62 +414,37 @@ impl GuiBackend {
         }
     }
 
-    /// Updates path exclusion rules in both the local engine and the running background service.
+    /// Updates path exclusion rules in live shared state, the local engine, and the running service (off-thread).
     pub fn set_exclusions(&self, fragments: Vec<String>) {
+        *self.exclusions.lock() = fragments.clone();
         self.local_engine.set_exclusions(ExclusionRules {
             excluded_path_fragments: fragments.clone(),
         });
-        if self.use_service.load(Ordering::Acquire)
-            && let Ok(client) = IpcClient::connect(DEFAULT_PIPE_NAME, 200)
+        let _ = self.tx.send(WorkerCmd::PushExclusions { fragments });
+    }
+
+    /// Queues mounting an offline `.efu` file list onto the background worker thread (never blocks UI).
+    pub fn request_load_efu(&self, path: PathBuf, notify: bool) {
+        let p_str = path.to_string_lossy().into_owned();
         {
-            let _ = client.request(&IpcRequest::SetExclusions { fragments });
+            let mut efus = self.efu_files.lock();
+            if !efus.contains(&p_str) {
+                efus.push(p_str);
+            }
         }
+        let _ = self.tx.send(WorkerCmd::LoadEfu { path, notify });
     }
 
-    /// Mounts an offline `.efu` file list into the active index backend.
-    pub fn load_efu(&self, path: &Path) -> Result<String, String> {
-        if self.use_service.load(Ordering::Acquire) {
-            let client = IpcClient::connect(DEFAULT_PIPE_NAME, 300).map_err(|e| e.to_string())?;
-            match client
-                .request(&IpcRequest::LoadEfu {
-                    path: path.to_string_lossy().into_owned(),
-                })
-                .map_err(|e| e.to_string())?
-            {
-                IpcResponse::Ack { message } => Ok(message),
-                IpcResponse::Error { message } => Err(message),
-                other => Err(format!("unexpected response: {other:?}")),
+    /// Queues indexing a watched folder onto the background worker thread (never blocks UI).
+    pub fn request_add_folder(&self, path: PathBuf, notify: bool) {
+        let p_str = path.to_string_lossy().into_owned();
+        {
+            let mut folders = self.watched_folders.lock();
+            if !folders.contains(&p_str) {
+                folders.push(p_str);
             }
-        } else {
-            let idx = import_efu(path, self.local_engine.volume_count() as u8)
-                .map_err(|e| e.to_string())?;
-            let n = idx.live_len();
-            self.local_engine.upsert_volume(idx);
-            Ok(format!("已加载 {n} 条 EFU 记录"))
         }
-    }
-
-    /// Adds a custom watched/non-NTFS folder into the active index backend.
-    pub fn add_folder(&self, path: &Path) -> Result<String, String> {
-        if self.use_service.load(Ordering::Acquire) {
-            let client = IpcClient::connect(DEFAULT_PIPE_NAME, 300).map_err(|e| e.to_string())?;
-            match client
-                .request(&IpcRequest::AddFolder {
-                    path: path.to_string_lossy().into_owned(),
-                })
-                .map_err(|e| e.to_string())?
-            {
-                IpcResponse::Ack { message } => Ok(message),
-                IpcResponse::Error { message } => Err(message),
-                other => Err(format!("unexpected response: {other:?}")),
-            }
-        } else {
-            let idx = scan_directory_tree(path, self.local_engine.volume_count() as u8, None)
-                .map_err(|e| e.to_string())?;
-            let n = idx.live_len();
-            self.local_engine.upsert_volume(idx);
-            Ok(format!("已索引目录 {}（{} 个对象）", path.display(), n))
-        }
+        let _ = self.tx.send(WorkerCmd::AddFolder { path, notify });
     }
 
     /// Synchronous query helper used by Voidtools `WM_COPYDATA` IPC and `.efu`/`.csv`/`.txt` export.
@@ -392,7 +516,8 @@ impl GuiBackend {
             .collect()
     }
 
-    /// Resolves a row by Virtual ListView index `row_idx` (handles both zero-alloc local and IPC page cache).
+    /// Resolves a row by Virtual ListView index `row_idx` (handles both zero-alloc local and
+    /// throttled IPC page cache so service outages never freeze `WM_DRAWITEM`).
     pub fn get_row(&self, results: &mut ActiveResults, row_idx: usize) -> Option<SearchRow> {
         match &mut results.source {
             ResultBacking::LocalIds(ids) => {
@@ -403,23 +528,52 @@ impl GuiBackend {
                 query,
                 page_offset,
                 page_rows,
+                last_fail_at,
+                consecutive_failures,
             } => {
                 if row_idx >= *page_offset && row_idx < *page_offset + page_rows.len() {
                     return page_rows.get(row_idx - *page_offset).cloned();
                 }
-                let new_offset = row_idx.saturating_sub(64);
-                let fetched = query_service_page(query, new_offset, 256);
-                if let ResultBacking::IpcPaged {
-                    page_offset: po,
-                    page_rows: pr,
-                    ..
-                } = fetched.source
-                {
-                    *page_offset = po;
-                    *page_rows = pr;
-                    return page_rows.get(row_idx.saturating_sub(*page_offset)).cloned();
+                if let Some(failed_at) = *last_fail_at {
+                    let backoff = ipc_failure_backoff(*consecutive_failures);
+                    if failed_at.elapsed() < backoff {
+                        return None;
+                    }
                 }
-                None
+                let new_offset = row_idx.saturating_sub(64);
+                match query_service_page(query, new_offset, 256) {
+                    Some(fetched) => {
+                        if let ResultBacking::IpcPaged {
+                            page_offset: po,
+                            page_rows: pr,
+                            ..
+                        } = fetched.source
+                        {
+                            *page_offset = po;
+                            *page_rows = pr;
+                            if let Some(row) =
+                                page_rows.get(row_idx.saturating_sub(*page_offset)).cloned()
+                            {
+                                *last_fail_at = None;
+                                *consecutive_failures = 0;
+                                return Some(row);
+                            }
+                            // Service responded, but index shrunk or row is out of range:
+                            // throttle retries briefly so paint loop does not hammer IPC.
+                            *last_fail_at = Some(Instant::now());
+                            *consecutive_failures = (*consecutive_failures).saturating_add(1);
+                            return None;
+                        }
+                        *last_fail_at = Some(Instant::now());
+                        *consecutive_failures = (*consecutive_failures).saturating_add(1);
+                        None
+                    }
+                    None => {
+                        *last_fail_at = Some(Instant::now());
+                        *consecutive_failures = (*consecutive_failures).saturating_add(1);
+                        None
+                    }
+                }
             }
         }
     }
@@ -470,9 +624,16 @@ impl GuiBackend {
     }
 
     pub fn shutdown(&self) {
-        self.usn_cancel.cancel();
+        if let Some(handle) = self.usn_cancel.lock().take() {
+            handle.cancel();
+        }
         let _ = self.tx.send(WorkerCmd::Shutdown);
     }
+}
+
+fn ipc_failure_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    Duration::from_millis(250u64 << shift) // 250ms, 500ms, 1s, 2s, 4s
 }
 
 pub fn post_ui(hwnd_raw: usize, msg: u32) {
@@ -482,7 +643,51 @@ pub fn post_ui(hwnd_raw: usize, msg: u32) {
     }
 }
 
-fn query_service_page(params: &QueryParams, offset: usize, limit: usize) -> ActiveResults {
+fn add_folder_sync(engine: &MultiVolumeEngine, is_svc: bool, path: &Path) -> Result<String, String> {
+    if is_svc {
+        let client = IpcClient::connect(DEFAULT_PIPE_NAME, 300).map_err(|e| e.to_string())?;
+        match client
+            .request(&IpcRequest::AddFolder {
+                path: path.to_string_lossy().into_owned(),
+            })
+            .map_err(|e| e.to_string())?
+        {
+            IpcResponse::Ack { message } => Ok(message),
+            IpcResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected response: {other:?}")),
+        }
+    } else {
+        let vol_idx = u8::try_from(engine.volume_count()).unwrap_or(u8::MAX);
+        let idx = scan_directory_tree(path, vol_idx, None).map_err(|e| e.to_string())?;
+        let n = idx.live_len();
+        engine.upsert_volume(idx);
+        Ok(format!("已索引目录 {}（{} 个对象）", path.display(), n))
+    }
+}
+
+fn load_efu_sync(engine: &MultiVolumeEngine, is_svc: bool, path: &Path) -> Result<String, String> {
+    if is_svc {
+        let client = IpcClient::connect(DEFAULT_PIPE_NAME, 300).map_err(|e| e.to_string())?;
+        match client
+            .request(&IpcRequest::LoadEfu {
+                path: path.to_string_lossy().into_owned(),
+            })
+            .map_err(|e| e.to_string())?
+        {
+            IpcResponse::Ack { message } => Ok(message),
+            IpcResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected response: {other:?}")),
+        }
+    } else {
+        let vol_idx = u8::try_from(engine.volume_count()).unwrap_or(u8::MAX);
+        let idx = import_efu(path, vol_idx).map_err(|e| e.to_string())?;
+        let n = idx.live_len();
+        engine.upsert_volume(idx);
+        Ok(format!("已加载 {n} 条 EFU 记录"))
+    }
+}
+
+fn query_service_page(params: &QueryParams, offset: usize, limit: usize) -> Option<ActiveResults> {
     let highlight_terms = index_engine::CompiledQuery::parse(&params.text).highlight_terms;
     let req = IpcRequest::Search {
         query: params.text.clone(),
@@ -492,58 +697,78 @@ fn query_service_page(params: &QueryParams, offset: usize, limit: usize) -> Acti
         limit: limit as u32,
         pinyin_enabled: params.pinyin_enabled,
     };
-    if let Ok(client) = IpcClient::connect(DEFAULT_PIPE_NAME, 200)
-        && let Ok(IpcResponse::SearchResult {
-            total_matches,
-            elapsed_us,
-            rows,
-            ..
-        }) = client.request(&req)
-    {
-        let page_rows: Vec<SearchRow> = rows
-            .into_iter()
-            .map(|r| SearchRow {
-                name: r.name,
-                parent_path: r.parent_path,
-                full_path: r.full_path,
-                extension: r.extension,
-                size: r.size,
-                mtime: r.mtime,
-                ctime: r.ctime,
-                is_dir: r.is_dir,
-                file_attributes: r.file_attributes,
-            })
-            .collect();
-        return ActiveResults {
-            total_matches: total_matches as usize,
-            elapsed_us,
-            highlight_terms,
-            source: ResultBacking::IpcPaged {
-                query: params.clone(),
-                page_offset: offset,
-                page_rows,
-            },
-        };
-    }
-
-    ActiveResults::default()
+    let client = IpcClient::connect(DEFAULT_PIPE_NAME, 200).ok()?;
+    let IpcResponse::SearchResult {
+        total_matches,
+        elapsed_us,
+        rows,
+        ..
+    } = client.request(&req).ok()?
+    else {
+        return None;
+    };
+    let page_rows: Vec<SearchRow> = rows
+        .into_iter()
+        .map(|r| SearchRow {
+            name: r.name,
+            parent_path: r.parent_path,
+            full_path: r.full_path,
+            extension: r.extension,
+            size: r.size,
+            mtime: r.mtime,
+            ctime: r.ctime,
+            is_dir: r.is_dir,
+            file_attributes: r.file_attributes,
+        })
+        .collect();
+    Some(ActiveResults {
+        total_matches: total_matches as usize,
+        elapsed_us,
+        highlight_terms,
+        source: ResultBacking::IpcPaged {
+            query: params.clone(),
+            page_offset: offset,
+            page_rows,
+            last_fail_at: None,
+            consecutive_failures: 0,
+        },
+    })
 }
 
 fn bootstrap_backend(
     engine: &MultiVolumeEngine,
     mode: &Arc<Mutex<ModeInfo>>,
-    cancel: UsnCancelHandle,
+    usn_cancel_slot: &Arc<Mutex<Option<UsnCancelHandle>>>,
     force_rescan: bool,
-    initial_exclusions: &[String],
+    live_exclusions: &[String],
+    saved_folders: &[String],
+    saved_efus: &[String],
 ) -> bool {
+    // Always cancel any prior generation's USN watcher threads before re-bootstrapping.
+    if let Some(old_cancel) = usn_cancel_slot.lock().take() {
+        old_cancel.cancel();
+    }
+
     if let Ok(client) = IpcClient::connect_default() {
         if force_rescan {
             let _ = client.request(&IpcRequest::RescanAll);
         }
-        if !initial_exclusions.is_empty() {
-            let _ = client.request(&IpcRequest::SetExclusions {
-                fragments: initial_exclusions.to_vec(),
-            });
+        let _ = client.request(&IpcRequest::SetExclusions {
+            fragments: live_exclusions.to_vec(),
+        });
+        for folder in saved_folders {
+            let p = Path::new(folder);
+            if p.exists() {
+                let _ = client.request(&IpcRequest::AddFolder {
+                    path: folder.clone(),
+                });
+            }
+        }
+        for efu in saved_efus {
+            let p = Path::new(efu);
+            if p.exists() {
+                let _ = client.request(&IpcRequest::LoadEfu { path: efu.clone() });
+            }
         }
         if let Ok(IpcResponse::Pong {
             service_pid,
@@ -561,12 +786,21 @@ fn bootstrap_backend(
         }
     }
 
+    engine.set_exclusions(ExclusionRules {
+        excluded_path_fragments: live_exclusions.to_vec(),
+    });
+
     let cache_dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("rust-everything")
         .join("cache");
     let _ = std::fs::create_dir_all(&cache_dir);
+
+    let generation_cancel = UsnCancelHandle::new().ok();
+    if let Some(ref h) = generation_cancel {
+        *usn_cancel_slot.lock() = Some(h.clone());
+    }
 
     let mut ntfs_ok = 0usize;
     if let Ok(vols) = enumerate_ntfs_volumes() {
@@ -587,8 +821,9 @@ fn bootstrap_backend(
                     && let Ok((next_usn, recs)) = vol.read_usn_delta(jid, usn)
                 {
                     let changes = normalize_usn_records(&recs);
-                    let _ = loaded.apply_usn_changes(&changes, Some(next_usn));
-                    loaded_opt = Some(loaded);
+                    if loaded.apply_usn_changes(&changes, Some(next_usn)).is_ok() {
+                        loaded_opt = Some(loaded);
+                    }
                 }
 
                 let idx_opt = loaded_opt.or_else(|| {
@@ -611,16 +846,19 @@ fn bootstrap_backend(
                     engine.upsert_volume(idx);
                     ntfs_ok += 1;
 
-                    if let (Some(jid), Some(usn)) = (jid_opt, usn_opt) {
+                    if let (Some(jid), Some(usn), Some(c_w)) =
+                        (jid_opt, usn_opt, generation_cancel.clone())
+                    {
                         let eng_w = engine.clone();
-                        let c_w = cancel.clone();
                         let drv = mount.clone();
                         let _ = std::thread::Builder::new()
                             .name(format!("gui-usn-{drv}"))
                             .spawn(move || {
                                 if let Ok(v) = NtfsVolume::open(&drv) {
+                                    // Stateful normalizer preserves RENAME_OLD/NEW pairs split across 64 KiB USN reads.
+                                    let mut normalizer = UsnNormalizer::new();
                                     let _ = v.watch_usn_journal(jid, usn, c_w, |next, recs| {
-                                        let ch = normalize_usn_records(&recs);
+                                        let ch = normalizer.normalize_batch(&recs);
                                         if !ch.is_empty() {
                                             eng_w.with_volume_mut(&drv, |vi| {
                                                 let _ = vi.apply_usn_changes(&ch, Some(next));
@@ -635,6 +873,21 @@ fn bootstrap_backend(
         }
     }
 
+    // Mount any saved watched folders and offline EFU files locally.
+    let mut extra_mounted = 0usize;
+    for folder in saved_folders {
+        let p = Path::new(folder);
+        if p.exists() && add_folder_sync(engine, false, p).is_ok() {
+            extra_mounted += 1;
+        }
+    }
+    for efu in saved_efus {
+        let p = Path::new(efu);
+        if p.exists() && load_efu_sync(engine, false, p).is_ok() {
+            extra_mounted += 1;
+        }
+    }
+
     if ntfs_ok > 0 {
         *mode.lock() = ModeInfo::DirectNtfs { volumes: ntfs_ok };
         return false;
@@ -643,11 +896,48 @@ fn bootstrap_backend(
     let user_dir = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    if let Ok(idx) = scan_directory_tree(Path::new(&user_dir), 0, Some(250_000)) {
-        engine.upsert_volume(idx);
-        *mode.lock() = ModeInfo::FolderFallback {
-            folder: user_dir.display().to_string(),
-        };
+    match scan_directory_tree(Path::new(&user_dir), 0, Some(250_000)) {
+        Ok(idx) => {
+            engine.upsert_volume(idx);
+            *mode.lock() = ModeInfo::FolderFallback {
+                folder: user_dir.display().to_string(),
+            };
+        }
+        Err(err) => {
+            if extra_mounted > 0 {
+                *mode.lock() = ModeInfo::FolderFallback {
+                    folder: format!("已加载 {extra_mounted} 个自定义源"),
+                };
+            } else {
+                *mode.lock() = ModeInfo::Degraded {
+                    reason: err.to_string(),
+                };
+            }
+        }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ipc_failure_backoff_exponential_and_capped() {
+        assert_eq!(ipc_failure_backoff(1), Duration::from_millis(250));
+        assert_eq!(ipc_failure_backoff(2), Duration::from_millis(500));
+        assert_eq!(ipc_failure_backoff(3), Duration::from_millis(1000));
+        assert_eq!(ipc_failure_backoff(4), Duration::from_millis(2000));
+        assert_eq!(ipc_failure_backoff(5), Duration::from_millis(4000));
+        assert_eq!(ipc_failure_backoff(99), Duration::from_millis(4000));
+    }
+
+    #[test]
+    fn test_degraded_mode_is_considered_loaded() {
+        let m = ModeInfo::Degraded {
+            reason: "access denied".into(),
+        };
+        assert!(!matches!(m, ModeInfo::Initializing));
+        assert!(m.label().contains("access denied"));
+    }
 }

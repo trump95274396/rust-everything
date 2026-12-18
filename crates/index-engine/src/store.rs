@@ -129,11 +129,12 @@ impl HotEntry {
     }
 }
 
-/// Returns true only when `s` contains non-ASCII characters that participate in Unicode casing.
+/// Returns true only when `s` contains non-ASCII characters whose Unicode lowercasing differs from themselves
+/// (including uppercase and titlecase scalars such as `ῌ` U+1FCC -> U+1FC3).
 #[inline]
 pub fn has_cased_unicode(s: &str) -> bool {
     s.chars()
-        .any(|c| !c.is_ascii() && (c.is_uppercase() || c.is_lowercase()))
+        .any(|c| !c.is_ascii() && c.to_lowercase().ne(std::iter::once(c)))
 }
 
 /// Formats Windows `FILE_ATTRIBUTE_*` bitmask into compact Everything letters (e.g. `DRHSA`).
@@ -215,8 +216,23 @@ impl FrnLookup {
         let idx = record_index as usize;
         if idx < DENSE_FRN_LIMIT && idx <= self.primary.len().saturating_add(65_536) {
             if idx >= self.primary.len() {
+                let old_len = self.primary.len();
                 let new_cap = (idx + 1).min(DENSE_FRN_LIMIT);
                 self.primary.resize(new_cap, EMPTY_SLOT);
+                // Migrate any previously sparse keys that now fall within the expanded dense table.
+                if !self.sparse.is_empty() {
+                    let mut to_migrate: Vec<(u32, u32)> = Vec::new();
+                    for (&k, &v) in &self.sparse {
+                        let ku = k as usize;
+                        if ku >= old_len && ku < new_cap {
+                            to_migrate.push((k, v));
+                        }
+                    }
+                    for (k, v) in to_migrate {
+                        self.sparse.remove(&k);
+                        self.primary[k as usize] = v;
+                    }
+                }
             }
             if self.primary[idx] == EMPTY_SLOT {
                 self.primary[idx] = entry_id;
@@ -560,6 +576,13 @@ impl VolumeIndex {
         self.root_entry_id
     }
 
+    /// Returns `true` for the synthetic multi-root container root (e.g. multi-drive/UNC EFU
+    /// with `mount_point == ""`), which exists for tree invariants but must not appear as a search hit.
+    #[inline]
+    pub(crate) fn is_virtual_container_root(&self, entry_id: u32) -> bool {
+        entry_id == self.root_entry_id && self.identity.mount_point.is_empty()
+    }
+
     #[inline]
     pub fn hot_entry(&self, entry_id: u32) -> HotEntry {
         self.hot[entry_id as usize]
@@ -667,13 +690,29 @@ impl VolumeIndex {
             cur = next;
         }
 
-        out.push_str(&self.identity.mount_point);
-        if !reached_root {
-            out.push_str(r"\<orphan>");
-        }
-        for part in parts.iter().rev() {
-            out.push('\\');
-            out.push_str(part);
+        if !self.identity.mount_point.is_empty() {
+            out.push_str(&self.identity.mount_point);
+            if !reached_root {
+                out.push_str(r"\<orphan>");
+            }
+            for part in parts.iter().rev() {
+                out.push('\\');
+                out.push_str(part);
+            }
+        } else {
+            // Multi-root container (e.g. multi-drive / mixed-UNC EFU): top-level segment carries its own root prefix.
+            let mut first = true;
+            if !reached_root {
+                out.push_str("<orphan>");
+                first = false;
+            }
+            for part in parts.iter().rev() {
+                if !first {
+                    out.push('\\');
+                }
+                out.push_str(part);
+                first = false;
+            }
         }
     }
 
@@ -682,6 +721,8 @@ impl VolumeIndex {
         if p == NO_PARENT {
             if entry_id == self.root_entry_id {
                 String::new()
+            } else if self.identity.mount_point.is_empty() {
+                "<orphan>".to_string()
             } else {
                 format!(r"{}\<orphan>", self.identity.mount_point)
             }
@@ -758,9 +799,15 @@ impl VolumeIndex {
             }
         }
 
-        // Compute depths in O(N) via memoized walk.
+        self.recompute_depths();
+    }
+
+    /// Recomputes `depths` for all live entries in O(N) via memoized parent-chain walk.
+    pub(crate) fn recompute_depths(&mut self) {
+        let n = self.hot.len();
         const UNSET_DEPTH: u16 = u16::MAX;
-        self.depths.fill(UNSET_DEPTH);
+        self.depths.clear();
+        self.depths.resize(n, UNSET_DEPTH);
         if self.root_entry_id != NO_PARENT && (self.root_entry_id as usize) < n {
             self.depths[self.root_entry_id as usize] = 0;
         }
@@ -772,7 +819,7 @@ impl VolumeIndex {
             chain.clear();
             let mut cur = i as u32;
             let base_depth = loop {
-                if cur == NO_PARENT || (cur as usize) >= n {
+                if cur == NO_PARENT || (cur as usize) >= n || self.hot[cur as usize].is_deleted() {
                     break 0u16;
                 }
                 let d = self.depths[cur as usize];
@@ -798,26 +845,47 @@ impl VolumeIndex {
         }
     }
 
-    fn propagate_size_delta(&mut self, start_parent: u32, delta: i64) {
+    fn propagate_size_add(&mut self, start_parent: u32, delta: u64, skip_node: Option<u32>) {
         if delta == 0 {
             return;
         }
+        self.propagate_size_inner(start_parent, delta, true, skip_node);
+    }
+
+    fn propagate_size_sub(&mut self, start_parent: u32, delta: u64, skip_node: Option<u32>) {
+        if delta == 0 {
+            return;
+        }
+        self.propagate_size_inner(start_parent, delta, false, skip_node);
+    }
+
+    fn propagate_size_inner(
+        &mut self,
+        start_parent: u32,
+        delta: u64,
+        is_add: bool,
+        skip_node: Option<u32>,
+    ) {
         let mut cur = start_parent;
+        let mut visited: Vec<u32> = Vec::with_capacity(16);
+        if let Some(skip) = skip_node {
+            visited.push(skip);
+        }
         for _ in 0..MAX_PATH_DEPTH {
             if cur == NO_PARENT || (cur as usize) >= self.hot.len() {
                 break;
             }
-            let sz = &mut self.sizes[cur as usize];
-            if delta > 0 {
-                *sz = sz.saturating_add(delta as u64);
-            } else {
-                *sz = sz.saturating_sub(delta.unsigned_abs());
-            }
-            let next = self.parents[cur as usize];
-            if next == cur {
+            if self.hot[cur as usize].is_deleted() || visited.contains(&cur) {
                 break;
             }
-            cur = next;
+            visited.push(cur);
+            let sz = &mut self.sizes[cur as usize];
+            if is_add {
+                *sz = sz.saturating_add(delta);
+            } else {
+                *sz = sz.saturating_sub(delta);
+            }
+            cur = self.parents[cur as usize];
         }
     }
 
@@ -913,11 +981,35 @@ impl VolumeIndex {
     }
 
     fn resolve_dir_frn(&self, parent_ref: FileRef) -> u32 {
-        let rec = parent_ref.record_index() as u32;
-        self.frn_lookup
-            .get_all(rec)
+        let rec_u64 = parent_ref.record_index();
+        if rec_u64 == MFT_RECORD_ROOT
+            && self.root_entry_id != NO_PARENT
+            && (self.root_entry_id as usize) < self.hot.len()
+            && !self.hot[self.root_entry_id as usize].is_deleted()
+        {
+            return self.root_entry_id;
+        }
+        let rec = rec_u64 as u32;
+        let seq = parent_ref.sequence_number();
+        let candidates = self.frn_lookup.get_all(rec);
+        if seq != 0
+            && let Some(exact) = candidates.iter().copied().find(|&id| {
+                let idx = id as usize;
+                !self.hot[idx].is_deleted()
+                    && self.hot[idx].is_dir()
+                    && self.frn_seqs[idx] == seq
+            })
+        {
+            return exact;
+        }
+        candidates
             .into_iter()
-            .find(|&id| !self.hot[id as usize].is_deleted() && self.hot[id as usize].is_dir())
+            .find(|&id| {
+                let idx = id as usize;
+                !self.hot[idx].is_deleted()
+                    && self.hot[idx].is_dir()
+                    && (seq == 0 || self.frn_seqs[idx] == 0)
+            })
             .unwrap_or(NO_PARENT)
     }
 
@@ -947,7 +1039,10 @@ impl VolumeIndex {
         self.ctimes.push(ctime);
         self.file_attrs.push(attrs);
         self.child_counts.push(0);
-        let depth = if parent_id != NO_PARENT && (parent_id as usize) < self.depths.len() {
+        let parent_live = parent_id != NO_PARENT
+            && (parent_id as usize) < self.depths.len()
+            && !self.hot[parent_id as usize].is_deleted();
+        let depth = if parent_live {
             self.depths[parent_id as usize].saturating_add(1)
         } else {
             1
@@ -955,11 +1050,11 @@ impl VolumeIndex {
         self.depths.push(depth);
         self.frn_lookup.insert(rec_idx, entry_id);
 
-        if parent_id != NO_PARENT && (parent_id as usize) < self.child_counts.len() {
+        if parent_live {
             self.child_counts[parent_id as usize] =
                 self.child_counts[parent_id as usize].saturating_add(1);
             if stored_size > 0 {
-                self.propagate_size_delta(parent_id, stored_size as i64);
+                self.propagate_size_add(parent_id, stored_size, Some(entry_id));
             }
         }
         Ok(entry_id)
@@ -980,13 +1075,69 @@ impl VolumeIndex {
         let rec = self.frn_records[idx];
         self.frn_lookup.remove(rec, entry_id);
 
-        if old_parent != NO_PARENT && (old_parent as usize) < self.child_counts.len() {
+        if old_parent != NO_PARENT
+            && (old_parent as usize) < self.child_counts.len()
+            && !self.hot[old_parent as usize].is_deleted()
+        {
             self.child_counts[old_parent as usize] =
                 self.child_counts[old_parent as usize].saturating_sub(1);
             if old_size > 0 {
-                self.propagate_size_delta(old_parent, -(old_size as i64));
+                self.propagate_size_sub(old_parent, old_size, Some(entry_id));
             }
         }
+    }
+
+    #[inline]
+    fn name_eq_ci(&self, id: u32, target_name: &str, target_cu: bool) -> bool {
+        cmp_name_ci(
+            self.name_of(id),
+            self.hot[id as usize].has_cased_unicode(),
+            target_name,
+            target_cu,
+        ) == Ordering::Equal
+    }
+
+    fn retire_stale_seq_entries(&mut self, file_ref: FileRef) -> usize {
+        let seq = file_ref.sequence_number();
+        if seq == 0 || file_ref.record_index() == MFT_RECORD_ROOT {
+            return 0;
+        }
+        let stale_ids: Vec<u32> = self
+            .frn_lookup
+            .get_all(file_ref.record_index() as u32)
+            .into_iter()
+            .filter(|&id| {
+                let idx = id as usize;
+                !self.hot[idx].is_deleted()
+                    && self.frn_seqs[idx] != 0
+                    && self.frn_seqs[idx] != seq
+            })
+            .collect();
+        let count = stale_ids.len();
+        for stale in stale_ids {
+            self.mark_entry_deleted(stale);
+        }
+        count
+    }
+
+    fn find_matching_entry_exact(
+        &self,
+        file_ref: FileRef,
+        parent_id: u32,
+        name: &str,
+    ) -> Option<u32> {
+        let seq = file_ref.sequence_number();
+        let target_cu = has_cased_unicode(name);
+        self.frn_lookup
+            .get_all(file_ref.record_index() as u32)
+            .into_iter()
+            .find(|&id| {
+                let idx = id as usize;
+                !self.hot[idx].is_deleted()
+                    && (seq == 0 || self.frn_seqs[idx] == 0 || self.frn_seqs[idx] == seq)
+                    && self.parents[idx] == parent_id
+                    && self.name_eq_ci(id, name, target_cu)
+            })
     }
 
     fn find_matching_entry(
@@ -994,35 +1145,75 @@ impl VolumeIndex {
         file_ref: FileRef,
         parent_id: Option<u32>,
         name: Option<&str>,
+        allow_single_fallback: bool,
     ) -> Option<u32> {
+        let seq = file_ref.sequence_number();
+        let target_cu = name.is_some_and(has_cased_unicode);
         let candidates = self.frn_lookup.get_all(file_ref.record_index() as u32);
         let live: Vec<u32> = candidates
             .into_iter()
-            .filter(|&id| !self.hot[id as usize].is_deleted())
+            .filter(|&id| {
+                let idx = id as usize;
+                !self.hot[idx].is_deleted()
+                    && (seq == 0 || self.frn_seqs[idx] == 0 || self.frn_seqs[idx] == seq)
+            })
             .collect();
         if live.is_empty() {
             return None;
         }
         if let (Some(pid), Some(target_name)) = (parent_id, name)
             && let Some(&exact) = live.iter().find(|&&id| {
-                self.parents[id as usize] == pid
-                    && self.name_of(id).eq_ignore_ascii_case(target_name)
+                self.parents[id as usize] == pid && self.name_eq_ci(id, target_name, target_cu)
             })
         {
             return Some(exact);
         }
-        if let Some(target_name) = name
+        // Only fall back to name-only matching when parent could not be resolved (or caller permits rename fallback).
+        let parent_unresolved = matches!(parent_id, None | Some(NO_PARENT));
+        if (parent_unresolved || allow_single_fallback)
+            && let Some(target_name) = name
             && let Some(&by_name) = live
                 .iter()
-                .find(|&&id| self.name_of(id).eq_ignore_ascii_case(target_name))
+                .find(|&&id| self.name_eq_ci(id, target_name, target_cu))
         {
             return Some(by_name);
         }
-        if live.len() == 1 {
+        if allow_single_fallback && live.len() == 1 {
             Some(live[0])
         } else {
             None
         }
+    }
+
+    /// Updates the logical byte size of all live non-directory hard links matching `file_ref`
+    /// and propagates the size delta up to live ancestor directories.
+    ///
+    /// Returns `true` if at least one live file entry matched.
+    pub fn update_file_size(&mut self, file_ref: FileRef, new_size: u64) -> bool {
+        let seq = file_ref.sequence_number();
+        let ids = self.frn_lookup.get_all(file_ref.record_index() as u32);
+        let mut updated = false;
+        for id in ids {
+            let idx = id as usize;
+            if self.hot[idx].is_deleted() || self.hot[idx].is_dir() {
+                continue;
+            }
+            if seq != 0 && self.frn_seqs[idx] != 0 && self.frn_seqs[idx] != seq {
+                continue;
+            }
+            let old_sz = self.sizes[idx];
+            if old_sz != new_size {
+                self.sizes[idx] = new_size;
+                let parent_id = self.parents[idx];
+                if new_size > old_sz {
+                    self.propagate_size_add(parent_id, new_size - old_sz, Some(id));
+                } else {
+                    self.propagate_size_sub(parent_id, old_sz - new_size, Some(id));
+                }
+            }
+            updated = true;
+        }
+        updated
     }
 
     pub fn apply_usn_changes(
@@ -1030,8 +1221,23 @@ impl VolumeIndex {
         changes: &[UsnChange],
         new_usn: Option<i64>,
     ) -> Result<(ApplyUsnStats, Vec<FileRef>)> {
+        self.apply_usn_changes_with_size_lookup(changes, new_usn, |_, _| None)
+    }
+
+    /// Applies normalized USN changes while optionally refreshing modified file sizes via `size_lookup`
+    /// (invoked with `(file_ref, full_path)` on `MetadataChanged` for non-directory files).
+    pub fn apply_usn_changes_with_size_lookup<F>(
+        &mut self,
+        changes: &[UsnChange],
+        new_usn: Option<i64>,
+        mut size_lookup: F,
+    ) -> Result<(ApplyUsnStats, Vec<FileRef>)>
+    where
+        F: FnMut(FileRef, &str) -> Option<u64>,
+    {
         let mut stats = ApplyUsnStats::default();
         let mut hardlinks_to_sync = Vec::new();
+        let mut need_recompute_depths = false;
 
         for change in changes {
             match change {
@@ -1046,13 +1252,23 @@ impl VolumeIndex {
                     if file_ref.record_index() == MFT_RECORD_ROOT {
                         continue;
                     }
+                    // If the MFT record slot was reused with a new sequence number, retire stale zombies first.
+                    stats.deleted += self.retire_stale_seq_entries(*file_ref);
+
                     let parent_id = self.resolve_dir_frn(*parent_ref);
                     if let Some(existing) =
-                        self.find_matching_entry(*file_ref, Some(parent_id), Some(name))
+                        self.find_matching_entry_exact(*file_ref, parent_id, name)
                     {
-                        self.hot[existing as usize].update_file_attributes(*file_attributes);
-                        self.file_attrs[existing as usize] = *file_attributes;
-                        self.mtimes[existing as usize] = *timestamp;
+                        let idx = existing as usize;
+                        let attrs = *file_attributes
+                            | if self.hot[idx].is_dir() || *is_dir {
+                                FILE_ATTR_DIRECTORY
+                            } else {
+                                0
+                            };
+                        self.hot[idx].update_file_attributes(attrs);
+                        self.file_attrs[idx] = attrs;
+                        self.mtimes[idx] = *timestamp;
                     } else {
                         self.append_entry(
                             *file_ref,
@@ -1074,7 +1290,7 @@ impl VolumeIndex {
                 } => {
                     let parent_id = self.resolve_dir_frn(*parent_ref);
                     if let Some(existing) =
-                        self.find_matching_entry(*file_ref, Some(parent_id), Some(name))
+                        self.find_matching_entry(*file_ref, Some(parent_id), Some(name), false)
                     {
                         self.mark_entry_deleted(existing);
                         stats.deleted += 1;
@@ -1090,12 +1306,18 @@ impl VolumeIndex {
                     file_attributes,
                     timestamp,
                 } => {
+                    // Retire any stale-sequence zombie on slot reuse (e.g. CREATE|RENAME_OLD -> RENAME_NEW).
+                    stats.deleted += self.retire_stale_seq_entries(*file_ref);
+
                     let old_parent_id = old_parent_ref.map(|p| self.resolve_dir_frn(p));
                     let new_parent_id = self.resolve_dir_frn(*new_parent_ref);
 
-                    if let Some(existing) =
-                        self.find_matching_entry(*file_ref, old_parent_id, old_name.as_deref())
-                    {
+                    if let Some(existing) = self.find_matching_entry(
+                        *file_ref,
+                        old_parent_id,
+                        old_name.as_deref(),
+                        true,
+                    ) {
                         let idx = existing as usize;
                         let prev_parent = self.parents[idx];
                         let item_size = self.sizes[idx];
@@ -1107,30 +1329,43 @@ impl VolumeIndex {
                         self.hot[idx] =
                             HotEntry::new(new_loc, new_len, new_name, now_dir, attrs, self.volume_id);
                         self.file_attrs[idx] = attrs;
-                        self.parents[idx] = new_parent_id;
                         self.mtimes[idx] = *timestamp;
 
                         if prev_parent != new_parent_id {
                             if prev_parent != NO_PARENT
                                 && (prev_parent as usize) < self.child_counts.len()
+                                && !self.hot[prev_parent as usize].is_deleted()
                             {
                                 self.child_counts[prev_parent as usize] =
                                     self.child_counts[prev_parent as usize].saturating_sub(1);
                                 if item_size > 0 {
-                                    self.propagate_size_delta(prev_parent, -(item_size as i64));
+                                    self.propagate_size_sub(prev_parent, item_size, Some(existing));
                                 }
                             }
+                            self.parents[idx] = new_parent_id;
                             if new_parent_id != NO_PARENT
                                 && (new_parent_id as usize) < self.child_counts.len()
+                                && !self.hot[new_parent_id as usize].is_deleted()
                             {
                                 self.child_counts[new_parent_id as usize] =
                                     self.child_counts[new_parent_id as usize].saturating_add(1);
                                 if item_size > 0 {
-                                    self.propagate_size_delta(new_parent_id, item_size as i64);
+                                    self.propagate_size_add(
+                                        new_parent_id,
+                                        item_size,
+                                        Some(existing),
+                                    );
                                 }
                                 self.depths[idx] =
                                     self.depths[new_parent_id as usize].saturating_add(1);
+                            } else {
+                                self.depths[idx] = 1;
                             }
+                            if now_dir && self.child_counts[idx] > 0 {
+                                need_recompute_depths = true;
+                            }
+                        } else {
+                            self.parents[idx] = new_parent_id;
                         }
 
                         if idx < self.sorted_prefix_len {
@@ -1157,14 +1392,42 @@ impl VolumeIndex {
                     timestamp,
                     ..
                 } => {
-                    for id in self.frn_lookup.get_all(file_ref.record_index() as u32) {
+                    let seq = file_ref.sequence_number();
+                    let ids = self.frn_lookup.get_all(file_ref.record_index() as u32);
+                    let mut looked_up_size: Option<Option<u64>> = None;
+                    for id in ids {
                         let idx = id as usize;
-                        if !self.hot[idx].is_deleted() {
-                            self.hot[idx].update_file_attributes(*file_attributes);
-                            self.file_attrs[idx] = *file_attributes;
-                            self.mtimes[idx] = *timestamp;
-                            stats.metadata_updated += 1;
+                        if self.hot[idx].is_deleted() {
+                            continue;
                         }
+                        if seq != 0 && self.frn_seqs[idx] != 0 && self.frn_seqs[idx] != seq {
+                            continue;
+                        }
+                        let is_dir = self.hot[idx].is_dir();
+                        let attrs =
+                            *file_attributes | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
+                        self.hot[idx].update_file_attributes(attrs);
+                        self.file_attrs[idx] = attrs;
+                        self.mtimes[idx] = *timestamp;
+                        if !is_dir {
+                            let fresh_sz = *looked_up_size.get_or_insert_with(|| {
+                                let path = self.full_path(id);
+                                size_lookup(*file_ref, &path)
+                            });
+                            if let Some(new_sz) = fresh_sz {
+                                let old_sz = self.sizes[idx];
+                                if old_sz != new_sz {
+                                    self.sizes[idx] = new_sz;
+                                    let p = self.parents[idx];
+                                    if new_sz > old_sz {
+                                        self.propagate_size_add(p, new_sz - old_sz, Some(id));
+                                    } else {
+                                        self.propagate_size_sub(p, old_sz - new_sz, Some(id));
+                                    }
+                                }
+                            }
+                        }
+                        stats.metadata_updated += 1;
                     }
                 }
                 UsnChange::HardLinkChanged { file_ref } => {
@@ -1184,6 +1447,8 @@ impl VolumeIndex {
         if dirty_total > 4096 || self.deleted_count > delete_threshold {
             self.compact_and_resort()?;
             stats.compacted = true;
+        } else if need_recompute_depths {
+            self.recompute_depths();
         }
 
         Ok((stats, hardlinks_to_sync))
@@ -1209,14 +1474,18 @@ impl VolumeIndex {
             }) {
                 matched_existing.insert(keep_id);
                 let idx = keep_id as usize;
-                self.hot[idx].update_file_attributes(fresh.file_attributes);
-                self.file_attrs[idx] = fresh.file_attributes;
-                if !fresh.is_dir {
+                let is_dir = fresh.is_dir || self.hot[idx].is_dir();
+                let attrs = fresh.file_attributes | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
+                self.hot[idx].update_file_attributes(attrs);
+                self.file_attrs[idx] = attrs;
+                self.frn_seqs[idx] = fresh.file_ref.sequence_number();
+                if !is_dir {
                     let old_sz = self.sizes[idx];
                     self.sizes[idx] = fresh.size;
-                    let delta = fresh.size as i64 - old_sz as i64;
-                    if delta != 0 {
-                        self.propagate_size_delta(parent_id, delta);
+                    if fresh.size > old_sz {
+                        self.propagate_size_add(parent_id, fresh.size - old_sz, Some(keep_id));
+                    } else if old_sz > fresh.size {
+                        self.propagate_size_sub(parent_id, old_sz - fresh.size, Some(keep_id));
                     }
                 }
                 self.mtimes[idx] = fresh.mtime;
@@ -1405,5 +1674,314 @@ mod tests {
             .collect();
         assert!(live_names.contains(&r"C:\DirB\link2.dll".to_string()));
         assert!(!live_names.contains(&r"C:\DirA\link1.dll".to_string()));
+    }
+
+    #[test]
+    fn test_frn_lookup_migrates_sparse_entries_on_primary_resize() {
+        let mut lookup = FrnLookup::with_max_record(100);
+        // Far above primary.len() + 65_536 => stored in `sparse`.
+        lookup.insert(100_000, 42);
+        assert_eq!(lookup.get_primary(100_000), Some(42));
+        // Grow `primary` in steps past 100_000.
+        lookup.insert(50_000, 10);
+        lookup.insert(110_000, 99);
+        assert_eq!(lookup.get_primary(100_000), Some(42));
+        assert_eq!(lookup.get_all(100_000), vec![42]);
+        // Adding a hardlink on 100_000 must preserve 42 and push 43 into overflow.
+        lookup.insert(100_000, 43);
+        let all = lookup.get_all(100_000);
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&42) && all.contains(&43));
+        lookup.remove(100_000, 42);
+        assert_eq!(lookup.get_primary(100_000), Some(43));
+    }
+
+    #[test]
+    fn test_has_cased_unicode_titlecase_strict_weak_ordering() {
+        // U+1FCC (ῌ) is Titlecase -> lowercase U+1FC3 (ῃ).
+        assert!(has_cased_unicode("ῌ"));
+        let mut names = vec!["ῌa", "ῃb", "ῌb", "ῃa", "Za", "zb", "Üb", "üa"];
+        names.sort_unstable_by(|a, b| {
+            cmp_name_ci(a, has_cased_unicode(a), b, has_cased_unicode(b))
+        });
+        // Verify antisymmetry & transitivity over all triples.
+        for &a in &names {
+            for &b in &names {
+                let ab = cmp_name_ci(a, has_cased_unicode(a), b, has_cased_unicode(b));
+                let ba = cmp_name_ci(b, has_cased_unicode(b), a, has_cased_unicode(a));
+                assert_eq!(ab, ba.reverse(), "antisymmetry failed for {a} vs {b}");
+            }
+        }
+        for win in names.windows(2) {
+            assert!(
+                cmp_name_ci(
+                    win[0],
+                    has_cased_unicode(win[0]),
+                    win[1],
+                    has_cased_unicode(win[1])
+                )
+                .is_le()
+            );
+        }
+    }
+
+    #[test]
+    fn test_dir_aggregates_deleted_parent_large_sizes_cycles_and_move_depths() {
+        let entries = vec![
+            make_entry(5, 5, ".", true, 0, 100),
+            make_entry(10, 5, "Grand", true, 0, 100),
+            make_entry(20, 10, "Parent", true, 0, 100),
+            make_entry(30, 20, "ChildDir", true, 0, 100),
+            make_entry(40, 30, "leaf.bin", false, 500, 100),
+            make_entry(50, 10, "OtherDir", true, 0, 100),
+            make_entry(60, 50, "sibling.bin", false, 300, 100),
+        ];
+        let mut index = VolumeIndex::from_mft_entries(test_identity(), None, entries, 0).unwrap();
+
+        let grand = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "Grand")
+            .unwrap();
+        let parent = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "Parent")
+            .unwrap();
+        let child_dir = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "ChildDir")
+            .unwrap();
+        let leaf = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "leaf.bin")
+            .unwrap();
+        assert_eq!(index.size_of(grand), 800);
+        assert_eq!(index.depth_of(leaf), 4);
+
+        // Move non-empty Parent directly under root -> Parent depth 1, ChildDir 2, leaf 3!
+        index
+            .apply_usn_changes(
+                &[UsnChange::Rename {
+                    file_ref: FileRef::new(20, 1),
+                    old_parent_ref: Some(FileRef::new(10, 1)),
+                    old_name: Some("Parent".into()),
+                    new_parent_ref: FileRef::new(5, 1),
+                    new_name: "Parent".into(),
+                    is_dir: true,
+                    file_attributes: FILE_ATTR_DIRECTORY,
+                    timestamp: 200,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(index.size_of(grand), 300);
+        assert_eq!(index.depth_of(parent), 1);
+        assert_eq!(index.depth_of(child_dir), 2);
+        assert_eq!(index.depth_of(leaf), 3);
+
+        // Delete Parent first, then ChildDir/leaf -> root size must NOT double-subtract!
+        let root = index.root_entry_id();
+        assert_eq!(index.size_of(root), 800);
+        index
+            .apply_usn_changes(
+                &[
+                    UsnChange::Delete {
+                        file_ref: FileRef::new(20, 1),
+                        parent_ref: FileRef::new(5, 1),
+                        name: "Parent".into(),
+                    },
+                    UsnChange::Delete {
+                        file_ref: FileRef::new(30, 1),
+                        parent_ref: FileRef::new(20, 1),
+                        name: "ChildDir".into(),
+                    },
+                    UsnChange::Delete {
+                        file_ref: FileRef::new(40, 1),
+                        parent_ref: FileRef::new(30, 1),
+                        name: "leaf.bin".into(),
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(index.size_of(root), 300);
+
+        // Large u64 size >= i64::MAX does not overflow or invert sign.
+        let huge = (i64::MAX as u64) + 1234;
+        assert!(index.update_file_size(FileRef::new(60, 1), huge));
+        assert_eq!(index.size_of(grand), huge);
+        assert!(index.update_file_size(FileRef::new(60, 1), 100));
+        assert_eq!(index.size_of(grand), 100);
+
+        // 2-node parent cycle terminates immediately without looping 512x.
+        let other = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "OtherDir")
+            .unwrap();
+        index.parents[grand as usize] = other;
+        index.parents[other as usize] = grand;
+        let before_grand = index.size_of(grand);
+        let before_other = index.size_of(other);
+        index.propagate_size_add(grand, 50, None);
+        assert_eq!(index.size_of(grand), before_grand + 50);
+        assert_eq!(index.size_of(other), before_other + 50);
+    }
+
+    #[test]
+    fn test_usn_sequence_reuse_hardlink_isolation_dir_attr_and_size_refresh() {
+        let entries = vec![
+            make_entry(5, 5, ".", true, 0, 100),
+            make_entry(10, 5, "DirA", true, 0, 100),
+            make_entry(11, 5, "DirB", true, 0, 100),
+            make_entry(50, 10, "orig.txt", false, 100, 100),
+        ];
+        let mut index = VolumeIndex::from_mft_entries(test_identity(), None, entries, 0).unwrap();
+
+        // 1. MFT slot reuse: Create rec=50 with seq=2 retires stale seq=1 and creates new entry.
+        index
+            .apply_usn_changes(
+                &[UsnChange::Create {
+                    file_ref: FileRef::new(50, 2),
+                    parent_ref: FileRef::new(11, 1),
+                    name: "reused.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    timestamp: 200,
+                }],
+                None,
+            )
+            .unwrap();
+
+        // Stale Delete with old seq=1 must NOT delete the live seq=2 file!
+        index
+            .apply_usn_changes(
+                &[UsnChange::Delete {
+                    file_ref: FileRef::new(50, 1),
+                    parent_ref: FileRef::new(11, 1),
+                    name: "reused.txt".into(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        // Delete with wrong name on seq=2 must NOT delete via wildcard fallback!
+        index
+            .apply_usn_changes(
+                &[UsnChange::Delete {
+                    file_ref: FileRef::new(50, 2),
+                    parent_ref: FileRef::new(10, 1),
+                    name: "other_link.txt".into(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        let reused_id = (0..index.len_slots() as u32)
+            .find(|&i| !index.hot_entry(i).is_deleted() && index.name_of(i) == "reused.txt")
+            .unwrap();
+
+        // 2. MetadataChanged on a directory preserves FILE_ATTR_DIRECTORY even if attrs omits it;
+        //    and MetadataChanged on a file refreshes size via callback!
+        index
+            .apply_usn_changes_with_size_lookup(
+                &[
+                    UsnChange::MetadataChanged {
+                        file_ref: FileRef::new(11, 1),
+                        parent_ref: FileRef::new(5, 1),
+                        name: "DirB".into(),
+                        is_dir: true,
+                        file_attributes: FILE_ATTR_HIDDEN,
+                        timestamp: 300,
+                    },
+                    UsnChange::MetadataChanged {
+                        file_ref: FileRef::new(50, 2),
+                        parent_ref: FileRef::new(11, 1),
+                        name: "reused.txt".into(),
+                        is_dir: false,
+                        file_attributes: FILE_ATTR_ARCHIVE,
+                        timestamp: 300,
+                    },
+                ],
+                None,
+                |frn, _| (frn == FileRef::new(50, 2)).then_some(4096),
+            )
+            .unwrap();
+
+        let dir_b = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "DirB")
+            .unwrap();
+        assert_ne!(index.file_attrs_of(dir_b) & FILE_ATTR_DIRECTORY, 0);
+        assert_eq!(index.size_of(reused_id), 4096);
+        assert_eq!(index.size_of(dir_b), 4096);
+    }
+
+    #[test]
+    fn test_usn_unicode_case_matching_and_rename_retires_stale_seq_zombie() {
+        let entries = vec![
+            make_entry(5, 5, ".", true, 0, 100),
+            make_entry(10, 5, "DirA", true, 0, 100),
+            make_entry(11, 5, "DirB", true, 0, 100),
+            make_entry(60, 10, "ÜBER.txt", false, 200, 100),
+            make_entry(70, 10, "stale_zombie.txt", false, 500, 100),
+        ];
+        let mut index = VolumeIndex::from_mft_entries(test_identity(), None, entries, 0).unwrap();
+
+        let dir_a = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "DirA")
+            .unwrap();
+        assert_eq!(index.size_of(dir_a), 700);
+        assert_eq!(index.child_count_of(dir_a), 2);
+
+        // 1. USN Create with lowercase Unicode `über.txt` matches existing `ÜBER.txt` (no duplicate).
+        let (st_create, _) = index
+            .apply_usn_changes(
+                &[UsnChange::Create {
+                    file_ref: FileRef::new(60, 1),
+                    parent_ref: FileRef::new(10, 1),
+                    name: "über.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE | FILE_ATTR_HIDDEN,
+                    timestamp: 200,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(st_create.created, 0);
+
+        // USN Delete with lowercase Unicode `über.txt` removes `ÜBER.txt` cleanly.
+        let (st_del, _) = index
+            .apply_usn_changes(
+                &[UsnChange::Delete {
+                    file_ref: FileRef::new(60, 1),
+                    parent_ref: FileRef::new(10, 1),
+                    name: "über.txt".into(),
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(st_del.deleted, 1);
+        assert_eq!(index.size_of(dir_a), 500);
+        assert_eq!(index.child_count_of(dir_a), 1);
+
+        // 2. Slot reuse arriving directly as `UsnChange::Rename` (seq=2) must retire stale seq=1 zombie.
+        let (st_ren, _) = index
+            .apply_usn_changes(
+                &[UsnChange::Rename {
+                    file_ref: FileRef::new(70, 2),
+                    old_parent_ref: Some(FileRef::new(10, 1)),
+                    old_name: Some("temp_new.tmp".into()),
+                    new_parent_ref: FileRef::new(11, 1),
+                    new_name: "born_renamed.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    timestamp: 300,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(st_ren.deleted, 1);
+        assert_eq!(st_ren.created, 1);
+        assert_eq!(index.size_of(dir_a), 0);
+        assert_eq!(index.child_count_of(dir_a), 0);
+        let live_paths: Vec<String> = (0..index.len_slots() as u32)
+            .filter(|&i| !index.hot_entry(i).is_deleted())
+            .map(|i| index.full_path(i))
+            .collect();
+        assert!(!live_paths.iter().any(|p| p.contains("stale_zombie.txt")));
+        assert!(live_paths.iter().any(|p| p == r"C:\DirB\born_renamed.txt"));
     }
 }

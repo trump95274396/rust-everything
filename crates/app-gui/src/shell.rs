@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, HANDLE, HWND, POINT,
-    S_OK,
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, GlobalFree, HANDLE,
+    HWND, LPARAM, LRESULT, POINT, S_OK, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::IDataObject;
@@ -15,17 +15,22 @@ use windows::Win32::System::Ole::{
     IDropSource, IDropSource_Impl,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Controls::HIMAGELIST;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, HIMAGELIST, MEASUREITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, CMF_NORMAL, DROPFILES, IContextMenu, IShellFolder,
-    SHBindToParent, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHFILEINFOW,
-    SHGetFileInfoW, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW,
+    CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, CMF_NORMAL, DROPFILES, DefSubclassProc,
+    IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, RemoveWindowSubclass, SHBindToParent,
+    SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHFILEINFOW, SHGetFileInfoW,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    CreatePopupMenu, DestroyMenu, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    WM_NCDESTROY, WM_NULL,
 };
-use windows::core::{HRESULT, PCSTR, PCWSTR, implement, w};
+use windows::core::{HRESULT, Interface, PCSTR, PCWSTR, implement, w};
+
+const CONTEXT_MENU_SUBCLASS_ID: usize = 0x5245_434D;
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -155,11 +160,12 @@ pub fn reveal_in_explorer(path: &str) {
     }
 }
 
-/// Copies a UTF-16 string to the Windows clipboard (`CF_UNICODETEXT`).
+/// Copies a UTF-16 string to the Windows clipboard (`CF_UNICODETEXT`), freeing `HGLOBAL` on any error.
 pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
     let wide = to_wide_null(text);
     let byte_len = wide.len() * 2;
-    // SAFETY: Allocates moveable global memory, copies UTF-16 text, transfers ownership to Windows clipboard.
+    // SAFETY: Allocates moveable global memory, copies UTF-16 text, transfers ownership to clipboard on success,
+    // or frees it via `GlobalFree` on any failure path.
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return false;
@@ -170,15 +176,19 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u16;
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-            let _ = GlobalUnlock(hmem);
-            let ok = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok();
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
             let _ = CloseClipboard();
-            return ok;
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(hmem));
         }
         let _ = CloseClipboard();
-        false
+        ok
     }
 }
 
@@ -196,7 +206,8 @@ pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) -> bool {
 
     let header_len = size_of::<DROPFILES>();
     let total_bytes = header_len + wide_list.len() * 2;
-    // SAFETY: Constructs standard `DROPFILES` + double-null UTF-16 list for `CF_HDROP`.
+    // SAFETY: Constructs standard `DROPFILES` + double-null UTF-16 list for `CF_HDROP`,
+    // freeing `HGLOBAL` on any error path.
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return false;
@@ -207,35 +218,94 @@ pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) -> bool {
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u8;
-        if !ptr.is_null() {
-            let df = DROPFILES {
-                pFiles: header_len as u32,
-                pt: POINT { x: 0, y: 0 },
-                fNC: false.into(),
-                fWide: true.into(),
-            };
-            std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, ptr, header_len);
-            std::ptr::copy_nonoverlapping(
-                wide_list.as_ptr() as *const u8,
-                ptr.add(header_len),
-                wide_list.len() * 2,
-            );
-            let _ = GlobalUnlock(hmem);
-            let ok = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).is_ok();
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
             let _ = CloseClipboard();
-            return ok;
+            return false;
+        }
+        let df = DROPFILES {
+            pFiles: header_len as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: false.into(),
+            fWide: true.into(),
+        };
+        std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, ptr, header_len);
+        std::ptr::copy_nonoverlapping(
+            wide_list.as_ptr() as *const u8,
+            ptr.add(header_len),
+            wide_list.len() * 2,
+        );
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(hmem));
         }
         let _ = CloseClipboard();
-        false
+        ok
     }
 }
 
-/// Shows the authentic Windows Explorer right-click shell context menu (`IContextMenu`) for `path`.
+struct ContextMenuMsgForwarder {
+    cm2: Option<IContextMenu2>,
+    cm3: Option<IContextMenu3>,
+}
+
+unsafe extern "system" fn context_menu_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        unsafe {
+            let _ = RemoveWindowSubclass(
+                hwnd,
+                Some(context_menu_subclass_proc),
+                CONTEXT_MENU_SUBCLASS_ID,
+            );
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+    }
+    if ref_data != 0 {
+        let should_forward = match msg {
+            WM_DRAWITEM => {
+                lparam.0 != 0
+                    && unsafe { (*(lparam.0 as *const DRAWITEMSTRUCT)).CtlType == ODT_MENU }
+            }
+            WM_MEASUREITEM => {
+                lparam.0 != 0
+                    && unsafe { (*(lparam.0 as *const MEASUREITEMSTRUCT)).CtlType == ODT_MENU }
+            }
+            WM_INITMENUPOPUP | WM_MENUCHAR => true,
+            _ => false,
+        };
+        if should_forward {
+            let fwd = unsafe { &*(ref_data as *const ContextMenuMsgForwarder) };
+            if let Some(ref cm3) = fwd.cm3 {
+                let mut res = LRESULT(0);
+                if unsafe { cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut res)) }.is_ok() {
+                    return res;
+                }
+            } else if msg != WM_MENUCHAR
+                && let Some(ref cm2) = fwd.cm2
+                && unsafe { cm2.HandleMenuMsg(msg, wparam, lparam) }.is_ok()
+            {
+                return LRESULT(0);
+            }
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Shows the authentic Windows Explorer right-click shell context menu (`IContextMenu`/`2`/`3`) for `path`.
 pub fn show_explorer_context_menu(hwnd: HWND, path: &str, pt: POINT) -> bool {
     let path_w = to_wide_null(path);
     let mut full_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
 
-    // SAFETY: Uses COM Shell interfaces (`SHParseDisplayName` -> `SHBindToParent` -> `IContextMenu`).
+    // SAFETY: Uses COM Shell interfaces (`SHParseDisplayName` -> `SHBindToParent` -> `IContextMenu`),
+    // forwarding menu owner-draw/submenu messages through `IContextMenu2`/`IContextMenu3`.
     unsafe {
         if SHParseDisplayName(PCWSTR(path_w.as_ptr()), None, &mut full_pidl, 0, None).is_err()
             || full_pidl.is_null()
@@ -250,6 +320,10 @@ pub fn show_explorer_context_menu(hwnd: HWND, path: &str, pt: POINT) -> bool {
             windows::Win32::System::Com::CoTaskMemFree(Some(full_pidl as *const c_void));
             return false;
         };
+        if child_pidl.is_null() {
+            windows::Win32::System::Com::CoTaskMemFree(Some(full_pidl as *const c_void));
+            return false;
+        }
 
         let child_arr = [child_pidl as *const ITEMIDLIST];
         let cm_res: windows::core::Result<IContextMenu> =
@@ -267,6 +341,19 @@ pub fn show_explorer_context_menu(hwnd: HWND, path: &str, pt: POINT) -> bool {
         const ID_FIRST: u32 = 1;
         const ID_LAST: u32 = 0x7FFF;
         if cm.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, CMF_NORMAL).is_ok() {
+            let fwd = ContextMenuMsgForwarder {
+                cm2: cm.cast::<IContextMenu2>().ok(),
+                cm3: cm.cast::<IContextMenu3>().ok(),
+            };
+            let installed = SetWindowSubclass(
+                hwnd,
+                Some(context_menu_subclass_proc),
+                CONTEXT_MENU_SUBCLASS_ID,
+                &fwd as *const ContextMenuMsgForwarder as usize,
+            )
+            .as_bool();
+
+            let _ = SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenuEx(
                 hmenu,
                 (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
@@ -275,6 +362,16 @@ pub fn show_explorer_context_menu(hwnd: HWND, path: &str, pt: POINT) -> bool {
                 hwnd,
                 None,
             );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+
+            if installed {
+                let _ = RemoveWindowSubclass(
+                    hwnd,
+                    Some(context_menu_subclass_proc),
+                    CONTEXT_MENU_SUBCLASS_ID,
+                );
+            }
+
             if cmd.0 > 0 {
                 let offset = (cmd.0 as u32).saturating_sub(ID_FIRST) as usize;
                 let ici = CMINVOKECOMMANDINFOEX {
@@ -332,7 +429,9 @@ pub fn start_file_drag(hwnd: HWND, path: &str) {
             return;
         }
         let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        if let Ok(folder) = SHBindToParent::<IShellFolder>(full_pidl, Some(&mut child_pidl)) {
+        if let Ok(folder) = SHBindToParent::<IShellFolder>(full_pidl, Some(&mut child_pidl))
+            && !child_pidl.is_null()
+        {
             let child_arr = [child_pidl as *const ITEMIDLIST];
             if let Ok(data_obj) = folder.GetUIObjectOf::<IDataObject>(hwnd, &child_arr, None) {
                 let drop_source: IDropSource = SimpleDropSource.into();

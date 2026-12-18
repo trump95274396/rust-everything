@@ -4,9 +4,9 @@
 //! - High-resolution `IShellItemImageFactory` image/media thumbnail & metadata card fallback
 
 use crate::shell::to_wide_null;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, draw_text_safe};
 use crate::thumbnails::{ThumbCache, draw_bitmap_fit};
-use index_engine::{SearchRow, format_attributes, format_filetime};
+use index_engine::{SearchRow, format_attributes, format_filetime, local_utc_offset_secs};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Read;
@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
-    DT_SINGLELINE, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FONT_CLIP_PRECISION,
+    DT_SINGLELINE, DT_WORDBREAK, DeleteDC, DeleteObject, FONT_CLIP_PRECISION,
     FONT_OUTPUT_PRECISION, FW_NORMAL, FillRect, HDC, HFONT, InvalidateRect, LineTo, MoveToEx,
     PS_SOLID, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -45,28 +45,13 @@ pub struct PreviewPane {
     pub content: PreviewContent,
     active_handler: Option<IPreviewHandler>,
     mono_font: HFONT,
+    dpi: u32,
 }
 
 impl PreviewPane {
-    pub fn new(visible: bool, width: i32) -> Self {
-        let mono_font = unsafe {
-            CreateFontW(
-                -13,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                FONT_OUTPUT_PRECISION(0),
-                FONT_CLIP_PRECISION(0),
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Consolas"),
-            )
-        };
+    pub fn new(visible: bool, width: i32, dpi: u32) -> Self {
+        let dpi = dpi.max(96);
+        let mono_font = create_mono_font(dpi);
         Self {
             visible,
             width: width.clamp(220, 680),
@@ -75,6 +60,27 @@ impl PreviewPane {
             content: PreviewContent::Empty,
             active_handler: None,
             mono_font,
+            dpi,
+        }
+    }
+
+    pub fn set_dpi(&mut self, dpi: u32) {
+        let dpi = dpi.max(96);
+        if self.dpi == dpi {
+            return;
+        }
+        self.dpi = dpi;
+        unsafe {
+            if !self.mono_font.is_invalid() {
+                let _ = DeleteObject(self.mono_font.into());
+            }
+        }
+        self.mono_font = create_mono_font(dpi);
+        if let Some(ref handler) = self.active_handler {
+            let content_rc = self.com_content_rect();
+            unsafe {
+                let _ = handler.SetRect(&content_rc);
+            }
         }
     }
 
@@ -84,10 +90,17 @@ impl PreviewPane {
                 let _ = handler.Unload();
             }
         }
+        self.current_row = None;
+        self.content = PreviewContent::Empty;
     }
 
     pub fn set_rect(&mut self, rc: RECT) {
-        self.rect = rc;
+        self.rect = RECT {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right.max(rc.left),
+            bottom: rc.bottom.max(rc.top),
+        };
         if let Some(ref handler) = self.active_handler {
             let content_rc = self.com_content_rect();
             unsafe {
@@ -97,21 +110,32 @@ impl PreviewPane {
     }
 
     fn com_content_rect(&self) -> RECT {
+        let hdr_h = (86 * self.dpi.max(96) as i32) / 96;
+        let left = (self.rect.left + 1).min(self.rect.right);
+        let top = (self.rect.top + hdr_h + 2).min(self.rect.bottom);
         RECT {
-            left: self.rect.left + 1,
-            top: self.rect.top + 88,
+            left,
+            top,
             right: self.rect.right,
             bottom: self.rect.bottom,
         }
     }
 
     pub fn set_row(&mut self, parent_hwnd: HWND, row: Option<SearchRow>) {
+        if !self.visible {
+            self.unload_handler();
+            return;
+        }
+
         let same = match (&self.current_row, &row) {
             (Some(a), Some(b)) => a.full_path == b.full_path,
             (None, None) => true,
             _ => false,
         };
-        if same {
+        if same && !matches!(self.content, PreviewContent::Empty) {
+            return;
+        }
+        if same && row.is_none() {
             return;
         }
 
@@ -123,10 +147,6 @@ impl PreviewPane {
             self.invalidate(parent_hwnd);
             return;
         };
-
-        if !self.visible {
-            return;
-        }
 
         if r.is_dir {
             self.content = PreviewContent::ImageOrMeta;
@@ -150,13 +170,12 @@ impl PreviewPane {
         }
 
         // Try native Windows Shell IPreviewHandler (PDF, Office, HTML, etc.).
+        let com_rc = self.com_content_rect();
         if !ext.is_empty()
-            && let Some(handler) = try_load_shell_preview_handler(
-                parent_hwnd,
-                &r.full_path,
-                &ext,
-                self.com_content_rect(),
-            )
+            && com_rc.right > com_rc.left
+            && com_rc.bottom > com_rc.top
+            && let Some(handler) =
+                try_load_shell_preview_handler(parent_hwnd, &r.full_path, &ext, com_rc)
         {
             self.active_handler = Some(handler);
             self.content = PreviewContent::ShellCom;
@@ -177,7 +196,7 @@ impl PreviewPane {
     }
 
     pub fn invalidate(&self, parent_hwnd: HWND) {
-        if self.visible && self.rect.right > self.rect.left {
+        if self.visible && self.rect.right > self.rect.left && self.rect.bottom > self.rect.top {
             unsafe {
                 let _ = InvalidateRect(Some(parent_hwnd), Some(&self.rect), false);
             }
@@ -196,13 +215,21 @@ impl PreviewPane {
         if !self.visible || self.rect.right <= self.rect.left || self.rect.bottom <= self.rect.top {
             return;
         }
+        let dpi = dpi.max(96);
         let w = (self.rect.right - self.rect.left).max(1);
         let h = (self.rect.bottom - self.rect.top).max(1);
         let sc = |px: i32| (px * dpi as i32) / 96;
 
         unsafe {
             let mem = CreateCompatibleDC(Some(hdc));
+            if mem.is_invalid() {
+                return;
+            }
             let bmp = CreateCompatibleBitmap(hdc, w, h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem);
+                return;
+            }
             let old_bmp = SelectObject(mem, bmp.into());
 
             let full = RECT {
@@ -233,12 +260,9 @@ impl PreviewPane {
                     right: w - sc(16),
                     bottom: h / 2 + sc(24),
                 };
-                let mut msg: Vec<u16> = "选择文件以预览内容 (Alt+P 关闭预览窗格)"
-                    .encode_utf16()
-                    .collect();
-                let _ = DrawTextW(
+                let _ = draw_text_safe(
                     mem,
-                    &mut msg,
+                    "选择文件以预览内容 (Alt+P 关闭预览窗格)",
                     &mut trc,
                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
                 );
@@ -250,7 +274,7 @@ impl PreviewPane {
                 return;
             };
 
-            // Metadata header section (top 86px).
+            // Metadata header section (top 86px scaled by DPI).
             let hdr_h = sc(86);
             let old_f = SelectObject(mem, font_bold.into());
             SetTextColor(mem, palette.text_fg);
@@ -260,16 +284,16 @@ impl PreviewPane {
                 right: w - sc(14),
                 bottom: sc(32),
             };
-            let mut nw: Vec<u16> = row.name.encode_utf16().collect();
-            let _ = DrawTextW(
+            let _ = draw_text_safe(
                 mem,
-                &mut nw,
+                &row.name,
                 &mut name_rc,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
             let _ = SelectObject(mem, font_small.into());
             SetTextColor(mem, palette.muted_fg);
+            let tz_off = local_utc_offset_secs();
             let meta_line1 = format!(
                 "{}  ·  修改 {}  ·  属性 {}",
                 if row.is_dir {
@@ -277,7 +301,7 @@ impl PreviewPane {
                 } else {
                     format_bytes(row.size)
                 },
-                format_filetime(row.mtime, 8 * 3600),
+                format_filetime(row.mtime, tz_off),
                 format_attributes(row.file_attributes)
             );
             let mut m1_rc = RECT {
@@ -286,10 +310,9 @@ impl PreviewPane {
                 right: w - sc(14),
                 bottom: sc(56),
             };
-            let mut m1w: Vec<u16> = meta_line1.encode_utf16().collect();
-            let _ = DrawTextW(
+            let _ = draw_text_safe(
                 mem,
-                &mut m1w,
+                &meta_line1,
                 &mut m1_rc,
                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
@@ -300,10 +323,9 @@ impl PreviewPane {
                 right: w - sc(14),
                 bottom: sc(78),
             };
-            let mut pw: Vec<u16> = row.parent_path.encode_utf16().collect();
-            let _ = DrawTextW(
+            let _ = draw_text_safe(
                 mem,
-                &mut pw,
+                &row.parent_path,
                 &mut path_rc,
                 DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX,
             );
@@ -337,10 +359,9 @@ impl PreviewPane {
                     let _ = SelectObject(mem, self.mono_font.into());
                     SetTextColor(mem, palette.text_fg);
                     let mut trc = body_rc;
-                    let mut tw: Vec<u16> = text.encode_utf16().collect();
-                    let _ = DrawTextW(
+                    let _ = draw_text_safe(
                         mem,
-                        &mut tw,
+                        text,
                         &mut trc,
                         DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
                     );
@@ -355,7 +376,7 @@ impl PreviewPane {
                     if thumb_rc.bottom > thumb_rc.top + 32
                         && let Some(tbmp) = thumbs.get_or_request(&row.full_path, 320)
                     {
-                        draw_bitmap_fit(mem, tbmp, thumb_rc);
+                        draw_bitmap_fit(mem, &tbmp, thumb_rc);
                     }
                     let info_y = (thumb_rc.bottom + sc(12)).min(h - sc(42));
                     let mut info_rc = RECT {
@@ -366,13 +387,12 @@ impl PreviewPane {
                     };
                     let info = format!(
                         "创建时间：{}\n完整路径：{}",
-                        format_filetime(row.ctime, 8 * 3600),
+                        format_filetime(row.ctime, tz_off),
                         row.full_path
                     );
-                    let mut iw: Vec<u16> = info.encode_utf16().collect();
-                    let _ = DrawTextW(
+                    let _ = draw_text_safe(
                         mem,
-                        &mut iw,
+                        &info,
                         &mut info_rc,
                         DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
                     );
@@ -383,7 +403,7 @@ impl PreviewPane {
             let _ = SelectObject(mem, old_f);
             // When COM IPreviewHandler owns the lower area, only blit our top metadata header!
             let blit_h = if matches!(self.content, PreviewContent::ShellCom) {
-                hdr_h + 1
+                (hdr_h + 1).min(h)
             } else {
                 h
             };
@@ -416,6 +436,28 @@ impl Drop for PreviewPane {
     }
 }
 
+fn create_mono_font(dpi: u32) -> HFONT {
+    let height = -((13 * dpi.max(96) as i32) / 96).max(9);
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Consolas"),
+        )
+    }
+}
+
 fn try_load_shell_preview_handler(
     parent_hwnd: HWND,
     full_path: &str,
@@ -434,8 +476,14 @@ fn try_load_shell_preview_handler(
         init_file
             .Initialize(PCWSTR(path_w.as_ptr()), STGM_READ.0)
             .ok()?;
-        handler.SetWindow(parent_hwnd, &rc).ok()?;
-        handler.DoPreview().ok()?;
+        if handler.SetWindow(parent_hwnd, &rc).is_err() {
+            let _ = handler.Unload();
+            return None;
+        }
+        if handler.DoPreview().is_err() {
+            let _ = handler.Unload();
+            return None;
+        }
         Some(handler)
     }
 }
@@ -538,17 +586,40 @@ fn is_image_ext(ext: &str) -> bool {
     )
 }
 
-fn read_utf8_preview(path: &str) -> Option<String> {
-    let mut f = File::open(Path::new(path)).ok()?;
-    let mut buf = vec![0u8; MAX_TEXT_PREVIEW_BYTES];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
+fn decode_utf8_preview_bytes(buf: &[u8], truncated: bool) -> Option<String> {
     // Reject obvious binary files containing NUL bytes.
     if buf.contains(&0) {
         return None;
     }
-    let s = String::from_utf8(buf).ok()?;
-    Some(s.replace('\t', "    "))
+    let text = match std::str::from_utf8(buf) {
+        Ok(valid) => valid,
+        Err(err) => {
+            // If truncated at the 64 KiB boundary mid-character (common in CJK UTF-8),
+            // trim the trailing incomplete codepoint instead of rejecting the file.
+            if truncated && err.error_len().is_none() {
+                std::str::from_utf8(&buf[..err.valid_up_to()]).ok()?
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(text.replace('\t', "    "))
+}
+
+fn read_utf8_preview(path: &str) -> Option<String> {
+    let mut f = File::open(Path::new(path)).ok()?;
+    let mut buf = vec![0u8; MAX_TEXT_PREVIEW_BYTES];
+    let mut total = 0usize;
+    while total < MAX_TEXT_PREVIEW_BYTES {
+        match f.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let truncated = total == MAX_TEXT_PREVIEW_BYTES;
+    decode_utf8_preview_bytes(&buf[..total], truncated)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -564,5 +635,39 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_utf8_preview_trims_truncated_cjk_tail() {
+        let mut bytes = "你好世界".as_bytes().to_vec();
+        // Append only the first 2 bytes of a 3-byte UTF-8 CJK character ("中" = E4 B8 AD)
+        bytes.extend_from_slice(&[0xE4, 0xB8]);
+        assert_eq!(decode_utf8_preview_bytes(&bytes, true), Some("你好世界".into()));
+        // If not truncated, incomplete UTF-8 is genuinely invalid
+        assert_eq!(decode_utf8_preview_bytes(&bytes, false), None);
+        // Binary files with NUL are rejected
+        assert_eq!(decode_utf8_preview_bytes(b"hello\0world", true), None);
+    }
+
+    #[test]
+    fn test_preview_com_rect_scales_with_dpi() {
+        let mut p = PreviewPane::new(true, 320, 192);
+        p.set_rect(RECT {
+            left: 100,
+            top: 50,
+            right: 420,
+            bottom: 600,
+        });
+        let com_rc = p.com_content_rect();
+        // 86 * 192 / 96 = 172, + 2 = 174
+        assert_eq!(com_rc.top, 50 + 174);
+        assert_eq!(com_rc.left, 101);
+        assert_eq!(com_rc.right, 420);
+        assert_eq!(com_rc.bottom, 600);
     }
 }
