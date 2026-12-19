@@ -282,29 +282,43 @@ pub fn resolve_and_open_indexed_file(
     }
 
     // Pre-check containment BEFORE touching the filesystem so unindexed/mapped network drives
-    // are never probed by LocalSystem.
-    let pre_drive_match = live_roots.iter().any(|r| {
-        // Allow canonicalization if path shares at least the drive letter of an indexed root
-        // (for `..` normalization) OR is directly within the root. Wait: reject unindexed drives outright!
+    // are never probed by LocalSystem. Allow 8.3 short-name paths (containing `~`, such as
+    // `C:\Users\RUNNER~1\...`) on an indexed drive to proceed to canonicalize, mapping any
+    // non-existence outside known roots to Forbidden to avoid an existence oracle.
+    let mut pre_drive_match = false;
+    let mut pre_within_root = false;
+    for r in &live_roots {
         let r_bytes = r.as_bytes();
         let p_bytes = pre_norm.as_bytes();
-        r_bytes.len() >= 2
+        if r_bytes.len() >= 2
             && p_bytes.len() >= 2
             && r_bytes[0].eq_ignore_ascii_case(&p_bytes[0])
             && r_bytes[1] == b':'
-            && path_is_within_root(&pre_norm, r)
-    });
-    if !pre_drive_match {
+        {
+            pre_drive_match = true;
+            if path_is_within_root(&pre_norm, r) {
+                pre_within_root = true;
+                break;
+            }
+        }
+    }
+    let may_be_short_alias = pre_norm.contains('~');
+    if !pre_drive_match || (!pre_within_root && !may_be_short_alias) {
         return Err(FileAccessError::Forbidden(
             "path is outside indexed volumes",
         ));
     }
 
     // Canonicalize to resolve symlinks, junctions, `..`, and 8.3 short names.
-    let canonical = std::fs::canonicalize(Path::new(&pre_norm)).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => FileAccessError::NotFound,
-        io::ErrorKind::PermissionDenied => FileAccessError::Forbidden("permission denied"),
-        _ => FileAccessError::NotFound,
+    let canonical = std::fs::canonicalize(Path::new(&pre_norm)).map_err(|e| {
+        if !pre_within_root {
+            return FileAccessError::Forbidden("path is outside indexed volumes");
+        }
+        match e.kind() {
+            io::ErrorKind::NotFound => FileAccessError::NotFound,
+            io::ErrorKind::PermissionDenied => FileAccessError::Forbidden("permission denied"),
+            _ => FileAccessError::NotFound,
+        }
     })?;
 
     let canon_lossy = canonical.to_string_lossy();
