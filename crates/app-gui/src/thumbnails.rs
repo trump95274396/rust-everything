@@ -5,7 +5,7 @@ use crate::backend::{ActiveResults, GuiBackend, post_ui};
 use crate::shell::{IconCache, to_wide_null};
 use crate::theme::{ThemePalette, draw_text_safe};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use windows::Win32::Foundation::{HWND, RECT, SIZE};
@@ -248,10 +248,14 @@ pub unsafe fn draw_bitmap_fit(hdc: HDC, bmp: &OwnedBitmap, target_rc: RECT) {
     }
 }
 
-/// Virtual thumbnail grid geometry & painting state rendered cleanly inside main window area.
+/// Virtual thumbnail grid geometry, multi-selection & painting state rendered cleanly inside main window area.
 pub struct ThumbGridState {
     pub scroll_y: i64,
-    pub selected_idx: Option<usize>,
+    pub selected: BTreeSet<usize>,
+    pub excluded: BTreeSet<usize>,
+    pub select_all: bool,
+    pub anchor_idx: Option<usize>,
+    pub focus_idx: Option<usize>,
     pub wheel_accum_x120: i64,
     pub cell_w: i32,
     pub cell_h: i32,
@@ -262,7 +266,11 @@ impl Default for ThumbGridState {
     fn default() -> Self {
         Self {
             scroll_y: 0,
-            selected_idx: None,
+            selected: BTreeSet::new(),
+            excluded: BTreeSet::new(),
+            select_all: false,
+            anchor_idx: None,
+            focus_idx: None,
             wheel_accum_x120: 0,
             cell_w: 136,
             cell_h: 146,
@@ -272,6 +280,183 @@ impl Default for ThumbGridState {
 }
 
 impl ThumbGridState {
+    #[inline]
+    pub fn is_selected(&self, idx: usize, total: usize) -> bool {
+        if idx >= total {
+            return false;
+        }
+        if self.select_all {
+            !self.excluded.contains(&idx)
+        } else {
+            self.selected.contains(&idx)
+        }
+    }
+
+    pub fn selected_count(&self, total: usize) -> usize {
+        if total == 0 {
+            return 0;
+        }
+        if self.select_all {
+            let ex = self.excluded.iter().filter(|&&i| i < total).count();
+            total.saturating_sub(ex)
+        } else {
+            self.selected.iter().filter(|&&i| i < total).count()
+        }
+    }
+
+    pub fn selected_indices(&self, total: usize, max: usize) -> Vec<usize> {
+        if total == 0 || max == 0 {
+            return Vec::new();
+        }
+        if self.select_all {
+            (0..total)
+                .filter(|i| !self.excluded.contains(i))
+                .take(max)
+                .collect()
+        } else {
+            self.selected
+                .iter()
+                .copied()
+                .filter(|&i| i < total)
+                .take(max)
+                .collect()
+        }
+    }
+
+    pub fn primary_selected(&self, total: usize) -> Option<usize> {
+        if total == 0 {
+            return None;
+        }
+        if let Some(f) = self.focus_idx
+            && self.is_selected(f, total)
+        {
+            return Some(f);
+        }
+        if self.select_all {
+            (0..total).find(|i| !self.excluded.contains(i))
+        } else {
+            self.selected.iter().copied().find(|&i| i < total)
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.excluded.clear();
+        self.select_all = false;
+        self.anchor_idx = None;
+        self.focus_idx = None;
+    }
+
+    pub fn select_single(&mut self, idx: usize, total: usize) {
+        if idx >= total {
+            self.clear_selection();
+            return;
+        }
+        self.select_all = false;
+        self.excluded.clear();
+        self.selected.clear();
+        self.selected.insert(idx);
+        self.anchor_idx = Some(idx);
+        self.focus_idx = Some(idx);
+    }
+
+    pub fn select_all_items(&mut self, total: usize) {
+        if total == 0 {
+            self.clear_selection();
+            return;
+        }
+        self.selected.clear();
+        self.excluded.clear();
+        self.select_all = true;
+        if self.focus_idx.is_none_or(|f| f >= total) {
+            self.focus_idx = Some(0);
+        }
+        if self.anchor_idx.is_none_or(|a| a >= total) {
+            self.anchor_idx = Some(0);
+        }
+    }
+
+    pub fn toggle_item(&mut self, idx: usize, total: usize) {
+        if idx >= total {
+            return;
+        }
+        if self.select_all {
+            if !self.excluded.remove(&idx) {
+                self.excluded.insert(idx);
+            }
+        } else if !self.selected.remove(&idx) {
+            self.selected.insert(idx);
+        }
+        self.anchor_idx = Some(idx);
+        self.focus_idx = Some(idx);
+    }
+
+    pub fn select_range_to(&mut self, idx: usize, total: usize, extend: bool) {
+        if total == 0 || idx >= total {
+            return;
+        }
+        let anchor = self.anchor_idx.filter(|&a| a < total).unwrap_or(0);
+        let (lo, hi) = if anchor <= idx {
+            (anchor, idx)
+        } else {
+            (idx, anchor)
+        };
+        if !extend {
+            self.select_all = false;
+            self.selected.clear();
+            self.excluded.clear();
+        }
+        if lo == 0 && hi + 1 == total {
+            self.select_all = true;
+            self.selected.clear();
+            self.excluded.clear();
+        } else if self.select_all {
+            for i in lo..=hi {
+                self.excluded.remove(&i);
+            }
+        } else {
+            for i in lo..=hi {
+                self.selected.insert(i);
+            }
+        }
+        self.anchor_idx = Some(anchor);
+        self.focus_idx = Some(idx);
+    }
+
+    pub fn click_item(&mut self, hit: Option<usize>, total: usize, ctrl: bool, shift: bool) {
+        match hit {
+            None => {
+                if !ctrl && !shift {
+                    self.clear_selection();
+                }
+            }
+            Some(idx) if idx < total => {
+                if shift {
+                    self.select_range_to(idx, total, ctrl);
+                } else if ctrl {
+                    self.toggle_item(idx, total);
+                } else {
+                    self.select_single(idx, total);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub fn navigate_to(&mut self, target: usize, total: usize, shift: bool) {
+        if total == 0 || target >= total {
+            return;
+        }
+        if shift {
+            if self.anchor_idx.is_none_or(|a| a >= total) {
+                self.anchor_idx = self.focus_idx.filter(|&f| f < total).or(Some(0));
+            }
+            self.select_range_to(target, total, false);
+        } else {
+            self.select_single(target, total);
+        }
+    }
+
     #[inline]
     fn metrics(&self, dpi: u32) -> (i64, i64, i64, i64, i64) {
         let dpi = dpi.max(96) as i64;
@@ -298,18 +483,21 @@ impl ThumbGridState {
         (content_h - view_h).max(0)
     }
 
-    /// Clamps `scroll_y` and `selected_idx` whenever the result set shrinks or window resizes.
+    /// Clamps `scroll_y` and selection state whenever the result set shrinks or window resizes.
     pub fn clamp_state(&mut self, total: usize, area: RECT, dpi: u32) {
         if total == 0 {
-            self.selected_idx = None;
+            self.clear_selection();
             self.scroll_y = 0;
             self.wheel_accum_x120 = 0;
             return;
         }
-        if let Some(sel) = self.selected_idx
-            && sel >= total
-        {
-            self.selected_idx = None;
+        self.selected.retain(|&i| i < total);
+        self.excluded.retain(|&i| i < total);
+        if self.focus_idx.is_some_and(|f| f >= total) {
+            self.focus_idx = None;
+        }
+        if self.anchor_idx.is_some_and(|a| a >= total) {
+            self.anchor_idx = None;
         }
         let max_s = self.max_scroll(total, area, dpi);
         self.scroll_y = self.scroll_y.clamp(0, max_s);
@@ -452,7 +640,7 @@ impl ThumbGridState {
                     continue;
                 };
 
-                let selected = self.selected_idx == Some(idx);
+                let selected = self.is_selected(idx, results.total_matches);
                 let card_bg = if selected {
                     palette.row_selected
                 } else {
@@ -585,5 +773,51 @@ mod tests {
         assert!(grid.scroll_y > 0);
         grid.ensure_visible(0, 500, area, 96);
         assert_eq!(grid.scroll_y, 0);
+    }
+
+    #[test]
+    fn test_thumb_grid_multi_selection_ctrl_a_shift_click_ctrl_click() {
+        let mut grid = ThumbGridState::default();
+        let total = 20;
+
+        // Single click selects 1 item
+        grid.click_item(Some(3), total, false, false);
+        assert_eq!(grid.selected_count(total), 1);
+        assert_eq!(grid.selected_indices(total, 100), vec![3]);
+        assert_eq!(grid.anchor_idx, Some(3));
+        assert_eq!(grid.focus_idx, Some(3));
+
+        // Shift+Click extends range from anchor (3) to 6 -> {3,4,5,6}
+        grid.click_item(Some(6), total, false, true);
+        assert_eq!(grid.selected_count(total), 4);
+        assert_eq!(grid.selected_indices(total, 100), vec![3, 4, 5, 6]);
+
+        // Ctrl+Click toggles item 4 off and item 10 on
+        grid.click_item(Some(4), total, true, false);
+        grid.click_item(Some(10), total, true, false);
+        assert_eq!(grid.selected_indices(total, 100), vec![3, 5, 6, 10]);
+        assert_eq!(grid.selected_count(total), 4);
+
+        // Ctrl+A selects all 20 items cleanly in O(1)
+        grid.select_all_items(total);
+        assert_eq!(grid.selected_count(total), 20);
+        assert!(grid.is_selected(0, total));
+        assert!(grid.is_selected(19, total));
+
+        // Ctrl+Click after Ctrl+A deselects a single item without materializing all
+        grid.click_item(Some(5), total, true, false);
+        assert_eq!(grid.selected_count(total), 19);
+        assert!(!grid.is_selected(5, total));
+        assert!(grid.is_selected(6, total));
+
+        // Shift+Arrow navigation selects contiguous range from anchor
+        grid.select_single(2, total);
+        grid.navigate_to(5, total, true);
+        assert_eq!(grid.selected_indices(total, 100), vec![2, 3, 4, 5]);
+
+        // Clear resets everything
+        grid.clear_selection();
+        assert_eq!(grid.selected_count(total), 0);
+        assert_eq!(grid.primary_selected(total), None);
     }
 }

@@ -11,8 +11,8 @@ mod theme;
 mod thumbnails;
 
 use crate::backend::{
-    ActiveResults, GuiBackend, QueryParams, WM_APP_INDEX_CHANGED, WM_APP_INDEX_READY,
-    WM_APP_OP_DONE, WM_APP_SEARCH_DONE, post_ui,
+    ActiveResults, GuiBackend, QueryParams, ResultBacking, WM_APP_INDEX_CHANGED,
+    WM_APP_INDEX_READY, WM_APP_OP_DONE, WM_APP_SEARCH_DONE, post_ui,
 };
 use crate::dialogs::{
     set_run_at_startup, show_advanced_search_dialog, show_bookmarks_dialog, show_options_dialog,
@@ -26,8 +26,8 @@ use crate::icon::create_app_icon;
 use crate::preview::PreviewPane;
 use crate::shell::{
     IconCache, copy_files_to_clipboard, copy_text_to_clipboard, launch_elevated, open_path,
-    reveal_in_explorer, show_explorer_context_menu, start_file_drag, system_small_image_list,
-    to_wide_null,
+    reveal_in_explorer, show_explorer_context_menu, show_explorer_context_menu_multi,
+    show_properties_dialog, start_file_drag, system_small_image_list, to_wide_null,
 };
 use crate::theme::{
     ThemeBrushes, ThemePalette, apply_window_theme, detect_system_dark_mode, draw_text_safe,
@@ -65,17 +65,17 @@ use windows::Win32::UI::Controls::{
     LVM_GETSELECTEDCOUNT, LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR,
     LVM_SETTEXTCOLOR, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_ITEMACTIVATE, LVN_ITEMCHANGED,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA,
-    LVS_OWNERDRAWFIXED, LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
-    LVNI_SELECTED, MEASUREITEMSTRUCT, NM_CUSTOMDRAW, NM_RCLICK, NMCUSTOMDRAW, NMLISTVIEW, NMHDR,
-    ODS_SELECTED, WC_LISTVIEWW,
+    LVN_ODSTATECHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP,
+    LVS_OWNERDATA, LVS_OWNERDRAWFIXED, LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL,
+    LVSICF_NOSCROLL, LVNI_SELECTED, MEASUREITEMSTRUCT, NM_CUSTOMDRAW, NM_RCLICK, NMCUSTOMDRAW,
+    NMLISTVIEW, NMHDR, ODS_SELECTED, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, MOD_ALT, MOD_CONTROL, RegisterHotKey, ReleaseCapture, SetCapture,
-    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, UnregisterHotKey, VK_B, VK_C,
-    VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F, VK_F2, VK_F5, VK_L, VK_LEFT, VK_MENU,
-    VK_P, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_W, VK_X,
+    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, UnregisterHotKey, VK_A, VK_B, VK_BACK,
+    VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F, VK_F2, VK_F5, VK_L, VK_LEFT,
+    VK_MENU, VK_P, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -115,6 +115,12 @@ const IDM_FILE_EXPORT: usize = 2008;
 const IDM_FILE_LOAD_EFU: usize = 2009;
 const IDM_FILE_RESCAN: usize = 2010;
 const IDM_FILE_EXIT: usize = 2011;
+const IDM_EDIT_SELECT_ALL: usize = 2012;
+const IDM_FILE_DELETE_PERM: usize = 2013;
+const IDM_FILE_PROPERTIES: usize = 2014;
+
+/// Safety cap for single-shot bulk file operations (Delete / Copy / Cut / Rename).
+pub const MAX_BULK_OP_ITEMS: usize = 50_000;
 
 const IDM_TAB_NEW: usize = 2101;
 const IDM_TAB_CLOSE: usize = 2102;
@@ -1123,36 +1129,6 @@ impl AppState {
             let _ = DeleteObject(div_pen.into());
 
             // Bottom Fluent status bar.
-            let tab = self.tab();
-            let total_idx = self.backend.total_indexed_entries().max(tab.results.total_matches);
-            let left_str = if tab.results.total_matches == total_idx {
-                format!(
-                    "{} 个对象    ·    {:.2} ms",
-                    format_thousands(total_idx),
-                    tab.results.elapsed_us as f64 / 1000.0
-                )
-            } else {
-                format!(
-                    "{} / {} 个对象    ·    {:.2} ms",
-                    format_thousands(tab.results.total_matches),
-                    format_thousands(total_idx),
-                    tab.results.elapsed_us as f64 / 1000.0
-                )
-            };
-            SetTextColor(mem_dc, self.palette.muted_fg);
-            let mut left_rc = RECT {
-                left: self.s(14),
-                top: self.status_rect.top + 1,
-                right: client.right / 2,
-                bottom: self.status_rect.bottom,
-            };
-            let _ = draw_text_safe(
-                mem_dc,
-                &left_str,
-                &mut left_rc,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-
             let right_str = format!("{}    ·    Ctrl+Alt+F", self.backend.mode_info().label());
             let rw: Vec<u16> = right_str.encode_utf16().collect();
             let mut sz = SIZE::default();
@@ -1163,6 +1139,49 @@ impl AppState {
                 right: client.right - self.s(14),
                 bottom: self.status_rect.bottom,
             };
+
+            // Online status dot.
+            let dot_r = self.s(3).max(3);
+            let dot_cx = right_rc.left - self.s(10);
+            let dot_cy = (self.status_rect.top + self.status_rect.bottom) / 2;
+
+            let tab = self.tab();
+            let total_idx = self.backend.total_indexed_entries().max(tab.results.total_matches);
+            let sel_count = self.selected_count();
+            let sel_prefix = if sel_count > 0 {
+                format!("已选 {} 项    ·    ", format_thousands(sel_count))
+            } else {
+                String::new()
+            };
+            let left_str = if tab.results.total_matches == total_idx {
+                format!(
+                    "{}{} 个对象    ·    {:.2} ms",
+                    sel_prefix,
+                    format_thousands(total_idx),
+                    tab.results.elapsed_us as f64 / 1000.0
+                )
+            } else {
+                format!(
+                    "{}{} / {} 个对象    ·    {:.2} ms",
+                    sel_prefix,
+                    format_thousands(tab.results.total_matches),
+                    format_thousands(total_idx),
+                    tab.results.elapsed_us as f64 / 1000.0
+                )
+            };
+            SetTextColor(mem_dc, self.palette.muted_fg);
+            let mut left_rc = RECT {
+                left: self.s(14),
+                top: self.status_rect.top + 1,
+                right: (dot_cx - dot_r - self.s(12)).max(self.s(14)),
+                bottom: self.status_rect.bottom,
+            };
+            let _ = draw_text_safe(
+                mem_dc,
+                &left_str,
+                &mut left_rc,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
             let _ = draw_text_safe(
                 mem_dc,
                 &right_str,
@@ -1170,10 +1189,6 @@ impl AppState {
                 DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
 
-            // Online status dot.
-            let dot_r = self.s(3).max(3);
-            let dot_cx = right_rc.left - self.s(10);
-            let dot_cy = (self.status_rect.top + self.status_rect.bottom) / 2;
             let dot_br = CreateSolidBrush(self.palette.status_ok_dot);
             let dot_pen = CreatePen(PS_SOLID, 1, self.palette.status_ok_dot);
             let odp = SelectObject(mem_dc, dot_pen.into());
@@ -1576,7 +1591,7 @@ impl AppState {
         self.active_tab = self.tabs.len() - 1;
         self.set_query_text_silent("");
         self.thumb_grid.scroll_y = 0;
-        self.thumb_grid.selected_idx = None;
+        self.thumb_grid.clear_selection();
         self.thumb_grid.wheel_accum_x120 = 0;
         self.sync_listview_count();
         self.invalidate_header();
@@ -1594,7 +1609,7 @@ impl AppState {
         let q = self.tab().raw_query.clone();
         self.set_query_text_silent(&q);
         self.thumb_grid.scroll_y = 0;
-        self.thumb_grid.selected_idx = None;
+        self.thumb_grid.clear_selection();
         self.thumb_grid.wheel_accum_x120 = 0;
         self.sync_listview_count();
         self.invalidate_header();
@@ -1612,7 +1627,7 @@ impl AppState {
         let q = self.tab().raw_query.clone();
         self.set_query_text_silent(&q);
         self.thumb_grid.scroll_y = 0;
-        self.thumb_grid.selected_idx = None;
+        self.thumb_grid.clear_selection();
         self.thumb_grid.wheel_accum_x120 = 0;
         self.sync_listview_count();
         self.invalidate_header();
@@ -1758,6 +1773,12 @@ impl AppState {
             let _ = AppendMenuW(
                 popup,
                 MF_STRING,
+                IDM_EDIT_SELECT_ALL,
+                w!("全选结果\tCtrl+A"),
+            );
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
                 IDM_FILE_RENAME,
                 w!("重命名 / 批量正则重命名...\tF2"),
             );
@@ -1770,6 +1791,12 @@ impl AppState {
                 w!("复制完整路径\tCtrl+Shift+C"),
             );
             let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_DELETE, w!("删除到回收站\tDel"));
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_PROPERTIES,
+                w!("属性...\tAlt+Enter"),
+            );
             let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
 
             let _ = AppendMenuW(
@@ -1849,6 +1876,47 @@ impl AppState {
         }
     }
 
+    fn build_multi_select_menu(&self, count: usize) -> Option<(HMENU, TRACK_POPUP_MENU_FLAGS, POINT)> {
+        unsafe {
+            let popup = CreatePopupMenu().ok()?;
+            let header = to_wide_null(&format!("打开已选 {} 项\tEnter", format_thousands(count)));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_OPEN, PCWSTR(header.as_ptr()));
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_RENAME,
+                w!("批量重命名...\tF2"),
+            );
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_CUT_FILE, w!("剪切文件\tCtrl+X"));
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_COPY_FILE, w!("复制文件\tCtrl+C"));
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_COPY_PATH,
+                w!("复制完整路径\tCtrl+Shift+C"),
+            );
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_DELETE, w!("删除到回收站\tDel"));
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_DELETE_PERM,
+                w!("永久删除\tShift+Del"),
+            );
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                popup,
+                MF_STRING,
+                IDM_FILE_PROPERTIES,
+                w!("属性...\tAlt+Enter"),
+            );
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            Some((popup, TPM_LEFTALIGN | TPM_TOPALIGN, pt))
+        }
+    }
+
     fn effective_http_url(&self) -> &str {
         let u = self.config.http_url.trim();
         if u.is_empty() {
@@ -1858,15 +1926,32 @@ impl AppState {
         }
     }
 
-    fn selected_indices(&self) -> Vec<usize> {
-        if self.thumb_mode {
-            return self.thumb_grid.selected_idx.into_iter().collect();
+    fn selected_count(&self) -> usize {
+        let total = self.tab().results.total_matches;
+        if total == 0 {
+            return 0;
         }
-        let approx = unsafe { SendMessageW(self.list_hwnd, LVM_GETSELECTEDCOUNT, None, None).0 };
-        let mut out = Vec::with_capacity((approx.max(0) as usize).min(65_536));
+        if self.thumb_mode {
+            self.thumb_grid.selected_count(total)
+        } else {
+            let cnt = unsafe { SendMessageW(self.list_hwnd, LVM_GETSELECTEDCOUNT, None, None).0 };
+            (cnt.max(0) as usize).min(total)
+        }
+    }
+
+    fn selected_indices_capped(&self, max: usize) -> Vec<usize> {
+        let total = self.tab().results.total_matches;
+        if total == 0 || max == 0 {
+            return Vec::new();
+        }
+        if self.thumb_mode {
+            return self.thumb_grid.selected_indices(total, max);
+        }
+        let approx = self.selected_count();
+        let mut out = Vec::with_capacity(approx.min(max).min(65_536));
         let mut idx: isize = -1;
         unsafe {
-            loop {
+            while out.len() < max {
                 let next = SendMessageW(
                     self.list_hwnd,
                     LVM_GETNEXTITEM,
@@ -1877,27 +1962,97 @@ impl AppState {
                 if next < 0 || next <= idx {
                     break;
                 }
-                out.push(next as usize);
+                let next_u = next as usize;
+                if next_u >= total {
+                    break;
+                }
+                out.push(next_u);
                 idx = next;
             }
         }
         out
     }
 
-    fn selected_paths(&mut self) -> Vec<String> {
-        let indices = self.selected_indices();
+    /// Collects selected file paths up to `MAX_BULK_OP_ITEMS`.
+    /// Returns `Err(selected_count)` when selection exceeds the safety limit, and uses a single
+    /// bulk `sync_search` IPC round-trip when `Ctrl+A` or large contiguous ranges are selected in IPC mode.
+    fn selected_paths_checked(&mut self) -> Result<Vec<String>, usize> {
+        let total = self.tab().results.total_matches;
+        let sel_count = self.selected_count();
+        if sel_count == 0 {
+            return Ok(Vec::new());
+        }
+        check_bulk_selection_limit(sel_count, MAX_BULK_OP_ITEMS)?;
+
         let active = self.active_tab;
+        let is_ipc_paged = matches!(
+            self.tabs[active].results.source,
+            ResultBacking::IpcPaged { .. }
+        );
+
+        // Fast path 1: all items selected (`Ctrl+A`) in IPC mode -> ONE bulk IPC query!
+        if is_ipc_paged && sel_count == total {
+            let params = self.current_query_params();
+            let (_, rows) = self.backend.sync_search(&params, 0, total);
+            return Ok(rows.into_iter().map(|r| r.full_path).collect());
+        }
+
+        let indices = self.selected_indices_capped(MAX_BULK_OP_ITEMS);
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Fast path 2: large or contiguous selection in IPC mode -> ONE bulk range IPC query!
+        if is_ipc_paged {
+            let min_i = indices[0];
+            let max_i = *indices.last().unwrap_or(&min_i);
+            let span = max_i.saturating_sub(min_i).saturating_add(1);
+            if span <= MAX_BULK_OP_ITEMS && (indices.len() > 256 || span <= 4_096) {
+                let params = self.current_query_params();
+                let (_, rows) = self.backend.sync_search(&params, min_i, span);
+                let paths = indices
+                    .into_iter()
+                    .filter_map(|i| rows.get(i - min_i).map(|r| r.full_path.clone()))
+                    .collect();
+                return Ok(paths);
+            }
+        }
+
         let mut paths = Vec::with_capacity(indices.len());
         for idx in indices {
             if let Some(row) = self.backend.get_row(&mut self.tabs[active].results, idx) {
                 paths.push(row.full_path);
             }
         }
-        paths
+        Ok(paths)
+    }
+
+    fn first_selected_index(&self) -> Option<usize> {
+        let total = self.tab().results.total_matches;
+        if total == 0 {
+            return None;
+        }
+        if self.thumb_mode {
+            return self.thumb_grid.primary_selected(total);
+        }
+        let next = unsafe {
+            SendMessageW(
+                self.list_hwnd,
+                LVM_GETNEXTITEM,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(LVNI_SELECTED as isize)),
+            )
+            .0
+        };
+        if next >= 0 && (next as usize) < total {
+            Some(next as usize)
+        } else {
+            None
+        }
     }
 
     fn first_selected_row(&mut self) -> Option<SearchRow> {
-        let idx = *self.selected_indices().first()?;
+        let idx = self.first_selected_index()?;
         let active = self.active_tab;
         self.backend.get_row(&mut self.tabs[active].results, idx)
     }
@@ -1970,6 +2125,175 @@ fn run_explorer_context_menu_ctx(ctx: &AppContext, hwnd: HWND, path: &str, pt: P
     }
     let _guard = ctx.enter_modal();
     show_explorer_context_menu(hwnd, path, pt);
+}
+
+fn run_context_menu_for_selection_ctx(ctx: &AppContext, hwnd: HWND, pt: POINT) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let sel_count = ctx
+        .state
+        .try_borrow()
+        .ok()
+        .map(|s| s.selected_count())
+        .unwrap_or(0);
+    if sel_count == 0 {
+        return;
+    }
+    if sel_count == 1 {
+        let path = ctx
+            .state
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut s| s.first_selected_path());
+        if let Some(p) = path {
+            run_explorer_context_menu_ctx(ctx, hwnd, &p, pt);
+        }
+        return;
+    }
+    // Multi-selection: try native Shell multi-file menu when <= 500 items share the same parent folder;
+    // otherwise show our native multi-selection popup menu (handles mixed folders & huge selections cleanly).
+    if sel_count <= 500 {
+        let paths = ctx
+            .state
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut s| s.selected_paths_checked().ok())
+            .unwrap_or_default();
+        if paths.len() > 1 {
+            let shown = {
+                let _guard = ctx.enter_modal();
+                show_explorer_context_menu_multi(hwnd, &paths, pt)
+            };
+            if shown {
+                return;
+            }
+        }
+    }
+    let menu = ctx
+        .state
+        .try_borrow()
+        .ok()
+        .and_then(|s| s.build_multi_select_menu(sel_count));
+    if let Some((popup, flags, _)) = menu {
+        run_popup_menu_ctx(ctx, hwnd, popup, flags, pt);
+    }
+}
+
+fn select_all_results_ctx(ctx: &AppContext) {
+    let list_to_select = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+        let total = st.tab().results.total_matches;
+        if total == 0 {
+            return;
+        }
+        if st.thumb_mode {
+            st.thumb_grid.select_all_items(total);
+            st.invalidate_content();
+            st.invalidate_status();
+            None
+        } else {
+            Some(st.list_hwnd)
+        }
+    } else {
+        None
+    };
+
+    if let Some(list_hwnd) = list_to_select {
+        // Call LVM_SETITEMSTATE(-1, LVIS_SELECTED) outside `RefMut<AppState>` so synchronous
+        // `LVN_ODSTATECHANGED` / `LVN_ITEMCHANGED` notifications do not hit borrow contention.
+        unsafe {
+            let item = LVITEMW {
+                state: LVIS_SELECTED,
+                stateMask: LVIS_SELECTED,
+                ..Default::default()
+            };
+            SendMessageW(
+                list_hwnd,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(&item as *const LVITEMW as isize)),
+            );
+            let _ = InvalidateRect(Some(list_hwnd), None, false);
+        }
+        if let Ok(st) = ctx.state.try_borrow() {
+            st.invalidate_status();
+        }
+    }
+}
+
+fn clear_active_selection_ctx(ctx: &AppContext) {
+    let list_hwnd = if let Ok(mut st) = ctx.state.try_borrow_mut() {
+        st.thumb_grid.clear_selection();
+        st.invalidate_status();
+        Some(st.list_hwnd)
+    } else {
+        None
+    };
+    if let Some(lh) = list_hwnd {
+        unsafe {
+            clear_listview_selection(lh);
+        }
+    }
+}
+
+unsafe fn clear_listview_selection(list_hwnd: HWND) {
+    let item = LVITEMW {
+        state: LIST_VIEW_ITEM_STATE_FLAGS(0),
+        stateMask: LVIS_SELECTED,
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            list_hwnd,
+            LVM_SETITEMSTATE,
+            Some(WPARAM(usize::MAX)),
+            Some(LPARAM(&item as *const LVITEMW as isize)),
+        );
+    }
+}
+
+fn collect_selected_paths_or_warn(
+    ctx: &AppContext,
+    hwnd: HWND,
+    action_name: &str,
+) -> Option<Vec<String>> {
+    let res = ctx
+        .state
+        .try_borrow_mut()
+        .ok()
+        .map(|mut s| s.selected_paths_checked())?;
+    match res {
+        Ok(paths) if !paths.is_empty() => Some(paths),
+        Ok(_) => None,
+        Err(count) => {
+            show_info_box_ctx(
+                ctx,
+                hwnd,
+                "选中数量超出安全上限",
+                &format!(
+                    "当前已选中 {} 项，超过单次{}安全上限（{} 项）。\n请先缩小搜索范围后再操作。",
+                    format_thousands(count),
+                    action_name,
+                    format_thousands(MAX_BULK_OP_ITEMS)
+                ),
+            );
+            None
+        }
+    }
+}
+
+fn do_properties_selected_ctx(ctx: &AppContext) {
+    if ctx.is_modal_active() {
+        return;
+    }
+    let snapshot = ctx
+        .state
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut s| s.first_selected_path().map(|p| (s.hwnd, p)));
+    if let Some((hwnd, path)) = snapshot {
+        let _ = show_properties_dialog(hwnd, &path);
+    }
 }
 
 fn run_file_drag_ctx(ctx: &AppContext, hwnd: HWND, path: &str) {
@@ -2080,6 +2404,7 @@ fn apply_theme_ctx(ctx: &AppContext, dark: bool, save: bool) {
 fn new_tab_ctx(ctx: &AppContext) {
     let created = ctx.state.try_borrow_mut().ok().map(|mut st| st.new_tab());
     if let Some((edit_hwnd, rc)) = created {
+        clear_active_selection_ctx(ctx);
         unload_preview_ctx(ctx);
         sync_preview_rect_ctx(ctx, rc);
         // SetFocus outside `RefMut<AppState>` so synchronous `EN_SETFOCUS` never collides.
@@ -2096,6 +2421,7 @@ fn switch_tab_ctx(ctx: &AppContext, idx: usize) {
         .ok()
         .and_then(|mut st| st.switch_tab(idx));
     if let Some(rc) = rc_opt {
+        clear_active_selection_ctx(ctx);
         sync_preview_rect_ctx(ctx, rc);
         refresh_preview_ctx(ctx);
     }
@@ -2108,6 +2434,7 @@ fn close_tab_ctx(ctx: &AppContext, idx: usize) {
         .ok()
         .and_then(|mut st| st.close_tab(idx));
     if let Some(rc) = rc_opt {
+        clear_active_selection_ctx(ctx);
         sync_preview_rect_ctx(ctx, rc);
         refresh_preview_ctx(ctx);
     }
@@ -2169,6 +2496,7 @@ fn handle_pill_click_ctx(ctx: &AppContext, action: PillAction) {
             } else {
                 None
             };
+            clear_active_selection_ctx(ctx);
             if let Some(eh) = edit_hwnd {
                 unsafe {
                     let _ = SetFocus(Some(eh));
@@ -2182,6 +2510,7 @@ fn handle_pill_click_ctx(ctx: &AppContext, action: PillAction) {
                 st.invalidate_chrome();
                 st.trigger_search();
             }
+            clear_active_selection_ctx(ctx);
         }
         PillAction::Dupes => {
             let rc_opt = if let Ok(mut st) = ctx.state.try_borrow_mut() {
@@ -2199,6 +2528,7 @@ fn handle_pill_click_ctx(ctx: &AppContext, action: PillAction) {
                 None
             };
             if let Some(rc) = rc_opt {
+                clear_active_selection_ctx(ctx);
                 sync_preview_rect_ctx(ctx, rc);
             }
         }
@@ -2219,24 +2549,33 @@ fn do_delete_selected_ctx(ctx: &AppContext, permanent: bool) {
     if ctx.is_modal_active() {
         return;
     }
-    let snapshot = if let Ok(mut st) = ctx.state.try_borrow_mut() {
-        let paths = st.selected_paths();
-        if paths.is_empty() {
-            None
-        } else {
-            Some((st.hwnd, paths))
-        }
-    } else {
-        None
-    };
-    let Some((hwnd, paths)) = snapshot else {
+    let hwnd_and_list = ctx
+        .state
+        .try_borrow()
+        .ok()
+        .map(|s| (s.hwnd, s.list_hwnd));
+    let Some((hwnd, list_hwnd)) = hwnd_and_list else {
         return;
     };
-    let _guard = ctx.enter_modal();
-    if delete_paths(hwnd, &paths, permanent)
-        && let Ok(mut st) = ctx.state.try_borrow_mut()
-    {
-        st.trigger_search();
+    let action_name = if permanent { "永久删除" } else { "删除" };
+    let Some(paths) = collect_selected_paths_or_warn(ctx, hwnd, action_name) else {
+        return;
+    };
+    let deleted = {
+        let _guard = ctx.enter_modal();
+        delete_paths(hwnd, &paths, permanent)
+    };
+    if deleted {
+        // Clear stale selection BEFORE triggering re-search so shifted rows are not left selected.
+        unsafe {
+            clear_listview_selection(list_hwnd);
+        }
+        unload_preview_ctx(ctx);
+        if let Ok(mut st) = ctx.state.try_borrow_mut() {
+            st.thumb_grid.clear_selection();
+            st.invalidate_status();
+            st.trigger_search();
+        }
     }
 }
 
@@ -2244,17 +2583,15 @@ fn do_rename_selected_ctx(ctx: &AppContext) {
     if ctx.is_modal_active() {
         return;
     }
-    let snapshot = if let Ok(mut st) = ctx.state.try_borrow_mut() {
-        let paths = st.selected_paths();
-        if paths.is_empty() {
-            None
-        } else {
-            Some((st.hwnd, paths, st.palette))
-        }
-    } else {
-        None
+    let meta = ctx
+        .state
+        .try_borrow()
+        .ok()
+        .map(|s| (s.hwnd, s.palette));
+    let Some((hwnd, palette)) = meta else {
+        return;
     };
-    let Some((hwnd, paths, palette)) = snapshot else {
+    let Some(paths) = collect_selected_paths_or_warn(ctx, hwnd, "重命名") else {
         return;
     };
     let _guard = ctx.enter_modal();
@@ -2423,6 +2760,7 @@ fn open_bookmarks_ctx(ctx: &AppContext) {
             None
         };
         if let Some(rc) = rc_opt {
+            clear_active_selection_ctx(ctx);
             sync_preview_rect_ctx(ctx, rc);
         }
     }
@@ -2444,10 +2782,11 @@ fn open_advanced_search_ctx(ctx: &AppContext) {
         let _guard = ctx.enter_modal();
         show_advanced_search_dialog(hwnd, palette)
     };
-    if let Some(q) = query_opt
-        && let Ok(mut st) = ctx.state.try_borrow_mut()
-    {
-        st.set_query_text(&q);
+    if let Some(q) = query_opt {
+        if let Ok(mut st) = ctx.state.try_borrow_mut() {
+            st.set_query_text(&q);
+        }
+        clear_active_selection_ctx(ctx);
     }
 }
 
@@ -2483,6 +2822,100 @@ fn adjusted_active_tab_after_close(active_tab: usize, closed_idx: usize, new_len
         new_len - 1
     } else {
         active_tab
+    }
+}
+
+/// Enforces the bulk operation safety cap (`MAX_BULK_OP_ITEMS`).
+pub fn check_bulk_selection_limit(selected_count: usize, limit: usize) -> Result<usize, usize> {
+    if selected_count <= limit {
+        Ok(selected_count)
+    } else {
+        Err(selected_count)
+    }
+}
+
+/// Computes the UTF-16 code unit range `[start, end)` to delete when pressing `Ctrl+Backspace`
+/// at UTF-16 offset `caret_u16` inside a Win32 `EDIT` control.
+pub fn word_delete_range_utf16(text: &str, caret_u16: usize) -> (usize, usize) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = caret_u16.min(units.len());
+    if end == 0 {
+        return (0, 0);
+    }
+
+    let is_ws = |u: u16| matches!(u, 0x0020 | 0x0009 | 0x000A | 0x000D | 0x3000);
+    let is_word = |u: u16| {
+        if u < 128 {
+            let b = u as u8;
+            b.is_ascii_alphanumeric() || b == b'_'
+        } else {
+            !is_ws(u)
+                && !matches!(
+                    u,
+                    0x3001 | 0x3002 | 0xFF0C | 0xFF0E | 0xFF1A | 0xFF1B | 0xFF08 | 0xFF09
+                )
+        }
+    };
+
+    let mut start = end;
+    while start > 0 && is_ws(units[start - 1]) {
+        start -= 1;
+    }
+    if start > 0 {
+        if is_word(units[start - 1]) {
+            while start > 0 && is_word(units[start - 1]) {
+                start -= 1;
+            }
+        } else {
+            while start > 0 && !is_ws(units[start - 1]) && !is_word(units[start - 1]) {
+                start -= 1;
+            }
+        }
+    }
+    (start, end)
+}
+
+/// Executes clean word deletion (`Ctrl+Backspace`) in a Win32 `EDIT` control without inserting `0x7F`.
+unsafe fn delete_prev_word_in_edit(edit_hwnd: HWND) {
+    let mut sel_start: u32 = 0;
+    let mut sel_end: u32 = 0;
+    unsafe {
+        SendMessageW(
+            edit_hwnd,
+            0x00B0, // EM_GETSEL
+            Some(WPARAM(&mut sel_start as *mut u32 as usize)),
+            Some(LPARAM(&mut sel_end as *mut u32 as isize)),
+        );
+    }
+    let empty = to_wide_null("");
+    if sel_start != sel_end {
+        unsafe {
+            SendMessageW(
+                edit_hwnd,
+                0x00C2, // EM_REPLACESEL
+                Some(WPARAM(1)),
+                Some(LPARAM(empty.as_ptr() as isize)),
+            );
+        }
+        return;
+    }
+    let text = crate::file_ops::read_hwnd_text(edit_hwnd);
+    let (del_start, del_end) = word_delete_range_utf16(&text, sel_start as usize);
+    if del_start < del_end {
+        unsafe {
+            SendMessageW(
+                edit_hwnd,
+                0x00B1, // EM_SETSEL
+                Some(WPARAM(del_start)),
+                Some(LPARAM(del_end as isize)),
+            );
+            SendMessageW(
+                edit_hwnd,
+                0x00C2, // EM_REPLACESEL
+                Some(WPARAM(1)),
+                Some(LPARAM(empty.as_ptr() as isize)),
+            );
+        }
     }
 }
 
@@ -2941,13 +3374,72 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
     };
 
     if msg.hwnd == edit_hwnd {
+        // Ctrl+A -> select all text in search box (prevents Win32 single-line EDIT beep).
+        if ctrl && !alt && !shift && vk == VK_A.0 {
+            unsafe {
+                SendMessageW(edit_hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            return true;
+        }
+        // Ctrl+Backspace -> delete previous word cleanly (no ugly 0x7F glyph).
+        if ctrl && !alt && !shift && vk == VK_BACK.0 {
+            unsafe {
+                delete_prev_word_in_edit(edit_hwnd);
+            }
+            return true;
+        }
+        // Tab / Shift+Tab -> move focus from search box to results list / thumbnail grid.
+        if !ctrl && !alt && vk == VK_TAB.0 {
+            let (is_thumb, total, should_select_first, preview_row_opt) =
+                match ctx.state.try_borrow_mut() {
+                    Ok(mut state) => {
+                        let total = state.tab().results.total_matches;
+                        let sel_cnt = state.selected_count();
+                        if state.thumb_mode {
+                            let pv_row = if total > 0 && sel_cnt == 0 {
+                                state.thumb_grid.select_single(0, total);
+                                let area = state.list_area_rect;
+                                let dpi = state.dpi;
+                                state.thumb_grid.ensure_visible(0, total, area, dpi);
+                                state.invalidate_content();
+                                state.invalidate_status();
+                                if state.preview_visible {
+                                    Some(state.first_selected_row())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            (true, total, false, pv_row)
+                        } else {
+                            (false, total, total > 0 && sel_cnt == 0, None)
+                        }
+                    }
+                    Err(_) => return true,
+                };
+            if let Some(row) = preview_row_opt {
+                set_preview_row_ctx(&ctx, row);
+            }
+            unsafe {
+                if is_thumb {
+                    let _ = SetFocus(Some(main_hwnd));
+                } else {
+                    let _ = SetFocus(Some(list_hwnd));
+                    if should_select_first && total > 0 {
+                        select_row(list_hwnd, 0);
+                    }
+                }
+            }
+            return true;
+        }
         if vk == VK_DOWN.0 {
             let (is_thumb, total, preview_row_opt) = match ctx.state.try_borrow_mut() {
                 Ok(mut state) => {
                     let total = state.tab().results.total_matches;
                     if state.thumb_mode {
                         let pv_row = if total > 0 {
-                            state.thumb_grid.selected_idx = Some(0);
+                            state.thumb_grid.select_single(0, total);
                             let area = state.list_area_rect;
                             let dpi = state.dpi;
                             state.thumb_grid.ensure_visible(0, total, area, dpi);
@@ -2957,10 +3449,11 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                                 None
                             }
                         } else {
-                            state.thumb_grid.selected_idx = None;
+                            state.thumb_grid.clear_selection();
                             None
                         };
                         state.invalidate_content();
+                        state.invalidate_status();
                         (true, total, pv_row)
                     } else {
                         (false, total, None)
@@ -3004,17 +3497,19 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
             return true;
         }
         if vk == VK_ESCAPE.0 {
-            let should_hide = if let Ok(mut state) = ctx.state.try_borrow_mut() {
+            let (cleared, should_hide) = if let Ok(mut state) = ctx.state.try_borrow_mut() {
                 if !state.tab().raw_query.is_empty() {
                     state.set_query_text("");
-                    false
+                    (true, false)
                 } else {
-                    state.config.minimize_to_tray
+                    (false, state.config.minimize_to_tray)
                 }
             } else {
-                false
+                (false, false)
             };
-            if should_hide {
+            if cleared {
+                clear_active_selection_ctx(&ctx);
+            } else if should_hide {
                 unsafe {
                     let _ = ShowWindow(main_hwnd, SW_HIDE);
                 }
@@ -3022,6 +3517,24 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
             return true;
         }
     } else if msg.hwnd == list_hwnd || (thumb_mode && msg.hwnd == main_hwnd) {
+        // Tab / Shift+Tab -> jump back to search box and select all text (Voidtools Everything parity).
+        if !ctrl && !alt && vk == VK_TAB.0 {
+            unsafe {
+                let _ = SetFocus(Some(edit_hwnd));
+                SendMessageW(edit_hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            return true;
+        }
+        // Alt+Enter -> native Windows Properties dialog for selected item.
+        if alt && !ctrl && vk == VK_RETURN.0 {
+            do_properties_selected_ctx(&ctx);
+            return true;
+        }
+        // Ctrl+A -> Select All results in ListView or Thumbnail Grid!
+        if ctrl && !alt && !shift && vk == VK_A.0 {
+            select_all_results_ctx(&ctx);
+            return true;
+        }
         if vk == VK_ESCAPE.0 {
             unsafe {
                 let _ = SetFocus(Some(edit_hwnd));
@@ -3037,37 +3550,19 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
             return true;
         }
         if ctrl && shift && vk == VK_C.0 {
-            let paths = ctx
-                .state
-                .try_borrow_mut()
-                .ok()
-                .map(|mut s| s.selected_paths())
-                .unwrap_or_default();
-            if !paths.is_empty() {
+            if let Some(paths) = collect_selected_paths_or_warn(&ctx, main_hwnd, "复制路径") {
                 copy_text_to_clipboard(main_hwnd, &paths.join("\r\n"));
             }
             return true;
         }
         if ctrl && vk == VK_C.0 {
-            let paths = ctx
-                .state
-                .try_borrow_mut()
-                .ok()
-                .map(|mut s| s.selected_paths())
-                .unwrap_or_default();
-            if !paths.is_empty() {
+            if let Some(paths) = collect_selected_paths_or_warn(&ctx, main_hwnd, "复制文件") {
                 copy_files_to_clipboard(main_hwnd, &paths);
             }
             return true;
         }
         if ctrl && vk == VK_X.0 {
-            let paths = ctx
-                .state
-                .try_borrow_mut()
-                .ok()
-                .map(|mut s| s.selected_paths())
-                .unwrap_or_default();
-            if !paths.is_empty() {
+            if let Some(paths) = collect_selected_paths_or_warn(&ctx, main_hwnd, "剪切文件") {
                 cut_files_to_clipboard(main_hwnd, &paths);
             }
             return true;
@@ -3102,7 +3597,7 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                         state.list_area_rect.right - state.list_area_rect.left,
                         state.dpi,
                     );
-                    let cur = state.thumb_grid.selected_idx.unwrap_or(0);
+                    let cur = state.thumb_grid.focus_idx.unwrap_or(0).min(total - 1);
                     let next_opt = match vk {
                         k if k == VK_RIGHT.0 => Some((cur + 1).min(total - 1)),
                         k if k == VK_LEFT.0 => Some(cur.saturating_sub(1)),
@@ -3111,7 +3606,7 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                         _ => None,
                     };
                     if let Some(nxt) = next_opt {
-                        state.thumb_grid.selected_idx = Some(nxt);
+                        state.thumb_grid.navigate_to(nxt, total, shift);
                         let area = state.list_area_rect;
                         let dpi = state.dpi;
                         state.thumb_grid.ensure_visible(nxt, total, area, dpi);
@@ -3121,6 +3616,7 @@ unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                             None
                         };
                         state.invalidate_content();
+                        state.invalidate_status();
                         Some(pv_row)
                     } else {
                         None
@@ -3542,15 +4038,18 @@ unsafe extern "system" fn wnd_proc(
                         state.dragging_splitter = true;
                         want_capture = true;
                     } else if state.thumb_mode && pt_in_rect(&state.list_area_rect, x, y) {
+                        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                         let total = state.tab().results.total_matches;
                         let hit = state
                             .thumb_grid
                             .hit_test(total, state.list_area_rect, x, y, state.dpi);
-                        state.thumb_grid.selected_idx = hit;
+                        state.thumb_grid.click_item(hit, total, ctrl, shift);
                         if state.preview_visible {
                             preview_row_opt = Some(state.first_selected_row());
                         }
                         state.invalidate_content();
+                        state.invalidate_status();
                         want_focus = true;
                     }
                 }
@@ -3582,7 +4081,9 @@ unsafe extern "system" fn wnd_proc(
                     .thumb_grid
                     .hit_test(total, state.list_area_rect, x, y, state.dpi)
                 {
-                    state.thumb_grid.selected_idx = Some(idx);
+                    state.thumb_grid.select_single(idx, total);
+                    state.invalidate_content();
+                    state.invalidate_status();
                     state.first_selected_path()
                 } else {
                     None
@@ -3598,7 +4099,7 @@ unsafe extern "system" fn wnd_proc(
 
         WM_RBUTTONUP => {
             if let Some(ctx) = get_ctx(hwnd) {
-                let ctx_path = if let Ok(mut state) = ctx.state.try_borrow_mut()
+                let hit_thumb = if let Ok(mut state) = ctx.state.try_borrow_mut()
                     && state.thumb_mode
                 {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -3608,22 +4109,25 @@ unsafe extern "system" fn wnd_proc(
                         .thumb_grid
                         .hit_test(total, state.list_area_rect, x, y, state.dpi)
                     {
-                        state.thumb_grid.selected_idx = Some(idx);
-                        state.invalidate_content();
-                        state.first_selected_path()
+                        // Preserve multi-selection when right-clicking an already-selected card!
+                        if !state.thumb_grid.is_selected(idx, total) {
+                            state.thumb_grid.select_single(idx, total);
+                            state.invalidate_content();
+                            state.invalidate_status();
+                        }
+                        true
                     } else {
-                        None
+                        false
                     }
                 } else {
-                    None
+                    false
                 };
-                // Show Shell context menu AFTER dropping `RefMut` and guarded by `enter_modal()`.
-                if let Some(p) = ctx_path {
+                if hit_thumb {
                     let mut pt = POINT::default();
                     unsafe {
                         let _ = GetCursorPos(&mut pt);
                     }
-                    run_explorer_context_menu_ctx(&ctx, hwnd, &p, pt);
+                    run_context_menu_for_selection_ctx(&ctx, hwnd, pt);
                 }
             }
             LRESULT(0)
@@ -3929,6 +4433,7 @@ unsafe extern "system" fn wnd_proc(
             };
 
             if id == ID_EDIT_SEARCH {
+                let mut query_changed = false;
                 if let Ok(mut state) = ctx.state.try_borrow_mut() {
                     match code {
                         EN_CHANGE if !state.suppress_edit_change => {
@@ -3936,6 +4441,7 @@ unsafe extern "system" fn wnd_proc(
                             state.tab_mut().raw_query = txt;
                             state.invalidate_chrome();
                             state.trigger_search();
+                            query_changed = true;
                         }
                         EN_SETFOCUS => {
                             state.search_focused = true;
@@ -3947,6 +4453,9 @@ unsafe extern "system" fn wnd_proc(
                         }
                         _ => {}
                     }
+                }
+                if query_changed {
+                    clear_active_selection_ctx(&ctx);
                 }
                 return LRESULT(0);
             }
@@ -3963,6 +4472,7 @@ unsafe extern "system" fn wnd_proc(
                     None
                 };
                 if let Some(rc) = rc_opt {
+                    clear_active_selection_ctx(&ctx);
                     sync_preview_rect_ctx(&ctx, rc);
                 }
                 return LRESULT(0);
@@ -3970,11 +4480,16 @@ unsafe extern "system" fn wnd_proc(
 
             // History popup items (2600..2629)
             if (IDM_HISTORY_BASE..IDM_HISTORY_BASE + 30).contains(&id) {
+                let mut changed = false;
                 if let Ok(mut state) = ctx.state.try_borrow_mut() {
                     let idx = id - IDM_HISTORY_BASE;
                     if let Some(q) = state.config.search_history.get(idx).cloned() {
                         state.set_query_text(&q);
+                        changed = true;
                     }
+                }
+                if changed {
+                    clear_active_selection_ctx(&ctx);
                 }
                 return LRESULT(0);
             }
@@ -4015,13 +4530,10 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 IDM_FILE_OPEN => {
-                    let path = ctx
-                        .state
-                        .try_borrow_mut()
-                        .ok()
-                        .and_then(|mut s| s.first_selected_path());
-                    if let Some(p) = path {
-                        open_path(hwnd, &p);
+                    if let Some(paths) = collect_selected_paths_or_warn(&ctx, hwnd, "打开") {
+                        for p in paths.iter().take(16) {
+                            open_path(hwnd, p);
+                        }
                     }
                 }
                 IDM_FILE_REVEAL => {
@@ -4034,41 +4546,26 @@ unsafe extern "system" fn wnd_proc(
                         reveal_in_explorer(&p);
                     }
                 }
+                IDM_EDIT_SELECT_ALL => select_all_results_ctx(&ctx),
                 IDM_FILE_COPY_PATH => {
-                    let paths = ctx
-                        .state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.selected_paths())
-                        .unwrap_or_default();
-                    if !paths.is_empty() {
+                    if let Some(paths) = collect_selected_paths_or_warn(&ctx, hwnd, "复制路径") {
                         copy_text_to_clipboard(hwnd, &paths.join("\r\n"));
                     }
                 }
                 IDM_FILE_COPY_FILE => {
-                    let paths = ctx
-                        .state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.selected_paths())
-                        .unwrap_or_default();
-                    if !paths.is_empty() {
+                    if let Some(paths) = collect_selected_paths_or_warn(&ctx, hwnd, "复制文件") {
                         copy_files_to_clipboard(hwnd, &paths);
                     }
                 }
                 IDM_FILE_CUT_FILE => {
-                    let paths = ctx
-                        .state
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut s| s.selected_paths())
-                        .unwrap_or_default();
-                    if !paths.is_empty() {
+                    if let Some(paths) = collect_selected_paths_or_warn(&ctx, hwnd, "剪切文件") {
                         cut_files_to_clipboard(hwnd, &paths);
                     }
                 }
                 IDM_FILE_RENAME => do_rename_selected_ctx(&ctx),
                 IDM_FILE_DELETE => do_delete_selected_ctx(&ctx, false),
+                IDM_FILE_DELETE_PERM => do_delete_selected_ctx(&ctx, true),
+                IDM_FILE_PROPERTIES => do_properties_selected_ctx(&ctx),
                 IDM_FILE_EXPORT => do_export_results_ctx(&ctx),
                 IDM_FILE_LOAD_EFU => do_load_efu_ctx(&ctx),
                 IDM_FILE_RESCAN => {
@@ -4213,33 +4710,52 @@ unsafe extern "system" fn wnd_proc(
                 match hdr.code {
                     LVN_COLUMNCLICK => {
                         let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                        if nmlv.iSubItem >= 0
+                        let sorted = if nmlv.iSubItem >= 0
                             && let Ok(mut state) = ctx.state.try_borrow_mut()
                             && let Some(&col) =
                                 state.visible_columns.get(nmlv.iSubItem as usize)
                         {
                             state.toggle_sort(col);
+                            true
+                        } else {
+                            false
+                        };
+                        if sorted {
+                            clear_active_selection_ctx(&ctx);
                         }
                         return LRESULT(0);
                     }
                     LVN_ITEMCHANGED => {
                         let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
-                        let row_opt = if nmlv.iItem >= 0
-                            && (nmlv.uNewState & LVIS_SELECTED.0) != 0
-                            && let Ok(mut state) = ctx.state.try_borrow_mut()
-                            && state.preview_visible
-                        {
-                            let st = &mut *state;
-                            let active = st.active_tab;
-                            Some(
-                                st.backend
-                                    .get_row(&mut st.tabs[active].results, nmlv.iItem as usize),
-                            )
+                        let sel_changed = ((nmlv.uNewState ^ nmlv.uOldState) & LVIS_SELECTED.0) != 0;
+                        let row_opt = if let Ok(mut state) = ctx.state.try_borrow_mut() {
+                            if sel_changed {
+                                state.invalidate_status();
+                            }
+                            if nmlv.iItem >= 0
+                                && (nmlv.uNewState & LVIS_SELECTED.0) != 0
+                                && state.preview_visible
+                            {
+                                let st = &mut *state;
+                                let active = st.active_tab;
+                                Some(
+                                    st.backend
+                                        .get_row(&mut st.tabs[active].results, nmlv.iItem as usize),
+                                )
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
                         if let Some(row) = row_opt {
                             set_preview_row_ctx(&ctx, row);
+                        }
+                        return LRESULT(0);
+                    }
+                    LVN_ODSTATECHANGED => {
+                        if let Ok(state) = ctx.state.try_borrow() {
+                            state.invalidate_status();
                         }
                         return LRESULT(0);
                     }
@@ -4275,19 +4791,11 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(0);
                     }
                     NM_RCLICK => {
-                        let ctx_path = ctx
-                            .state
-                            .try_borrow_mut()
-                            .ok()
-                            .and_then(|mut s| s.first_selected_path());
-                        // Drop `RefMut` and enter modal guard before `TrackPopupMenuEx` pumps nested messages!
-                        if let Some(p) = ctx_path {
-                            let mut pt = POINT::default();
-                            unsafe {
-                                let _ = GetCursorPos(&mut pt);
-                            }
-                            run_explorer_context_menu_ctx(&ctx, hwnd, &p, pt);
+                        let mut pt = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut pt);
                         }
+                        run_context_menu_for_selection_ctx(&ctx, hwnd, pt);
                         return LRESULT(0);
                     }
                     _ => {}
@@ -4451,5 +4959,31 @@ mod tests {
         assert_eq!(adjusted_active_tab_after_close(1, 2, 3), 1);
         // Closing the last tab when it is active clamps to new_len - 1
         assert_eq!(adjusted_active_tab_after_close(2, 2, 2), 1);
+    }
+
+    #[test]
+    fn test_word_delete_range_utf16_ascii_punctuation_and_cjk() {
+        assert_eq!(word_delete_range_utf16("foo bar", 7), (4, 7));
+        assert_eq!(word_delete_range_utf16("foo   ", 6), (0, 6));
+        assert_eq!(word_delete_range_utf16("ext:rs", 6), (4, 6));
+        assert_eq!(word_delete_range_utf16("ext:", 4), (3, 4));
+        assert_eq!(word_delete_range_utf16(r"C:\Users\test", 13), (9, 13));
+        assert_eq!(word_delete_range_utf16("你好 世界", 5), (3, 5));
+        assert_eq!(word_delete_range_utf16("hi 🚀", 5), (3, 5));
+        assert_eq!(word_delete_range_utf16("", 0), (0, 0));
+        assert_eq!(word_delete_range_utf16("abc", 0), (0, 0));
+    }
+
+    #[test]
+    fn test_check_bulk_selection_limit() {
+        assert_eq!(check_bulk_selection_limit(0, MAX_BULK_OP_ITEMS), Ok(0));
+        assert_eq!(
+            check_bulk_selection_limit(MAX_BULK_OP_ITEMS, MAX_BULK_OP_ITEMS),
+            Ok(MAX_BULK_OP_ITEMS)
+        );
+        assert_eq!(
+            check_bulk_selection_limit(MAX_BULK_OP_ITEMS + 1, MAX_BULK_OP_ITEMS),
+            Err(MAX_BULK_OP_ITEMS + 1)
+        );
     }
 }

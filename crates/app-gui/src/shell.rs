@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::Path;
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, GlobalFree, HANDLE,
     HWND, LPARAM, LRESULT, POINT, S_OK, WPARAM,
@@ -19,9 +20,10 @@ use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, HIMAGELIST, MEASUREITEMSTRUCT
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, CMF_NORMAL, DROPFILES, DefSubclassProc,
-    IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, RemoveWindowSubclass, SHBindToParent,
-    SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHFILEINFOW, SHGetFileInfoW,
-    SHOpenFolderAndSelectItems, SHParseDisplayName, SetWindowSubclass, ShellExecuteW,
+    IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, RemoveWindowSubclass,
+    SEE_MASK_INVOKEIDLIST, SHBindToParent, SHELLEXECUTEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
+    SHGFI_USEFILEATTRIBUTES, SHFILEINFOW, SHGetFileInfoW, SHOpenFolderAndSelectItems,
+    SHParseDisplayName, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
@@ -158,6 +160,22 @@ pub fn reveal_in_explorer(path: &str) {
             windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const c_void));
         }
     }
+}
+
+/// Opens the native Windows Properties dialog for `path` (`ShellExecuteExW("properties")`).
+pub fn show_properties_dialog(hwnd: HWND, path: &str) -> bool {
+    let path_w = to_wide_null(path);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd,
+        lpVerb: w!("properties"),
+        lpFile: PCWSTR(path_w.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: Valid null-terminated UTF-16 path and `SHELLEXECUTEINFOW` passed to `ShellExecuteExW`.
+    unsafe { ShellExecuteExW(&mut sei).is_ok() }
 }
 
 /// Copies a UTF-16 string to the Windows clipboard (`CF_UNICODETEXT`), freeing `HGLOBAL` on any error.
@@ -390,6 +408,127 @@ pub fn show_explorer_context_menu(hwnd: HWND, path: &str, pt: POINT) -> bool {
         let _ = DestroyMenu(hmenu);
         windows::Win32::System::Com::CoTaskMemFree(Some(full_pidl as *const c_void));
         true
+    }
+}
+
+/// Shows the native multi-file Windows Explorer shell context menu when all `paths` share the same
+/// parent folder. Returns `false` if items span multiple directories (caller should show fallback menu).
+pub fn show_explorer_context_menu_multi(hwnd: HWND, paths: &[String], pt: POINT) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    if paths.len() == 1 {
+        return show_explorer_context_menu(hwnd, &paths[0], pt);
+    }
+    // Native IShellFolder::GetUIObjectOf requires all child PIDLs to belong to the same parent folder.
+    let Some(first_parent) = Path::new(&paths[0]).parent() else {
+        return false;
+    };
+    let first_parent_lower = first_parent.to_string_lossy().to_lowercase();
+    if first_parent_lower.is_empty()
+        || !paths[1..].iter().all(|p| {
+            Path::new(p)
+                .parent()
+                .is_some_and(|par| par.to_string_lossy().to_lowercase() == first_parent_lower)
+        })
+    {
+        return false;
+    }
+
+    unsafe {
+        let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+        let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+        let mut parent_folder: Option<IShellFolder> = None;
+
+        for path in paths {
+            let path_w = to_wide_null(path);
+            let mut full_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            if SHParseDisplayName(PCWSTR(path_w.as_ptr()), None, &mut full_pidl, 0, None).is_err()
+                || full_pidl.is_null()
+            {
+                continue;
+            }
+            let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            let bound: windows::core::Result<IShellFolder> =
+                SHBindToParent(full_pidl, Some(&mut child_pidl));
+            if let Ok(folder) = bound
+                && !child_pidl.is_null()
+            {
+                if parent_folder.is_none() {
+                    parent_folder = Some(folder);
+                }
+                full_pidls.push(full_pidl);
+                child_pidls.push(child_pidl as *const ITEMIDLIST);
+            } else {
+                windows::Win32::System::Com::CoTaskMemFree(Some(full_pidl as *const c_void));
+            }
+        }
+
+        let mut shown = false;
+        if let Some(folder) = parent_folder
+            && !child_pidls.is_empty()
+            && let Ok(cm) = folder.GetUIObjectOf::<IContextMenu>(hwnd, &child_pidls, None)
+            && let Ok(hmenu) = CreatePopupMenu()
+        {
+            const ID_FIRST: u32 = 1;
+            const ID_LAST: u32 = 0x7FFF;
+            if cm
+                .QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, CMF_NORMAL)
+                .is_ok()
+            {
+                let fwd = ContextMenuMsgForwarder {
+                    cm2: cm.cast::<IContextMenu2>().ok(),
+                    cm3: cm.cast::<IContextMenu3>().ok(),
+                };
+                let installed = SetWindowSubclass(
+                    hwnd,
+                    Some(context_menu_subclass_proc),
+                    CONTEXT_MENU_SUBCLASS_ID,
+                    &fwd as *const ContextMenuMsgForwarder as usize,
+                )
+                .as_bool();
+
+                let _ = SetForegroundWindow(hwnd);
+                let cmd = TrackPopupMenuEx(
+                    hmenu,
+                    (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                    pt.x,
+                    pt.y,
+                    hwnd,
+                    None,
+                );
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+
+                if installed {
+                    let _ = RemoveWindowSubclass(
+                        hwnd,
+                        Some(context_menu_subclass_proc),
+                        CONTEXT_MENU_SUBCLASS_ID,
+                    );
+                }
+
+                if cmd.0 > 0 {
+                    let offset = (cmd.0 as u32).saturating_sub(ID_FIRST) as usize;
+                    let ici = CMINVOKECOMMANDINFOEX {
+                        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                        fMask: CMIC_MASK_PTINVOKE,
+                        hwnd,
+                        lpVerb: PCSTR(offset as *const u8),
+                        nShow: SW_SHOWNORMAL.0,
+                        ptInvoke: pt,
+                        ..Default::default()
+                    };
+                    let _ = cm.InvokeCommand(&ici as *const CMINVOKECOMMANDINFOEX as *const _);
+                }
+                shown = true;
+            }
+            let _ = DestroyMenu(hmenu);
+        }
+
+        for pidl in full_pidls {
+            windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const c_void));
+        }
+        shown
     }
 }
 

@@ -980,6 +980,9 @@ pub fn show_rename_dialog(hwnd: HWND, paths: &[String], palette: ThemePalette) -
                 PostQuitMessage(msg.wParam.0 as i32);
                 break;
             }
+            if crate::dialogs::handle_modal_edit_ctrl_a(&msg) {
+                continue;
+            }
             if IsDialogMessageW(dlg, &msg).as_bool() {
                 continue;
             }

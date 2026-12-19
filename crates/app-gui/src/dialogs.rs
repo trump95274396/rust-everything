@@ -23,17 +23,20 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, SetFocus, VK_A, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, GWLP_USERDATA, HMENU, IDC_ARROW,
-    IDCANCEL, IDOK, IsDialogMessageW, LB_ADDSTRING, LB_DELETESTRING, LB_GETCURSEL, LoadCursorW,
-    MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW, SW_SHOW,
-    SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_ERASEBKGND, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetClassNameW, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, GWLP_USERDATA,
+    HMENU, IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW, LB_ADDSTRING, LB_DELETESTRING,
+    LB_GETCURSEL, LoadCursorW, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostQuitMessage,
+    RegisterClassExW, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_SETFONT,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1446,9 +1449,32 @@ unsafe extern "system" fn adv_wnd_proc(
 // Shared Win32 dialog loop & DPI-scaled control helpers
 // ============================================================================
 
+/// Handles `Ctrl+A` (`EM_SETSEL(0, -1)`) inside modal dialog `EDIT` controls.
+pub(crate) unsafe fn handle_modal_edit_ctrl_a(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || msg.wParam.0 as u16 != VK_A.0 {
+        return false;
+    }
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    if !ctrl || alt || shift || msg.hwnd.is_invalid() {
+        return false;
+    }
+    let mut cls = [0u16; 32];
+    let len = unsafe { GetClassNameW(msg.hwnd, &mut cls) };
+    if len > 0 && String::from_utf16_lossy(&cls[..len as usize]).eq_ignore_ascii_case("Edit") {
+        unsafe {
+            SendMessageW(msg.hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+        return true;
+    }
+    false
+}
+
 /// Standard modal dialog message loop:
 /// - Checks `GetMessageW(...).0 > 0` (exits on error `-1` and `WM_QUIT` `0`)
 /// - Reposts `WM_QUIT` so outer application shutdown is never swallowed
+/// - Handles `Ctrl+A` inside focused `EDIT` controls
 /// - Routes through `IsDialogMessageW` for Tab, Space, Enter/Esc, and proper IME/sub-dialog handling
 unsafe fn run_modal_loop<F: Fn() -> bool>(dlg: HWND, is_done: F) {
     let mut msg = MSG::default();
@@ -1465,6 +1491,9 @@ unsafe fn run_modal_loop<F: Fn() -> bool>(dlg: HWND, is_done: F) {
                 PostQuitMessage(msg.wParam.0 as i32);
             }
             break;
+        }
+        if unsafe { handle_modal_edit_ctrl_a(&msg) } {
+            continue;
         }
         if unsafe { IsDialogMessageW(dlg, &msg).as_bool() } {
             continue;

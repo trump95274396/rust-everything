@@ -104,19 +104,20 @@ cargo build --release --workspace
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `Ctrl+Alt+F` | 全局呼出主窗口并聚焦搜索框 |
-| `Ctrl+F` / `Ctrl+L` | 聚焦并全选搜索框 |
+| `Ctrl+F` / `Ctrl+L` / `Tab` | 聚焦并全选搜索框 / 在搜索框与结果列表间切焦点 |
+| `Ctrl+A` / `Ctrl+Backspace` | 全选搜索框文本或全部匹配结果（列表与缩略图均支持）/ 搜索框按词删除 |
 | `Alt+Down` | 打开搜索历史下拉菜单 |
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` | 新建标签页 / 关闭标签页 / 切换标签页 |
 | `Alt+P` | 开关右侧原生预览窗格（支持拖拽调宽） |
-| `Ctrl+Shift+2` / `Ctrl+Shift+6` | 切换 详细信息列表 ↔ 异步缩略图网格视图 |
+| `Ctrl+Shift+2` / `Ctrl+Shift+6` | 切换 详细信息列表 ↔ 异步缩略图网格视图（支持多选） |
 | `Ctrl+Shift+F` | 打开高级搜索表单构造器 |
 | `Ctrl+B` / `Ctrl+Shift+D` | 打开书签管理器 / 快速收藏当前搜索 |
 | `Ctrl+P` | 打开选项与索引设置对话框（开机自启 / 排除列表 / 监控目录 / EFU） |
 | `Ctrl+S` | 导出当前搜索结果（`.efu` / `.csv` / `.txt`） |
 | `F2` | 单项重命名 / 多选批量正则重命名（实时预览） |
-| `Del` / `Shift+Del` | 删除到回收站 / 永久删除 |
+| `Del` / `Shift+Del` | 删除选中项到回收站 / 永久删除（内置 50,000 项安全上限护栏） |
 | `Ctrl+X` / `Ctrl+C` / `Ctrl+Shift+C` | 剪切文件 / 复制文件实体 / 复制完整路径 |
-| `Enter` / `Ctrl+Enter` | 打开文件 / 在资源管理器中定位 |
+| `Enter` / `Ctrl+Enter` / `Alt+Enter` | 打开文件 / 在资源管理器中定位 / 打开原生文件属性 |
 | `Ctrl+D` / `F5` / `Esc` | 暗黑浅色切换 / 强制重扫索引 / 清空搜索或最小化托盘 |
 
 ## 架构文档
