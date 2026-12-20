@@ -7,13 +7,16 @@
 use crate::backend::{GuiBackend, QueryParams};
 use index_engine::{SearchRow, SortColumn, SortOrder};
 use std::ffi::c_void;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GWLP_USERDATA,
-    RegisterClassExW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, SetWindowLongPtrW,
-    WM_COPYDATA, WM_USER, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
+    GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SMTO_ABORTIFHUNG,
+    SMTO_NORMAL, SendMessageTimeoutW, SetWindowLongPtrW, TranslateMessage, WM_CLOSE, WM_COPYDATA,
+    WM_DESTROY, WM_USER, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -57,59 +60,94 @@ const IPC_MAX_RESULTS_CAP: usize = 10_000;
 const IPC_REPLY_TIMEOUT_MS: u32 = 2_000;
 
 pub struct EverythingIpcEndpoint {
-    hwnd: HWND,
-    state_ptr: *mut GuiBackend,
+    hwnd_raw: usize,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl EverythingIpcEndpoint {
-    /// Registers the hidden `EVERYTHING_TASKBAR_NOTIFICATION` window on the UI thread.
+    /// Registers the hidden `EVERYTHING_TASKBAR_NOTIFICATION` window on a dedicated background
+    /// message-loop thread so synchronous third-party launcher queries never stall the main UI.
     pub fn start(backend: GuiBackend) -> Option<Self> {
-        unsafe {
-            let hinst = GetModuleHandleW(None).ok()?;
-            let cls = w!("EVERYTHING_TASKBAR_NOTIFICATION");
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(ipc_wnd_proc),
-                hInstance: hinst.into(),
-                lpszClassName: cls,
-                ..Default::default()
-            };
-            let _ = RegisterClassExW(&wc);
+        let (tx, rx) = mpsc::sync_channel::<Option<usize>>(1);
+        let thread = std::thread::Builder::new()
+            .name("gui-everything-ipc".into())
+            .spawn(move || unsafe {
+                let Ok(hinst) = GetModuleHandleW(None) else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                let cls = w!("EVERYTHING_TASKBAR_NOTIFICATION");
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(ipc_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: cls,
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
 
-            let hwnd = CreateWindowExW(
-                Default::default(),
-                cls,
-                PCWSTR::null(),
-                Default::default(),
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
+                let Ok(hwnd) = CreateWindowExW(
+                    Default::default(),
+                    cls,
+                    PCWSTR::null(),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                ) else {
+                    let _ = tx.send(None);
+                    return;
+                };
+
+                let state_ptr = Box::into_raw(Box::new(backend));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+                let _ = tx.send(Some(hwnd.0 as usize));
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+                drop(Box::from_raw(state_ptr));
+            })
             .ok()?;
 
-            let state_ptr = Box::into_raw(Box::new(backend));
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-            Some(Self { hwnd, state_ptr })
+        match rx.recv() {
+            Ok(Some(hwnd_raw)) => Some(Self {
+                hwnd_raw,
+                thread: Some(thread),
+            }),
+            _ => {
+                let _ = thread.join();
+                None
+            }
         }
     }
 }
 
 impl Drop for EverythingIpcEndpoint {
     fn drop(&mut self) {
-        unsafe {
-            if !self.hwnd.is_invalid() {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd_raw as *mut c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
-            if !self.state_ptr.is_null() {
-                drop(Box::from_raw(self.state_ptr));
-                self.state_ptr = std::ptr::null_mut();
-            }
+            self.hwnd_raw = 0;
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }
@@ -120,6 +158,18 @@ unsafe extern "system" fn ipc_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_CLOSE {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_DESTROY {
+        unsafe {
+            PostQuitMessage(0);
+        }
+        return LRESULT(0);
+    }
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const GuiBackend;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -144,9 +194,8 @@ unsafe extern "system" fn ipc_wnd_proc(
             if cds.lpData.is_null() || cds.cbData < 20 {
                 return LRESULT(0);
             }
-            let bytes = unsafe {
-                std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
-            };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
             match cds.dwData {
                 EVERYTHING_IPC_COPYDATAQUERYW => {
                     if let Some((reply_hwnd, reply_id, reply_buf)) = handle_query_v1(backend, bytes)
@@ -208,7 +257,9 @@ pub fn normalize_ipc_max_results(raw: u32) -> usize {
 }
 
 fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(off..off + 4)?.try_into().ok()?,
+    ))
 }
 
 fn decode_utf16_z(bytes: &[u8]) -> String {
@@ -340,8 +391,14 @@ pub fn encode_ipc_list_v1(total_matches: usize, offset: usize, rows: &[SearchRow
     }
 
     let mut out = Vec::with_capacity(header_len + item_table_len + string_pool.len());
-    out.extend_from_slice(&num_folders.to_le_bytes()); // totfolders
-    out.extend_from_slice(&(total_matches.saturating_sub(num_folders as usize) as u32).to_le_bytes()); // totfiles
+    let (tot_folders, tot_files) = if offset == 0 && rows.len() == total_matches {
+        (num_folders, num_files)
+    } else {
+        let rem_unknown = total_matches.saturating_sub(rows.len());
+        (num_folders, num_files.saturating_add(rem_unknown as u32))
+    };
+    out.extend_from_slice(&tot_folders.to_le_bytes()); // totfolders
+    out.extend_from_slice(&tot_files.to_le_bytes()); // totfiles
     out.extend_from_slice(&(total_matches as u32).to_le_bytes()); // totitems
     out.extend_from_slice(&num_folders.to_le_bytes());
     out.extend_from_slice(&num_files.to_le_bytes());
@@ -424,12 +481,15 @@ fn push_utf16_z(out: &mut Vec<u8>, s: &str) {
 }
 
 fn push_len_utf16_z(out: &mut Vec<u8>, s: &str) {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    out.extend_from_slice(&(units.len() as u32).to_le_bytes());
-    for u in units {
+    let len_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let mut unit_count = 0u32;
+    for u in s.encode_utf16() {
         out.extend_from_slice(&u.to_le_bytes());
+        unit_count += 1;
     }
     out.extend_from_slice(&0u16.to_le_bytes());
+    out[len_pos..len_pos + 4].copy_from_slice(&unit_count.to_le_bytes());
 }
 
 #[cfg(test)]

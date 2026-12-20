@@ -1,16 +1,17 @@
 use index_engine::{
-    BuiltInFilter, CompiledQuery, ExportRow, IndexHandle, QueryCancelToken, SearchOptions,
-    SortColumn, SortOrder, VolumeIndex, export_csv, export_efu, export_txt, format_filetime,
-    load_snapshot, local_utc_offset_secs, save_snapshot, search_volume_with_options,
+    AppConfig, BuiltInFilter, CompiledQuery, ExclusionRules, ExportFormat, IndexHandle,
+    MultiVolumeEngine, QueryCancelToken, SearchOptions, SortColumn, SortOrder, StreamExporter,
+    VolumeIndex, format_filetime, load_snapshot, local_utc_offset_secs, save_snapshot,
+    search_volume_with_options,
 };
-use ipc_protocol::{IpcClient, IpcRequest, IpcResponse};
+use ipc_protocol::{IpcClient, IpcError, IpcRequest, IpcResponse};
 use ntfs_core::{
     FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FileRef, MFT_RECORD_FIRST_USER, MFT_RECORD_ROOT,
     MftAssembleOptions, MftEntry, NtfsError, NtfsVolume, UsnCancelHandle, UsnChange,
     VolumeIdentity, enumerate_ntfs_volumes, normalize_usn_records,
 };
 use std::collections::HashSet;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -20,8 +21,9 @@ use tracing_subscriber::EnvFilter;
 static GLOBAL_CANCEL: OnceLock<UsnCancelHandle> = OnceLock::new();
 
 const DEFAULT_QUERY_LIMIT: u32 = 50;
-const DEFAULT_EXPORT_IPC_LIMIT: u32 = 50_000;
-const DEFAULT_EXPORT_ETP_LIMIT: u32 = 10_000;
+const EXPORT_IPC_PAGE_SIZE: u32 = 10_000;
+const EXPORT_ETP_PAGE_SIZE: u32 = 5_000;
+const STDOUT_BUF_BYTES: usize = 64 * 1024;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -59,7 +61,7 @@ USAGE:
   es query [options...] [--] <terms...>
                       [--filter all|audio|zip|doc|exe|folder|pic|video]
                       [--sort name|path|size|dm|dc|ext|attrib] [--desc]
-                      [-n <limit>] [--offset <N>] [--no-pinyin] [--details]
+                      [-n <limit>] [--offset <N>] [-c|--count] [--no-pinyin] [--details]
                       [--export <out.efu|out.csv|out.txt>]
                       [--etp <host:port> [--etp-auth user:pass]]
   es stats                                       Query live everything-svc status over Named Pipe
@@ -142,8 +144,9 @@ fn cmd_load_efu(args: &[String]) -> Result<(), String> {
 struct ServiceQueryArgs {
     sort_col: SortColumn,
     sort_desc: bool,
-    limit: u32,
+    limit: Option<u32>,
     offset: u32,
+    count_only: bool,
     pinyin_enabled: bool,
     details: bool,
     filter: BuiltInFilter,
@@ -169,6 +172,7 @@ fn parse_service_query_args(args: &[String]) -> Result<ServiceQueryArgs, String>
     let mut sort_desc = false;
     let mut explicit_limit: Option<u32> = None;
     let mut offset: u32 = 0;
+    let mut count_only = false;
     let mut pinyin_enabled = true;
     let mut details = false;
     let mut filter = BuiltInFilter::All;
@@ -229,11 +233,7 @@ fn parse_service_query_args(args: &[String]) -> Result<ServiceQueryArgs, String>
             }
             "--etp" => {
                 i += 1;
-                etp_addr = Some(
-                    args.get(i)
-                        .ok_or("--etp requires host:port")?
-                        .clone(),
-                );
+                etp_addr = Some(args.get(i).ok_or("--etp requires host:port")?.clone());
             }
             "--etp-auth" => {
                 i += 1;
@@ -241,6 +241,7 @@ fn parse_service_query_args(args: &[String]) -> Result<ServiceQueryArgs, String>
                 let (u, p) = pair.split_once(':').ok_or("--etp-auth expects user:pass")?;
                 etp_auth = Some((u.to_string(), p.to_string()));
             }
+            "--count" | "-c" => count_only = true,
             "--no-pinyin" => pinyin_enabled = false,
             "--details" | "-v" => details = true,
             other => terms.push(other.to_string()),
@@ -248,16 +249,14 @@ fn parse_service_query_args(args: &[String]) -> Result<ServiceQueryArgs, String>
         i += 1;
     }
 
-    let limit = match explicit_limit {
-        Some(n) => n,
-        None if export_path.is_some() => {
-            if etp_addr.is_some() {
-                DEFAULT_EXPORT_ETP_LIMIT
-            } else {
-                DEFAULT_EXPORT_IPC_LIMIT
-            }
+    let limit = if count_only {
+        Some(0)
+    } else {
+        match explicit_limit {
+            Some(n) => Some(n),
+            None if export_path.is_some() => None,
+            None => Some(DEFAULT_QUERY_LIMIT),
         }
-        None => DEFAULT_QUERY_LIMIT,
     };
 
     let raw_query = terms.join(" ");
@@ -268,6 +267,7 @@ fn parse_service_query_args(args: &[String]) -> Result<ServiceQueryArgs, String>
         sort_desc,
         limit,
         offset,
+        count_only,
         pinyin_enabled,
         details,
         filter,
@@ -302,33 +302,42 @@ fn emit_query_results(
     rows: &[DisplayRow],
     total_matches: u64,
     elapsed_us: Option<u64>,
+    count_only: bool,
     details: bool,
     export_path: Option<&Path>,
 ) -> Result<(), String> {
     if let Some(out_path) = export_path {
-        let exp_rows: Vec<ExportRow> = rows
-            .iter()
-            .map(|r| ExportRow {
-                full_path: r.full_path.clone(),
-                size: r.size,
-                mtime: r.mtime,
-                ctime: r.ctime,
-                file_attributes: r.file_attributes,
-                is_dir: r.is_dir,
-            })
-            .collect();
-        export_by_ext(out_path, &exp_rows)?;
+        let mut exp = StreamExporter::create(out_path, ExportFormat::from_path(out_path))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            exp.write_fields(
+                &r.full_path,
+                r.size,
+                r.mtime,
+                r.ctime,
+                r.file_attributes,
+                r.is_dir,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let written = exp.finish().map_err(|e| e.to_string())?;
         let msg = format!(
-            "Exported {} rows (of {} total matches) to {}",
-            exp_rows.len(),
-            total_matches,
+            "Exported {written} rows (of {total_matches} total matches) to {}",
             out_path.display()
         );
-        let _ = writeln_stdout(&mut io::stdout().lock(), &msg)?;
+        let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+        let _ = writeln_stdout(&mut out, &msg)?;
+        let _ = out.flush();
         return Ok(());
     }
 
-    let mut out = io::stdout().lock();
+    let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+    if count_only {
+        let _ = writeln_stdout(&mut out, &total_matches.to_string())?;
+        let _ = out.flush();
+        return Ok(());
+    }
+
     if details {
         let mut err = io::stderr().lock();
         let _ = match elapsed_us {
@@ -339,7 +348,12 @@ fn emit_query_results(
                 rows.len(),
                 us as f64 / 1000.0
             ),
-            None => writeln!(err, "Matched {} items (showing {})", total_matches, rows.len()),
+            None => writeln!(
+                err,
+                "Matched {} items (showing {})",
+                total_matches,
+                rows.len()
+            ),
         };
         let tz_offset = local_utc_offset_secs();
         for r in rows {
@@ -362,7 +376,218 @@ fn emit_query_results(
             }
         }
     }
+    let _ = out.flush();
     Ok(())
+}
+
+fn load_local_fallback_engine() -> Result<MultiVolumeEngine, String> {
+    let engine = MultiVolumeEngine::new();
+    let cfg = AppConfig::load_default();
+    if !cfg.excluded_fragments.is_empty() {
+        engine.set_exclusions(ExclusionRules {
+            excluded_path_fragments: cfg.excluded_fragments,
+        });
+    }
+
+    let mut cache_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(pd) = std::env::var_os("PROGRAMDATA") {
+        cache_dirs.push(PathBuf::from(pd).join("rust-everything").join("cache"));
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        cache_dirs.push(PathBuf::from(la).join("rust-everything").join("cache"));
+    }
+
+    let mut loaded_any = false;
+    for dir in cache_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !(name.starts_with("vol_") && name.ends_with(".db")) {
+                continue;
+            }
+            if let Ok((mut idx, _)) = load_snapshot(&path) {
+                let vid = engine.allocate_volume_id_for_guid(&idx.identity().volume_guid);
+                idx.set_volume_id(vid);
+                engine.upsert_volume(idx);
+                loaded_any = true;
+            }
+        }
+        if loaded_any {
+            return Ok(engine);
+        }
+    }
+
+    // No cached snapshot found: attempt direct NTFS raw scan when running elevated.
+    if let Ok(vols) = enumerate_ntfs_volumes() {
+        for v in vols {
+            if let Ok(ntfs) = NtfsVolume::open(&v.mount_point)
+                && let Ok(scan) = ntfs.scan_mft_raw(MftAssembleOptions::default())
+            {
+                let vid = engine.allocate_volume_id_for_guid(&scan.identity.volume_guid);
+                if let Ok(idx) =
+                    VolumeIndex::from_mft_entries(scan.identity, scan.usn_anchor, scan.entries, vid)
+                {
+                    engine.upsert_volume(idx);
+                    loaded_any = true;
+                }
+            }
+        }
+    }
+
+    if loaded_any {
+        Ok(engine)
+    } else {
+        Err("everything-svc is not running and no local snapshot cache or elevated NTFS access is available".into())
+    }
+}
+
+fn export_local_engine(
+    engine: &MultiVolumeEngine,
+    parsed: &ServiceQueryArgs,
+    out_path: &Path,
+) -> Result<(), String> {
+    let opts = SearchOptions {
+        offset: parsed.offset as usize,
+        limit: parsed.limit.map(|n| n as usize),
+        sort_col: parsed.sort_col,
+        sort_order: if parsed.sort_desc {
+            SortOrder::Desc
+        } else {
+            SortOrder::Asc
+        },
+        pinyin_enabled: parsed.pinyin_enabled,
+    };
+    let res = engine.search_ids(&parsed.effective_query, opts, &QueryCancelToken::never());
+    let mut exp = StreamExporter::create(out_path, ExportFormat::from_path(out_path))
+        .map_err(|e| e.to_string())?;
+    let mut scratch = String::with_capacity(260);
+    for gid in res.hits {
+        let mut write_res: Option<Result<(), String>> = None;
+        let _ = engine.with_entry_render_view(gid, &res.volume_epochs, &mut scratch, |v| {
+            write_res = Some(
+                exp.write_fields(
+                    v.full_path,
+                    v.size,
+                    v.mtime,
+                    v.ctime,
+                    v.file_attributes,
+                    v.is_dir,
+                )
+                .map_err(|e| e.to_string()),
+            );
+        });
+        if let Some(Err(e)) = write_res {
+            return Err(e);
+        }
+    }
+    let written = exp.finish().map_err(|e| e.to_string())?;
+    let msg = format!(
+        "Exported {written} rows (of {} total matches) to {}",
+        res.total_matches,
+        out_path.display()
+    );
+    let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+    let _ = writeln_stdout(&mut out, &msg)?;
+    let _ = out.flush();
+    Ok(())
+}
+
+fn export_ipc_paged(
+    client: &IpcClient,
+    parsed: &ServiceQueryArgs,
+    out_path: &Path,
+) -> Result<(), String> {
+    let mut attempts = 0usize;
+    loop {
+        let mut exp = StreamExporter::create(out_path, ExportFormat::from_path(out_path))
+            .map_err(|e| e.to_string())?;
+        let mut cur_offset = parsed.offset;
+        let mut remaining = parsed.limit.map(u64::from);
+        let mut expected_version: Option<u64> = None;
+        let mut total_matches: u64 = 0;
+        let mut restarted = false;
+
+        loop {
+            let page_limit = match remaining {
+                Some(0) => break,
+                Some(rem) => rem.min(EXPORT_IPC_PAGE_SIZE as u64) as u32,
+                None => EXPORT_IPC_PAGE_SIZE,
+            };
+            let resp = client
+                .request(&IpcRequest::Search {
+                    query: parsed.effective_query.clone(),
+                    sort_col: parsed.sort_col as u8,
+                    sort_desc: parsed.sort_desc,
+                    offset: cur_offset,
+                    limit: page_limit,
+                    pinyin_enabled: parsed.pinyin_enabled,
+                })
+                .map_err(|e| e.to_string())?;
+
+            match resp {
+                IpcResponse::SearchResult {
+                    index_version,
+                    total_matches: total,
+                    rows,
+                    ..
+                } => {
+                    total_matches = total;
+                    if let Some(ev) = expected_version {
+                        if index_version != ev && attempts == 0 {
+                            attempts += 1;
+                            restarted = true;
+                            break;
+                        }
+                    } else {
+                        expected_version = Some(index_version);
+                    }
+
+                    let got = rows.len() as u64;
+                    for r in rows {
+                        exp.write_fields(
+                            &r.full_path,
+                            r.size,
+                            r.mtime,
+                            r.ctime,
+                            r.file_attributes,
+                            r.is_dir,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    if got == 0 {
+                        break;
+                    }
+                    cur_offset = cur_offset.saturating_add(got as u32);
+                    if let Some(ref mut rem) = remaining {
+                        *rem = rem.saturating_sub(got);
+                    }
+                    if cur_offset as u64 >= total_matches {
+                        break;
+                    }
+                }
+                IpcResponse::Error { message } => return Err(message),
+                other => return Err(format!("unexpected IPC response: {other:?}")),
+            }
+        }
+
+        if restarted {
+            continue;
+        }
+        let written = exp.finish().map_err(|e| e.to_string())?;
+        let msg = format!(
+            "Exported {written} rows (of {total_matches} total matches) to {}",
+            out_path.display()
+        );
+        let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+        let _ = writeln_stdout(&mut out, &msg)?;
+        let _ = out.flush();
+        return Ok(());
+    }
 }
 
 fn cmd_service_query(args: &[String]) -> Result<(), String> {
@@ -370,7 +595,27 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
 
     if let Some(ref addr) = parsed.etp_addr {
         let started = Instant::now();
-        let need_metadata = parsed.details || parsed.export_path.is_some();
+        if let Some(ref out_path) = parsed.export_path {
+            let (written, total) = export_etp_remote_paged(
+                addr,
+                parsed.etp_auth.as_ref(),
+                &parsed.effective_query,
+                parsed.sort_col,
+                parsed.sort_desc,
+                parsed.offset,
+                parsed.limit,
+                out_path,
+            )?;
+            let msg = format!(
+                "Exported {written} rows (of {total} total matches) to {}",
+                out_path.display()
+            );
+            let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+            let _ = writeln_stdout(&mut out, &msg)?;
+            let _ = out.flush();
+            return Ok(());
+        }
+        let need_metadata = parsed.details && !parsed.count_only;
         let (total, rows) = query_etp_remote(
             addr,
             parsed.etp_auth.as_ref(),
@@ -378,7 +623,7 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
             parsed.sort_col,
             parsed.sort_desc,
             parsed.offset,
-            parsed.limit,
+            parsed.limit.unwrap_or(DEFAULT_QUERY_LIMIT),
             need_metadata,
         )?;
         let elapsed_us = started.elapsed().as_micros() as u64;
@@ -386,14 +631,64 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
             &rows,
             total,
             Some(elapsed_us),
+            parsed.count_only,
             parsed.details,
-            parsed.export_path.as_deref(),
+            None,
         );
     }
 
-    let client = IpcClient::connect_default().map_err(|e| {
-        format!("{e}. Start `everything-svc console` or install the Windows Service first.")
-    })?;
+    let client = match IpcClient::connect_default() {
+        Ok(c) => c,
+        Err(IpcError::ServiceUnavailable(_)) => {
+            let engine = load_local_fallback_engine()?;
+            if let Some(ref out_path) = parsed.export_path {
+                return export_local_engine(&engine, &parsed, out_path);
+            }
+            let opts = SearchOptions {
+                offset: parsed.offset as usize,
+                limit: parsed.limit.map(|n| n as usize),
+                sort_col: parsed.sort_col,
+                sort_order: if parsed.sort_desc {
+                    SortOrder::Desc
+                } else {
+                    SortOrder::Asc
+                },
+                pinyin_enabled: parsed.pinyin_enabled,
+            };
+            let res = engine.search_ids(&parsed.effective_query, opts, &QueryCancelToken::never());
+            let mut display_rows = Vec::with_capacity(res.hits.len());
+            let mut scratch = String::with_capacity(260);
+            for gid in res.hits {
+                let _ = engine.with_entry_render_view(gid, &res.volume_epochs, &mut scratch, |v| {
+                    display_rows.push(DisplayRow {
+                        full_path: v.full_path.to_string(),
+                        size: v.size,
+                        mtime: v.mtime,
+                        ctime: v.ctime,
+                        file_attributes: v.file_attributes,
+                        is_dir: v.is_dir,
+                    });
+                });
+            }
+            return emit_query_results(
+                &display_rows,
+                res.total_matches as u64,
+                Some(res.elapsed_us),
+                parsed.count_only,
+                parsed.details,
+                None,
+            );
+        }
+        Err(e) => {
+            return Err(format!(
+                "{e}. Start `everything-svc console` or install the Windows Service first."
+            ));
+        }
+    };
+
+    if let Some(ref out_path) = parsed.export_path {
+        return export_ipc_paged(&client, &parsed, out_path);
+    }
 
     let resp = client
         .request(&IpcRequest::Search {
@@ -401,7 +696,7 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
             sort_col: parsed.sort_col as u8,
             sort_desc: parsed.sort_desc,
             offset: parsed.offset,
-            limit: parsed.limit,
+            limit: parsed.limit.unwrap_or(DEFAULT_QUERY_LIMIT),
             pinyin_enabled: parsed.pinyin_enabled,
         })
         .map_err(|e| e.to_string())?;
@@ -428,25 +723,13 @@ fn cmd_service_query(args: &[String]) -> Result<(), String> {
                 &display_rows,
                 total_matches,
                 Some(elapsed_us),
+                parsed.count_only,
                 parsed.details,
-                parsed.export_path.as_deref(),
+                None,
             )
         }
         IpcResponse::Error { message } => Err(message),
         other => Err(format!("unexpected IPC response: {other:?}")),
-    }
-}
-
-fn export_by_ext(path: &Path, rows: &[ExportRow]) -> Result<(), String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("efu")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "csv" => export_csv(rows, path).map(|_| ()).map_err(|e| e.to_string()),
-        "txt" => export_txt(rows, path).map(|_| ()).map_err(|e| e.to_string()),
-        _ => export_efu(rows, path).map(|_| ()).map_err(|e| e.to_string()),
     }
 }
 
@@ -500,19 +783,6 @@ fn read_ftp_reply<R: BufRead>(reader: &mut R) -> Result<(u16, String), String> {
     Ok((code, first))
 }
 
-fn send_etp_cmd<W: Write, R: BufRead>(
-    stream: &mut W,
-    reader: &mut R,
-    cmd: &str,
-) -> Result<(u16, String), String> {
-    stream
-        .write_all(cmd.as_bytes())
-        .and_then(|()| stream.write_all(b"\r\n"))
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("ETP write failed: {e}"))?;
-    read_ftp_reply(reader)
-}
-
 fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
     let addrs: Vec<_> = addr
         .to_socket_addrs()
@@ -530,7 +800,9 @@ fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, 
     }
     Err(format!(
         "ETP connect {addr}: {}",
-        last_err.map(|e| e.to_string()).unwrap_or_else(|| "unreachable".into())
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unreachable".into())
     ))
 }
 
@@ -541,52 +813,8 @@ fn join_etp_path(cur_path: Option<&str>, name: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn query_etp_remote(
-    addr: &str,
-    auth: Option<&(String, String)>,
-    query: &str,
-    sort_col: SortColumn,
-    sort_desc: bool,
-    offset: u32,
-    limit: u32,
-    need_metadata: bool,
-) -> Result<(u64, Vec<DisplayRow>), String> {
-    validate_etp_no_crlf("query", query)?;
-    if let Some((u, p)) = auth {
-        validate_etp_no_crlf("username", u)?;
-        validate_etp_no_crlf("password", p)?;
-    }
-
-    let mut stream = connect_tcp_with_timeout(addr, Duration::from_secs(10))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
-
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-
-    // Drain single-line or multi-line 220 greeting.
-    let (greet_code, greet_msg) = read_ftp_reply(&mut reader)?;
-    if !(200..300).contains(&greet_code) {
-        return Err(format!("ETP server rejected connection: {greet_msg}"));
-    }
-
-    if let Some((u, p)) = auth {
-        let (code, msg) = send_etp_cmd(&mut stream, &mut reader, &format!("USER {u}"))?;
-        if code == 331 {
-            let (pcode, pmsg) = send_etp_cmd(&mut stream, &mut reader, &format!("PASS {p}"))?;
-            if !(200..300).contains(&pcode) {
-                return Err(format!("ETP login failed: {pmsg}"));
-            }
-        } else if !(200..300).contains(&code) {
-            return Err(format!("ETP USER rejected: {msg}"));
-        }
-    }
-
-    let sort_token = match (sort_col, sort_desc) {
+fn sort_col_to_etp_token(sort_col: SortColumn, sort_desc: bool) -> &'static str {
+    match (sort_col, sort_desc) {
         (SortColumn::Name, false) => "NAME_ASCENDING",
         (SortColumn::Name, true) => "NAME_DESCENDING",
         (SortColumn::Path, false) => "PATH_ASCENDING",
@@ -601,34 +829,82 @@ fn query_etp_remote(
         (SortColumn::Extension, true) => "EXTENSION_DESCENDING",
         (SortColumn::Attributes, false) => "ATTRIBUTES_ASCENDING",
         (SortColumn::Attributes, true) => "ATTRIBUTES_DESCENDING",
-    };
-
-    // Always request PATH_COLUMN 1 (official Voidtools ETP servers default it to 0!).
-    let mut cmds = vec![
-        "EVERYTHING PATH_COLUMN 1".to_string(),
-        format!("EVERYTHING SORT {sort_token}"),
-        format!("EVERYTHING OFFSET {offset}"),
-        format!("EVERYTHING COUNT {limit}"),
-    ];
-    if need_metadata {
-        cmds.push("EVERYTHING SIZE_COLUMN 1".to_string());
-        cmds.push("EVERYTHING DATE_MODIFIED_COLUMN 1".to_string());
-        cmds.push("EVERYTHING DATE_CREATED_COLUMN 1".to_string());
-        cmds.push("EVERYTHING ATTRIBUTES_COLUMN 1".to_string());
     }
-    cmds.push(format!("EVERYTHING SEARCH {query}"));
+}
 
-    for cmd in &cmds {
-        let (code, msg) = send_etp_cmd(&mut stream, &mut reader, cmd)?;
+fn open_etp_session(
+    addr: &str,
+    auth: Option<&(String, String)>,
+) -> Result<BufReader<TcpStream>, String> {
+    if let Some((u, p)) = auth {
+        validate_etp_no_crlf("username", u)?;
+        validate_etp_no_crlf("password", p)?;
+    }
+
+    let stream = connect_tcp_with_timeout(addr, Duration::from_secs(10))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(stream);
+    let (greet_code, greet_msg) = read_ftp_reply(&mut reader)?;
+    if !(200..300).contains(&greet_code) {
+        return Err(format!("ETP server rejected connection: {greet_msg}"));
+    }
+
+    if let Some((u, p)) = auth {
+        let mut user_cmd = format!("USER {u}\r\n");
+        reader
+            .get_mut()
+            .write_all(user_cmd.as_bytes())
+            .and_then(|()| reader.get_mut().flush())
+            .map_err(|e| format!("ETP write failed: {e}"))?;
+        user_cmd.clear();
+        let (code, msg) = read_ftp_reply(&mut reader)?;
+        if code == 331 {
+            let pass_cmd = format!("PASS {p}\r\n");
+            reader
+                .get_mut()
+                .write_all(pass_cmd.as_bytes())
+                .and_then(|()| reader.get_mut().flush())
+                .map_err(|e| format!("ETP write failed: {e}"))?;
+            let (pcode, pmsg) = read_ftp_reply(&mut reader)?;
+            if !(200..300).contains(&pcode) {
+                return Err(format!("ETP login failed: {pmsg}"));
+            }
+        } else if !(200..300).contains(&code) {
+            return Err(format!("ETP USER rejected: {msg}"));
+        }
+    }
+
+    Ok(reader)
+}
+
+fn run_etp_pipelined_query(
+    reader: &mut BufReader<TcpStream>,
+    cmds: &[String],
+) -> Result<(u64, Vec<DisplayRow>), String> {
+    let mut batch = String::with_capacity(cmds.len() * 40 + 24);
+    for cmd in cmds {
+        batch.push_str(cmd);
+        batch.push_str("\r\n");
+    }
+    batch.push_str("EVERYTHING QUERY\r\n");
+    reader
+        .get_mut()
+        .write_all(batch.as_bytes())
+        .and_then(|()| reader.get_mut().flush())
+        .map_err(|e| format!("ETP pipelined write failed: {e}"))?;
+
+    for cmd in cmds {
+        let (code, msg) = read_ftp_reply(reader)?;
         if !(200..300).contains(&code) {
             return Err(format!("ETP command '{cmd}' failed: {msg}"));
         }
     }
-
-    stream
-        .write_all(b"EVERYTHING QUERY\r\n")
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("ETP write QUERY failed: {e}"))?;
 
     // Check initial status line before entering result parsing loop (prevents hanging on 530/502/500).
     let mut line = String::new();
@@ -640,8 +916,6 @@ fn query_etp_remote(
     }
     let first_trimmed = line.trim_end_matches(&['\r', '\n'][..]);
     if first_trimmed.starts_with("200 ") {
-        let _ = stream.write_all(b"QUIT\r\n");
-        let _ = stream.flush();
         return Ok((0, Vec::new()));
     }
     if !first_trimmed.starts_with("200-") {
@@ -751,14 +1025,133 @@ fn query_etp_remote(
         }
     }
 
-    let _ = stream.write_all(b"QUIT\r\n");
-    let _ = stream.flush();
-
     if !saw_end {
         return Err("ETP server disconnected before sending '200 End'".into());
     }
     let total = total_results.unwrap_or(rows.len() as u64);
     Ok((total, rows))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_etp_remote(
+    addr: &str,
+    auth: Option<&(String, String)>,
+    query: &str,
+    sort_col: SortColumn,
+    sort_desc: bool,
+    offset: u32,
+    limit: u32,
+    need_metadata: bool,
+) -> Result<(u64, Vec<DisplayRow>), String> {
+    validate_etp_no_crlf("query", query)?;
+    let mut reader = open_etp_session(addr, auth)?;
+    let sort_token = sort_col_to_etp_token(sort_col, sort_desc);
+
+    // Always request PATH_COLUMN 1 (official Voidtools ETP servers default it to 0!).
+    let mut cmds = vec![
+        "EVERYTHING PATH_COLUMN 1".to_string(),
+        format!("EVERYTHING SORT {sort_token}"),
+        format!("EVERYTHING OFFSET {offset}"),
+        format!("EVERYTHING COUNT {limit}"),
+    ];
+    if need_metadata {
+        cmds.push("EVERYTHING SIZE_COLUMN 1".to_string());
+        cmds.push("EVERYTHING DATE_MODIFIED_COLUMN 1".to_string());
+        cmds.push("EVERYTHING DATE_CREATED_COLUMN 1".to_string());
+        cmds.push("EVERYTHING ATTRIBUTES_COLUMN 1".to_string());
+    }
+    cmds.push(format!("EVERYTHING SEARCH {query}"));
+
+    let res = run_etp_pipelined_query(&mut reader, &cmds);
+    let _ = reader.get_mut().write_all(b"QUIT\r\n");
+    let _ = reader.get_mut().flush();
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_etp_remote_paged(
+    addr: &str,
+    auth: Option<&(String, String)>,
+    query: &str,
+    sort_col: SortColumn,
+    sort_desc: bool,
+    offset: u32,
+    limit: Option<u32>,
+    out_path: &Path,
+) -> Result<(usize, u64), String> {
+    validate_etp_no_crlf("query", query)?;
+    let mut reader = open_etp_session(addr, auth)?;
+    let sort_token = sort_col_to_etp_token(sort_col, sort_desc);
+    let mut exp = StreamExporter::create(out_path, ExportFormat::from_path(out_path))
+        .map_err(|e| e.to_string())?;
+
+    let mut cur_offset = offset;
+    let mut remaining = limit.map(u64::from);
+    let mut total_matches: u64 = 0;
+    let mut first_page = true;
+
+    loop {
+        let page_limit = match remaining {
+            Some(0) => break,
+            Some(rem) => rem.min(EXPORT_ETP_PAGE_SIZE as u64) as u32,
+            None => EXPORT_ETP_PAGE_SIZE,
+        };
+        let cmds = if first_page {
+            first_page = false;
+            vec![
+                "EVERYTHING PATH_COLUMN 1".to_string(),
+                "EVERYTHING SIZE_COLUMN 1".to_string(),
+                "EVERYTHING DATE_MODIFIED_COLUMN 1".to_string(),
+                "EVERYTHING DATE_CREATED_COLUMN 1".to_string(),
+                "EVERYTHING ATTRIBUTES_COLUMN 1".to_string(),
+                format!("EVERYTHING SORT {sort_token}"),
+                format!("EVERYTHING OFFSET {cur_offset}"),
+                format!("EVERYTHING COUNT {page_limit}"),
+                format!("EVERYTHING SEARCH {query}"),
+            ]
+        } else {
+            vec![
+                format!("EVERYTHING OFFSET {cur_offset}"),
+                format!("EVERYTHING COUNT {page_limit}"),
+            ]
+        };
+        let (total, rows) = match run_etp_pipelined_query(&mut reader, &cmds) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = reader.get_mut().write_all(b"QUIT\r\n");
+                let _ = reader.get_mut().flush();
+                return Err(e);
+            }
+        };
+        total_matches = total;
+        let got = rows.len() as u64;
+        for r in rows {
+            exp.write_fields(
+                &r.full_path,
+                r.size,
+                r.mtime,
+                r.ctime,
+                r.file_attributes,
+                r.is_dir,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if got == 0 {
+            break;
+        }
+        cur_offset = cur_offset.saturating_add(got as u32);
+        if let Some(ref mut rem) = remaining {
+            *rem = rem.saturating_sub(got);
+        }
+        if cur_offset as u64 >= total_matches {
+            break;
+        }
+    }
+
+    let _ = reader.get_mut().write_all(b"QUIT\r\n");
+    let _ = reader.get_mut().flush();
+    let written = exp.finish().map_err(|e| e.to_string())?;
+    Ok((written, total_matches))
 }
 
 fn cmd_service_stats() -> Result<(), String> {
@@ -771,7 +1164,7 @@ fn cmd_service_stats() -> Result<(), String> {
             service_pid,
             volumes,
         } => {
-            let mut out = io::stdout().lock();
+            let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
             if !writeln_stdout(&mut out, &format!("everything-svc PID: {service_pid}"))? {
                 return Ok(());
             }
@@ -805,6 +1198,7 @@ fn cmd_service_stats() -> Result<(), String> {
                 }
             }
             let _ = writeln_stdout(&mut out, &format!("Total indexed objects: {total}"))?;
+            let _ = out.flush();
             Ok(())
         }
         IpcResponse::Error { message } => Err(message),
@@ -814,14 +1208,18 @@ fn cmd_service_stats() -> Result<(), String> {
 
 fn cmd_volumes() -> Result<(), String> {
     let vols = enumerate_ntfs_volumes().map_err(|e| e.to_string())?;
-    let mut out = io::stdout().lock();
+    let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
     if vols.is_empty() {
         let _ = writeln_stdout(&mut out, "No NTFS volumes detected.")?;
+        let _ = out.flush();
         return Ok(());
     }
     if !writeln_stdout(
         &mut out,
-        &format!("{:<6} {:<18} {:<12} Volume GUID", "Drive", "Label", "Serial"),
+        &format!(
+            "{:<6} {:<18} {:<12} Volume GUID",
+            "Drive", "Label", "Serial"
+        ),
     )? {
         return Ok(());
     }
@@ -840,13 +1238,14 @@ fn cmd_volumes() -> Result<(), String> {
             return Ok(());
         }
     }
+    let _ = out.flush();
     Ok(())
 }
 
 fn cmd_scan(args: &[String]) -> Result<(), String> {
-    let drive = args
-        .first()
-        .ok_or("usage: es scan <drive> [--db <path>] [-q <text>] [--sort name|path|size|dm] [--desc]")?;
+    let drive = args.first().ok_or(
+        "usage: es scan <drive> [--db <path>] [-q <text>] [--sort name|path|size|dm] [--desc]",
+    )?;
     let mut db_path: Option<PathBuf> = None;
     let mut query: Option<String> = None;
     let mut limit: usize = 30;
@@ -938,17 +1337,30 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let usn_recs = vol.enum_usn_data().map_err(|e| e.to_string())?;
     let usn_ms = usn_started.elapsed().as_secs_f64() * 1000.0;
 
+    let mft_stats = mft_res.stats;
     let mft_set: HashSet<(u64, u64, String)> = mft_res
         .entries
-        .iter()
+        .into_iter()
         .filter(|e| e.file_ref.record_index() >= MFT_RECORD_FIRST_USER)
-        .map(|e| (e.file_ref.record_index(), e.parent_ref.record_index(), e.name.clone()))
+        .map(|e| {
+            (
+                e.file_ref.record_index(),
+                e.parent_ref.record_index(),
+                e.name,
+            )
+        })
         .collect();
 
     let usn_set: HashSet<(u64, u64, String)> = usn_recs
-        .iter()
+        .into_iter()
         .filter(|r| r.file_ref.record_index() >= MFT_RECORD_FIRST_USER)
-        .map(|r| (r.file_ref.record_index(), r.parent_ref.record_index(), r.name.clone()))
+        .map(|r| {
+            (
+                r.file_ref.record_index(),
+                r.parent_ref.record_index(),
+                r.name,
+            )
+        })
         .collect();
 
     let matched = mft_set.intersection(&usn_set).count();
@@ -963,14 +1375,17 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     };
 
     println!();
-    println!("=== Verification Report ({}) ===", vol.identity().mount_point);
+    println!(
+        "=== Verification Report ({}) ===",
+        vol.identity().mount_point
+    );
     println!(
         "Raw $MFT scan        : {:>9} entries in {:>7.1} ms ({} extents, {:.1} MiB read, {} fixup errs)",
         mft_set.len(),
-        mft_res.stats.elapsed_ms,
-        mft_res.stats.mft_extents,
-        bytes_to_mib(mft_res.stats.mft_bytes_read),
-        mft_res.stats.fixup_errors
+        mft_stats.elapsed_ms,
+        mft_stats.mft_extents,
+        bytes_to_mib(mft_stats.mft_bytes_read),
+        mft_stats.fixup_errors
     );
     println!(
         "FSCTL_ENUM_USN_DATA  : {:>9} entries in {:>7.1} ms",
@@ -979,8 +1394,8 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     );
     println!(
         "Speedup              : {:.2}x",
-        if mft_res.stats.elapsed_ms > 0.0 {
-            usn_ms / mft_res.stats.elapsed_ms
+        if mft_stats.elapsed_ms > 0.0 {
+            usn_ms / mft_stats.elapsed_ms
         } else {
             1.0
         }
@@ -1204,47 +1619,47 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
                         }
                     }
 
-                    handle.read(|idx| {
-                        let mut out = io::stdout().lock();
-                        for c in &changes {
-                            let line = match c {
-                                UsnChange::Create { name, is_dir, .. } => format!(
-                                    "[CREATE] {} {}",
-                                    if *is_dir { "<DIR>" } else { "     " },
-                                    name
-                                ),
-                                UsnChange::Delete { name, .. } => format!("[DELETE]       {name}"),
-                                UsnChange::Rename {
-                                    old_name,
-                                    new_name,
-                                    is_dir,
-                                    ..
-                                } => format!(
-                                    "[RENAME] {} {} -> {}",
-                                    if *is_dir { "<DIR>" } else { "     " },
-                                    old_name.as_deref().unwrap_or("?"),
-                                    new_name
-                                ),
-                                UsnChange::HardLinkChanged { file_ref } => {
-                                    format!("[HLINK ]       frn={}", file_ref.record_index())
-                                }
-                                UsnChange::MetadataChanged { name, .. } => {
-                                    format!("[META  ]       {name}")
-                                }
-                            };
-                            if writeln!(out, "{line}").is_err() {
-                                return;
+                    let compacted_live = if stats.compacted {
+                        Some(handle.read(|idx| idx.live_len()))
+                    } else {
+                        None
+                    };
+                    let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+                    for c in &changes {
+                        let line = match c {
+                            UsnChange::Create { name, is_dir, .. } => format!(
+                                "[CREATE] {} {}",
+                                if *is_dir { "<DIR>" } else { "     " },
+                                name
+                            ),
+                            UsnChange::Delete { name, .. } => format!("[DELETE]       {name}"),
+                            UsnChange::Rename {
+                                old_name,
+                                new_name,
+                                is_dir,
+                                ..
+                            } => format!(
+                                "[RENAME] {} {} -> {}",
+                                if *is_dir { "<DIR>" } else { "     " },
+                                old_name.as_deref().unwrap_or("?"),
+                                new_name
+                            ),
+                            UsnChange::HardLinkChanged { file_ref } => {
+                                format!("[HLINK ]       frn={}", file_ref.record_index())
                             }
+                            UsnChange::MetadataChanged { name, .. } => {
+                                format!("[META  ]       {name}")
+                            }
+                        };
+                        if writeln!(out, "{line}").is_err() {
+                            return;
                         }
-                        if stats.compacted {
-                            let _ = writeln!(
-                                out,
-                                "[COMPACT] live_entries={} usn={}",
-                                idx.live_len(),
-                                next_usn
-                            );
-                        }
-                    });
+                    }
+                    if let Some(live_entries) = compacted_live {
+                        let _ =
+                            writeln!(out, "[COMPACT] live_entries={live_entries} usn={next_usn}");
+                    }
+                    let _ = out.flush();
                 }
                 Err(err) => {
                     let _ = writeln!(io::stderr(), "failed to apply USN batch: {err}");
@@ -1362,23 +1777,103 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 
     let queries: [(&str, SearchOptions); 12] = [
-        ("notepad", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("Cargo.toml", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("项目规划", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("xmgh (Pinyin)", SearchOptions { limit: Some(100), pinyin_enabled: true, ..Default::default() }),
-        ("(ext:rs | ext:toml) !test", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("note*.exe", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("size:>3mb ext:rs", SearchOptions { limit: Some(100), sort_col: SortColumn::Size, sort_order: SortOrder::Desc, ..Default::default() }),
-        ("regex:^report_2026_1\\d\\d\\.", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("folder: module", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("a", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("", SearchOptions { limit: Some(100), ..Default::default() }),
-        ("", SearchOptions { limit: Some(100), sort_col: SortColumn::Size, sort_order: SortOrder::Desc, ..Default::default() }),
+        (
+            "notepad",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "Cargo.toml",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "项目规划",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "xmgh (Pinyin)",
+            SearchOptions {
+                limit: Some(100),
+                pinyin_enabled: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "(ext:rs | ext:toml) !test",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "note*.exe",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "size:>3mb ext:rs",
+            SearchOptions {
+                limit: Some(100),
+                sort_col: SortColumn::Size,
+                sort_order: SortOrder::Desc,
+                ..Default::default()
+            },
+        ),
+        (
+            "regex:^report_2026_1\\d\\d\\.",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "folder: module",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "a",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "",
+            SearchOptions {
+                limit: Some(100),
+                sort_col: SortColumn::Size,
+                sort_order: SortOrder::Desc,
+                ..Default::default()
+            },
+        ),
     ];
 
     let token = QueryCancelToken::never();
     println!();
-    println!("{:<32} {:>10} {:>10} {:>10}", "Query", "Matches", "Cold(ms)", "Warm(ms)");
+    println!(
+        "{:<32} {:>10} {:>10} {:>10}",
+        "Query", "Matches", "Cold(ms)", "Warm(ms)"
+    );
     println!("{}", "-".repeat(66));
     for (idx_q, (label, opts)) in queries.iter().enumerate() {
         let actual_q = if idx_q == 3 { "xmgh" } else { *label };
@@ -1485,10 +1980,14 @@ fn print_memory_summary(index: &VolumeIndex) {
     );
 }
 
-fn run_and_print_query(index: &VolumeIndex, query_str: &str, opts: SearchOptions) -> Result<(), String> {
+fn run_and_print_query(
+    index: &VolumeIndex,
+    query_str: &str,
+    opts: SearchOptions,
+) -> Result<(), String> {
     let compiled = CompiledQuery::parse(query_str);
     let res = search_volume_with_options(index, &compiled, opts, &QueryCancelToken::never());
-    let mut out = io::stdout().lock();
+    let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
     let header = format!(
         "Query '{}' -> {} matches (showing {}) in {:.3} ms",
         query_str,
@@ -1509,16 +2008,25 @@ fn run_and_print_query(index: &VolumeIndex, query_str: &str, opts: SearchOptions
             format_size(index.size_of(id))
         };
         let dm = format_filetime(index.mtime_of(id), tz_offset);
-        let line = format!("  {} {:>10}  {:<16}  {}", kind, size_str, dm, index.full_path(id));
+        let line = format!(
+            "  {} {:>10}  {:<16}  {}",
+            kind,
+            size_str,
+            dm,
+            index.full_path(id)
+        );
         if !writeln_stdout(&mut out, &line)? {
             return Ok(());
         }
     }
+    let _ = out.flush();
     Ok(())
 }
 
 fn run_repl(index: &VolumeIndex, opts: SearchOptions) -> Result<(), String> {
-    println!("\nInteractive search REPL (type query, e.g. `(ext:rs | ext:toml) !target`, or `:q` to quit):");
+    println!(
+        "\nInteractive search REPL (type query, e.g. `(ext:rs | ext:toml) !target`, or `:q` to quit):"
+    );
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -1570,7 +2078,9 @@ fn generate_synthetic_mft_entries(count: usize) -> Vec<MftEntry> {
         "项目文档",
         "构建产物",
     ];
-    let exts = ["rs", "toml", "dll", "exe", "json", "md", "docx", "png", "log", "txt"];
+    let exts = [
+        "rs", "toml", "dll", "exe", "json", "md", "docx", "png", "log", "txt",
+    ];
     let stems = [
         "main",
         "lib",
@@ -1724,15 +2234,8 @@ mod tests {
 
     #[test]
     fn test_filter_wraps_or_query_in_parens_and_supports_double_dash() {
-        let parsed = parse_service_query_args(&sv(&[
-            "--filter",
-            "doc",
-            "--",
-            "-v",
-            "|",
-            "--sort",
-        ]))
-        .expect("parse");
+        let parsed = parse_service_query_args(&sv(&["--filter", "doc", "--", "-v", "|", "--sort"]))
+            .expect("parse");
         assert!(!parsed.details, "-- must stop flag parsing");
         assert_eq!(parsed.raw_query, "-v | --sort");
         assert_eq!(
@@ -1740,19 +2243,24 @@ mod tests {
             format!("{} (-v | --sort)", BuiltInFilter::Document.query_prefix())
         );
 
-        // --export without -n should not truncate to 50.
+        // --export without -n should stream unlimited results (limit == None).
         let exp = parse_service_query_args(&sv(&["--export", "out.csv", "foo"])).expect("export");
-        assert_eq!(exp.limit, DEFAULT_EXPORT_IPC_LIMIT);
+        assert_eq!(exp.limit, None);
 
         let exp_etp =
             parse_service_query_args(&sv(&["--etp", "127.0.0.1:2121", "--export", "out.efu"]))
                 .expect("etp export");
-        assert_eq!(exp_etp.limit, DEFAULT_EXPORT_ETP_LIMIT);
+        assert_eq!(exp_etp.limit, None);
 
         // Explicit -n overrides export default.
         let exp_explicit =
             parse_service_query_args(&sv(&["--export", "out.txt", "-n", "12"])).expect("explicit");
-        assert_eq!(exp_explicit.limit, 12);
+        assert_eq!(exp_explicit.limit, Some(12));
+
+        // -c / --count requests count-only query (limit == Some(0)).
+        let cnt = parse_service_query_args(&sv(&["-c", "foo"])).expect("count");
+        assert!(cnt.count_only);
+        assert_eq!(cnt.limit, Some(0));
     }
 
     #[test]
@@ -1834,7 +2342,10 @@ mod tests {
                     s.write_all(b"200 OK\r\n").unwrap();
                 } else if cmd == "EVERYTHING QUERY" {
                     assert!(saw_path_col, "client MUST send EVERYTHING PATH_COLUMN 1");
-                    assert!(saw_size_col, "client MUST send EVERYTHING SIZE_COLUMN 1 for details/export");
+                    assert!(
+                        saw_size_col,
+                        "client MUST send EVERYTHING SIZE_COLUMN 1 for details/export"
+                    );
                     s.write_all(
                         b"200-Query results\r\n TOTALRESULTS 2\r\n ITEMCOUNT 2\r\n FILE bare.txt\r\n SIZE 11\r\n FILE doc.md\r\n PATH C:\\Work\r\n SIZE 222\r\n DATE_MODIFIED 133800000000000000\r\n DATE_CREATED 133700000000000000\r\n ATTRIBUTES 32\r\n200 End\r\n",
                     )
@@ -1862,7 +2373,10 @@ mod tests {
         .expect("etp query ok");
         assert_eq!(total, 2);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].full_path, "bare.txt", "empty PATH must not emit leading backslash");
+        assert_eq!(
+            rows[0].full_path, "bare.txt",
+            "empty PATH must not emit leading backslash"
+        );
         assert_eq!(rows[0].size, 11);
         assert_eq!(rows[1].full_path, r"C:\Work\doc.md");
         assert_eq!(rows[1].size, 222);
@@ -1878,7 +2392,8 @@ mod tests {
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut line = String::new();
             let _ = r.read_line(&mut line);
-            s.write_all(b"530 Please login with USER and PASS\r\n").unwrap();
+            s.write_all(b"530 Please login with USER and PASS\r\n")
+                .unwrap();
             s.flush().unwrap();
         });
 
@@ -1896,6 +2411,89 @@ mod tests {
         .expect("must return Err on 530");
         assert!(err.contains("530"), "unexpected error: {err}");
         srv2.join().unwrap();
+    }
+
+    #[test]
+    fn test_etp_export_streams_multiple_pages_without_truncation() {
+        let total_items: usize = (EXPORT_ETP_PAGE_SIZE as usize) + 37;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"220 Ready\r\n").unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut offset = 0usize;
+            let mut count = 0usize;
+            let mut query_calls = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let cmd = line.trim();
+                if let Some(v) = cmd.strip_prefix("EVERYTHING OFFSET ") {
+                    offset = v.parse().unwrap();
+                    s.write_all(b"200 OK\r\n").unwrap();
+                } else if let Some(v) = cmd.strip_prefix("EVERYTHING COUNT ") {
+                    count = v.parse().unwrap();
+                    s.write_all(b"200 OK\r\n").unwrap();
+                } else if cmd == "EVERYTHING QUERY" {
+                    query_calls += 1;
+                    let end = (offset + count).min(total_items);
+                    let mut body = format!(
+                        "200-Query results\r\n TOTALRESULTS {total_items}\r\n ITEMCOUNT {}\r\n",
+                        end.saturating_sub(offset)
+                    );
+                    for i in offset..end {
+                        body.push_str(&format!(
+                            " FILE item_{i}.txt\r\n PATH C:\\Data\r\n SIZE {i}\r\n"
+                        ));
+                    }
+                    body.push_str("200 End\r\n");
+                    s.write_all(body.as_bytes()).unwrap();
+                } else if cmd == "QUIT" {
+                    s.write_all(b"221 Bye\r\n").unwrap();
+                    break;
+                } else {
+                    s.write_all(b"200 OK\r\n").unwrap();
+                }
+                s.flush().unwrap();
+            }
+            assert!(
+                query_calls >= 2,
+                "expected multi-page ETP export, got {query_calls}"
+            );
+        });
+
+        let out_path = std::env::temp_dir().join(format!(
+            "rust-everything-etp-export-{}.txt",
+            std::process::id()
+        ));
+        let (written, total) = export_etp_remote_paged(
+            &addr.to_string(),
+            None,
+            "item",
+            SortColumn::Name,
+            false,
+            0,
+            None,
+            &out_path,
+        )
+        .expect("paged export ok");
+        srv.join().unwrap();
+
+        let text = std::fs::read_to_string(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        assert_eq!(total, total_items as u64);
+        assert_eq!(written, total_items);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), total_items);
+        assert_eq!(lines.first().copied(), Some(r"C:\Data\item_0.txt"));
+        assert_eq!(
+            lines.last().copied(),
+            Some(format!(r"C:\Data\item_{}.txt", total_items - 1).as_str())
+        );
     }
 
     #[test]

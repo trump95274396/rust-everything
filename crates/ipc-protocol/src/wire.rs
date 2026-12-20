@@ -1,4 +1,5 @@
 use crate::transport::{IpcError, Result};
+use std::collections::HashMap;
 
 const TAG_REQ_PING: u8 = 1;
 const TAG_REQ_STATS: u8 = 2;
@@ -14,7 +15,12 @@ const TAG_RESP_STATS: u8 = 102;
 const TAG_RESP_SEARCH: u8 = 103;
 const TAG_RESP_ACK: u8 = 104;
 const TAG_RESP_VERSION: u8 = 105;
+const TAG_RESP_SEARCH_V2: u8 = 106;
 const TAG_RESP_ERROR: u8 = 255;
+
+const ROW_FLAG_IS_DIR: u8 = 0x01;
+const ROW_FLAG_EXPLICIT_FULL_PATH: u8 = 0x02;
+const ROW_FLAG_EXPLICIT_EXT: u8 = 0x04;
 
 /// Maximum single IPC response frame size (64 MiB safety cap).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -104,6 +110,20 @@ pub enum IpcResponse {
 
 pub fn encode_request(req: &IpcRequest) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
+    encode_request_into(req, &mut out);
+    out
+}
+
+pub fn encode_request_framed(req: &IpcRequest) -> Vec<u8> {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    encode_request_into(req, &mut out);
+    let len = (out.len() - 4) as u32;
+    out[0..4].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
+fn encode_request_into(req: &IpcRequest, out: &mut Vec<u8>) {
     match req {
         IpcRequest::Ping => out.push(TAG_REQ_PING),
         IpcRequest::GetStats => out.push(TAG_REQ_STATS),
@@ -116,7 +136,7 @@ pub fn encode_request(req: &IpcRequest) -> Vec<u8> {
             pinyin_enabled,
         } => {
             out.push(TAG_REQ_SEARCH);
-            put_str(&mut out, query);
+            put_str(out, query);
             out.push(*sort_col);
             out.push(u8::from(*sort_desc));
             out.extend_from_slice(&offset.to_le_bytes());
@@ -126,22 +146,21 @@ pub fn encode_request(req: &IpcRequest) -> Vec<u8> {
         IpcRequest::RescanAll => out.push(TAG_REQ_RESCAN),
         IpcRequest::AddFolder { path } => {
             out.push(TAG_REQ_ADD_FOLDER);
-            put_str(&mut out, path);
+            put_str(out, path);
         }
         IpcRequest::GetIndexVersion => out.push(TAG_REQ_GET_VERSION),
         IpcRequest::SetExclusions { fragments } => {
             out.push(TAG_REQ_SET_EXCLUSIONS);
             out.extend_from_slice(&(fragments.len() as u32).to_le_bytes());
             for f in fragments {
-                put_str(&mut out, f);
+                put_str(out, f);
             }
         }
         IpcRequest::LoadEfu { path } => {
             out.push(TAG_REQ_LOAD_EFU);
-            put_str(&mut out, path);
+            put_str(out, path);
         }
     }
-    out
 }
 
 pub fn decode_request(buf: &[u8]) -> Result<IpcRequest> {
@@ -163,7 +182,9 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest> {
         TAG_REQ_SET_EXCLUSIONS => {
             let count = r.u32()? as usize;
             if count > MAX_EXCLUSION_RULES {
-                return Err(IpcError::Protocol("SetExclusions exceeds maximum rule count"));
+                return Err(IpcError::Protocol(
+                    "SetExclusions exceeds maximum rule count",
+                ));
             }
             let mut fragments = Vec::with_capacity(count.min(256));
             for _ in 0..count {
@@ -176,8 +197,53 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest> {
     }
 }
 
+#[inline]
+fn derive_extension(name: &str, is_dir: bool) -> &str {
+    if is_dir {
+        return "";
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => &name[dot + 1..],
+        _ => "",
+    }
+}
+
+#[inline]
+fn full_path_matches_derived(parent: &str, name: &str, full_path: &str) -> bool {
+    if parent.is_empty() {
+        full_path == name
+    } else {
+        full_path.len() == parent.len() + 1 + name.len()
+            && full_path.starts_with(parent)
+            && full_path.as_bytes()[parent.len()] == b'\\'
+            && full_path.ends_with(name)
+    }
+}
+
 pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
+    let est = match resp {
+        IpcResponse::SearchResult { rows, .. } => 48 + rows.len().saturating_mul(64),
+        _ => 128,
+    };
+    let mut out = Vec::with_capacity(est);
+    encode_response_into(resp, &mut out);
+    out
+}
+
+pub fn encode_response_framed(resp: &IpcResponse) -> Vec<u8> {
+    let est = match resp {
+        IpcResponse::SearchResult { rows, .. } => 52 + rows.len().saturating_mul(64),
+        _ => 132,
+    };
+    let mut out = Vec::with_capacity(est);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    encode_response_into(resp, &mut out);
+    let len = (out.len() - 4) as u32;
+    out[0..4].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
+fn encode_response_into(resp: &IpcResponse, out: &mut Vec<u8>) {
     match resp {
         IpcResponse::Pong {
             version,
@@ -187,7 +253,7 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
             index_version,
         } => {
             out.push(TAG_RESP_PONG);
-            put_str(&mut out, version);
+            put_str(out, version);
             out.extend_from_slice(&service_pid.to_le_bytes());
             out.extend_from_slice(&total_entries.to_le_bytes());
             out.extend_from_slice(&volume_count.to_le_bytes());
@@ -201,9 +267,9 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
             out.extend_from_slice(&service_pid.to_le_bytes());
             out.extend_from_slice(&(volumes.len() as u32).to_le_bytes());
             for v in volumes {
-                put_str(&mut out, &v.mount_point);
-                put_str(&mut out, &v.volume_guid);
-                put_str(&mut out, &v.label);
+                put_str(out, &v.mount_point);
+                put_str(out, &v.volume_guid);
+                put_str(out, &v.label);
                 out.extend_from_slice(&v.live_entries.to_le_bytes());
                 out.extend_from_slice(&v.memory_bytes.to_le_bytes());
                 match v.last_usn {
@@ -221,26 +287,62 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
             index_version,
             rows,
         } => {
-            out.push(TAG_RESP_SEARCH);
+            out.push(TAG_RESP_SEARCH_V2);
             out.extend_from_slice(&total_matches.to_le_bytes());
             out.extend_from_slice(&elapsed_us.to_le_bytes());
             out.extend_from_slice(&index_version.to_le_bytes());
-            out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+
+            let mut parent_map: HashMap<&str, u32> = HashMap::new();
+            let mut parents: Vec<&str> = Vec::new();
+            let mut row_parent_ids: Vec<u32> = Vec::with_capacity(rows.len());
             for row in rows {
-                put_str(&mut out, &row.name);
-                put_str(&mut out, &row.parent_path);
-                put_str(&mut out, &row.full_path);
-                put_str(&mut out, &row.extension);
+                let p = row.parent_path.as_str();
+                let pid = if let Some(&id) = parent_map.get(p) {
+                    id
+                } else {
+                    let id = parents.len() as u32;
+                    parents.push(p);
+                    parent_map.insert(p, id);
+                    id
+                };
+                row_parent_ids.push(pid);
+            }
+
+            out.extend_from_slice(&(parents.len() as u32).to_le_bytes());
+            for p in &parents {
+                put_str(out, p);
+            }
+            out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            for (row, pid) in rows.iter().zip(row_parent_ids.iter().copied()) {
+                let mut flags = if row.is_dir { ROW_FLAG_IS_DIR } else { 0 };
+                let explicit_full =
+                    !full_path_matches_derived(&row.parent_path, &row.name, &row.full_path);
+                if explicit_full {
+                    flags |= ROW_FLAG_EXPLICIT_FULL_PATH;
+                }
+                let explicit_ext = row.extension != derive_extension(&row.name, row.is_dir);
+                if explicit_ext {
+                    flags |= ROW_FLAG_EXPLICIT_EXT;
+                }
+
+                out.extend_from_slice(&pid.to_le_bytes());
+                put_str(out, &row.name);
+                out.push(flags);
+                if explicit_full {
+                    put_str(out, &row.full_path);
+                }
+                if explicit_ext {
+                    put_str(out, &row.extension);
+                }
                 out.extend_from_slice(&row.size.to_le_bytes());
                 out.extend_from_slice(&row.mtime.to_le_bytes());
                 out.extend_from_slice(&row.ctime.to_le_bytes());
-                out.push(u8::from(row.is_dir));
                 out.extend_from_slice(&row.file_attributes.to_le_bytes());
             }
         }
         IpcResponse::Ack { message } => {
             out.push(TAG_RESP_ACK);
-            put_str(&mut out, message);
+            put_str(out, message);
         }
         IpcResponse::IndexVersion {
             version,
@@ -252,10 +354,9 @@ pub fn encode_response(resp: &IpcResponse) -> Vec<u8> {
         }
         IpcResponse::Error { message } => {
             out.push(TAG_RESP_ERROR);
-            put_str(&mut out, message);
+            put_str(out, message);
         }
     }
-    out
 }
 
 pub fn decode_response(buf: &[u8]) -> Result<IpcResponse> {
@@ -309,6 +410,61 @@ pub fn decode_response(buf: &[u8]) -> Result<IpcResponse> {
                     mtime: r.i64()?,
                     ctime: r.i64()?,
                     is_dir: r.u8()? != 0,
+                    file_attributes: r.u32()?,
+                });
+            }
+            Ok(IpcResponse::SearchResult {
+                total_matches,
+                elapsed_us,
+                index_version,
+                rows,
+            })
+        }
+        TAG_RESP_SEARCH_V2 => {
+            let total_matches = r.u64()?;
+            let elapsed_us = r.u64()?;
+            let index_version = r.u64()?;
+            let parent_count = r.u32()? as usize;
+            let mut parents = Vec::with_capacity(parent_count.min(8192));
+            for _ in 0..parent_count {
+                parents.push(r.str()?);
+            }
+            let count = r.u32()? as usize;
+            let mut rows = Vec::with_capacity(count.min(8192));
+            for _ in 0..count {
+                let parent_idx = r.u32()? as usize;
+                let parent_path = parents
+                    .get(parent_idx)
+                    .ok_or(IpcError::Protocol("parent_path table index out of bounds"))?
+                    .clone();
+                let name = r.str()?;
+                let flags = r.u8()?;
+                let is_dir = (flags & ROW_FLAG_IS_DIR) != 0;
+                let full_path = if (flags & ROW_FLAG_EXPLICIT_FULL_PATH) != 0 {
+                    r.str()?
+                } else if parent_path.is_empty() {
+                    name.clone()
+                } else {
+                    let mut fp = String::with_capacity(parent_path.len() + 1 + name.len());
+                    fp.push_str(&parent_path);
+                    fp.push('\\');
+                    fp.push_str(&name);
+                    fp
+                };
+                let extension = if (flags & ROW_FLAG_EXPLICIT_EXT) != 0 {
+                    r.str()?
+                } else {
+                    derive_extension(&name, is_dir).to_string()
+                };
+                rows.push(IpcRow {
+                    name,
+                    parent_path,
+                    full_path,
+                    extension,
+                    size: r.u64()?,
+                    mtime: r.i64()?,
+                    ctime: r.i64()?,
+                    is_dir,
                     file_attributes: r.u32()?,
                 });
             }
@@ -453,5 +609,91 @@ mod tests {
         };
         let decoded = decode_request(&encode_request(&ok_req)).unwrap();
         assert_eq!(decoded, ok_req);
+    }
+
+    #[test]
+    fn test_search_v2_parent_dedup_and_lossless_roundtrip() {
+        let mut rows = vec![IpcRow {
+            name: ".".into(),
+            parent_path: String::new(),
+            full_path: "C:".into(),
+            extension: String::new(),
+            size: 0,
+            mtime: 100,
+            ctime: 100,
+            is_dir: true,
+            file_attributes: 0x10,
+        }];
+        rows.push(IpcRow {
+            name: "C:".into(),
+            parent_path: String::new(),
+            full_path: "C:".into(),
+            extension: String::new(),
+            size: 0,
+            mtime: 100,
+            ctime: 100,
+            is_dir: true,
+            file_attributes: 0x10,
+        });
+        rows.push(IpcRow {
+            name: "special".into(),
+            parent_path: r"C:\Long\Shared\Directory\Path".into(),
+            full_path: r"C:\Long\Shared\Directory\Path\special".into(),
+            extension: "custom".into(),
+            size: 10,
+            mtime: 100,
+            ctime: 100,
+            is_dir: false,
+            file_attributes: 0x20,
+        });
+        for i in 0..64 {
+            let name = format!("file_{i:02}.txt");
+            rows.push(IpcRow {
+                full_path: format!(r"C:\Long\Shared\Directory\Path\{name}"),
+                parent_path: r"C:\Long\Shared\Directory\Path".into(),
+                name,
+                extension: "txt".into(),
+                size: 1024 + i as u64,
+                mtime: 1000,
+                ctime: 900,
+                is_dir: false,
+                file_attributes: 0x20,
+            });
+        }
+        let resp = IpcResponse::SearchResult {
+            total_matches: rows.len() as u64,
+            elapsed_us: 42,
+            index_version: 3,
+            rows: rows.clone(),
+        };
+        let v2_bytes = encode_response(&resp);
+        assert_eq!(v2_bytes[0], TAG_RESP_SEARCH_V2);
+        assert_eq!(decode_response(&v2_bytes).unwrap(), resp);
+
+        // Compare against legacy V1 wire size to confirm substantial deduplication savings.
+        let mut v1_bytes = Vec::new();
+        v1_bytes.push(TAG_RESP_SEARCH);
+        v1_bytes.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+        v1_bytes.extend_from_slice(&42u64.to_le_bytes());
+        v1_bytes.extend_from_slice(&3u64.to_le_bytes());
+        v1_bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for row in &rows {
+            put_str(&mut v1_bytes, &row.name);
+            put_str(&mut v1_bytes, &row.parent_path);
+            put_str(&mut v1_bytes, &row.full_path);
+            put_str(&mut v1_bytes, &row.extension);
+            v1_bytes.extend_from_slice(&row.size.to_le_bytes());
+            v1_bytes.extend_from_slice(&row.mtime.to_le_bytes());
+            v1_bytes.extend_from_slice(&row.ctime.to_le_bytes());
+            v1_bytes.push(u8::from(row.is_dir));
+            v1_bytes.extend_from_slice(&row.file_attributes.to_le_bytes());
+        }
+        assert_eq!(decode_response(&v1_bytes).unwrap(), resp);
+        assert!(
+            v2_bytes.len() * 2 < v1_bytes.len(),
+            "expected >50% shrink: v2={} vs v1={}",
+            v2_bytes.len(),
+            v1_bytes.len()
+        );
     }
 }

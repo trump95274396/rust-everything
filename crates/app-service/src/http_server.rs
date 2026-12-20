@@ -1,6 +1,7 @@
 use crate::security::{
-    BoundedLine, ConnectionLimiter, FileAccessError, format_content_disposition,
-    read_bounded_line, resolve_and_open_indexed_file, sanitize_single_line, verify_credentials,
+    BoundedLine, FileAccessError, WorkerPool, format_content_disposition, poll_listener_readable,
+    poll_stream_readable, read_bounded_line, resolve_and_open_indexed_file, sanitize_single_line,
+    verify_credentials,
 };
 use index_engine::{
     BuiltInFilter, MultiVolumeEngine, SearchOptions, SortColumn, SortOrder, format_attributes,
@@ -10,11 +11,15 @@ use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HTTP_CONNECTIONS: usize = 64;
 const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
+const MAX_KEEP_ALIVE_REQS: usize = 64;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const INDEX_ETAG: &str = concat!("\"revt-", env!("CARGO_PKG_VERSION"), "\"");
 
 #[derive(Debug, Clone)]
 pub struct HttpServerConfig {
@@ -87,14 +92,17 @@ a.dl:hover{text-decoration:underline}
   <tbody id="rows"></tbody>
 </table>
 <script>
-let sortCol='name', sortDesc=false, filterKey='all', seq=0;
+let sortCol='name', sortDesc=false, filterKey='all', seq=0, timer=null, ctrl=null;
 const qEl=document.getElementById('q'), pyEl=document.getElementById('py'), tbody=document.getElementById('rows'), st=document.getElementById('status');
 function fmtSize(n){if(n===0)return'';if(n>=1073741824)return(n/1073741824).toFixed(2)+' GB';if(n>=1048576)return(n/1048576).toFixed(2)+' MB';if(n>=1024)return(n/1024).toFixed(1)+' KB';return n+' B';}
 function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 async function run(){
+  if(ctrl)ctrl.abort();
+  ctrl=new AbortController();
   const id=++seq;
   const params=new URLSearchParams({q:qEl.value,filter:filterKey,sort:sortCol,desc:sortDesc?'1':'0',limit:'200',pinyin:pyEl.checked?'1':'0'});
-  const res=await fetch('/api/search?'+params);
+  let res;
+  try{res=await fetch('/api/search?'+params,{signal:ctrl.signal});}catch(e){if(e.name==='AbortError')return;throw e;}
   if(id!==seq)return;
   const data=await res.json();
   st.textContent=`${data.total.toLocaleString()} 个对象 (${(data.elapsed_us/1000).toFixed(2)} ms)`;
@@ -103,7 +111,8 @@ async function run(){
     return `<tr><td class="${r.is_dir?'dir':''}" title="${esc(r.name)}">${nameHtml}</td><td class="muted" title="${esc(r.parent_path)}">${esc(r.parent_path)}</td><td class="col-size muted">${fmtSize(r.size)}</td><td class="muted">${esc(r.mtime_str)}</td><td class="muted">${esc(r.ctime_str)}</td></tr>`;
   }).join('');
 }
-qEl.addEventListener('input',run);
+function scheduleRun(){clearTimeout(timer);timer=setTimeout(run,60);}
+qEl.addEventListener('input',scheduleRun);
 pyEl.addEventListener('change',run);
 document.querySelectorAll('#chips .chip').forEach(c=>c.addEventListener('click',()=>{
   document.querySelectorAll('#chips .chip').forEach(x=>x.classList.remove('active'));
@@ -129,6 +138,15 @@ pub fn spawn_http_server(
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&config.bind_addr)?;
     listener.set_nonblocking(true)?;
+    if config.basic_auth.is_none()
+        && let Ok(local) = listener.local_addr()
+        && !local.ip().is_loopback()
+    {
+        tracing::warn!(
+            addr = %local,
+            "HTTP server bound to non-loopback address without Basic Auth"
+        );
+    }
     tracing::info!(
         addr = %config.bind_addr,
         auth = config.basic_auth.is_some(),
@@ -138,94 +156,167 @@ pub fn spawn_http_server(
     );
 
     let cfg = Arc::new(config);
-    let limiter = ConnectionLimiter::new(MAX_HTTP_CONNECTIONS);
+    let pool = WorkerPool::new("http-worker", MAX_HTTP_CONNECTIONS);
     let handle = std::thread::Builder::new()
         .name("http-server".into())
         .spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let Some(permit) = limiter.try_acquire() else {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            let _ = write_response(
-                                &mut stream,
-                                "503 Service Unavailable",
-                                "text/plain",
-                                b"Too many concurrent connections",
-                                None,
-                            );
-                            continue;
-                        };
-                        let eng = engine.clone();
-                        let c = Arc::clone(&cfg);
-                        if std::thread::Builder::new()
-                            .name("http-worker".into())
-                            .spawn(move || {
-                                let _permit = permit;
-                                let _ = handle_connection(stream, &eng, &c);
-                            })
-                            .is_err()
-                        {
-                            tracing::warn!("failed to spawn HTTP worker thread");
+                if !poll_listener_readable(&listener, 100) {
+                    continue;
+                }
+                loop {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let eng = engine.clone();
+                            let c = Arc::clone(&cfg);
+                            let sf = Arc::clone(&stop_flag);
+                            if let Err(stream) = pool.try_execute_with(stream, move |stream| {
+                                let _ = handle_connection(stream, &eng, &c, &sf);
+                            }) {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                let _ = write_response_ext(
+                                    &stream,
+                                    "503 Service Unavailable",
+                                    "text/plain",
+                                    b"Too many concurrent connections",
+                                    None,
+                                    false,
+                                    false,
+                                    &[],
+                                );
+                                let _ = stream.shutdown(Shutdown::Write);
+                            }
                         }
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(e) => {
-                        if stop_flag.load(Ordering::Relaxed) {
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            tracing::warn!(error = %e, "transient HTTP accept error; continuing");
+                            std::thread::sleep(Duration::from_millis(50));
                             break;
                         }
-                        tracing::warn!(error = %e, "transient HTTP accept error; continuing");
-                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
+            pool.shutdown();
         })?;
 
     Ok(handle)
 }
 
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     engine: &MultiVolumeEngine,
     cfg: &HttpServerConfig,
+    stop_flag: &AtomicBool,
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let request_line_bytes = match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES)? {
-        BoundedLine::Eof => return Ok(()),
+    let mut reader = BufReader::new(&stream);
+    let mut reqs_served = 0usize;
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        if reqs_served > 0 && reader.buffer().is_empty() {
+            let idle_deadline = Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT;
+            let mut ready = false;
+            while !stop_flag.load(Ordering::Relaxed) {
+                if poll_stream_readable(&stream, 100) {
+                    ready = true;
+                    break;
+                }
+                if Instant::now() >= idle_deadline {
+                    break;
+                }
+            }
+            if !ready {
+                break;
+            }
+        }
+
+        let keep_alive = handle_single_request(&mut reader, &stream, engine, cfg)?;
+        reqs_served += 1;
+        if !keep_alive || reqs_served >= MAX_KEEP_ALIVE_REQS {
+            break;
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+    Ok(())
+}
+
+/// Processes a single HTTP/1.1 request on `stream`. Returns `true` if connection should stay alive.
+fn handle_single_request(
+    reader: &mut BufReader<&TcpStream>,
+    mut stream: &TcpStream,
+    engine: &MultiVolumeEngine,
+    cfg: &HttpServerConfig,
+) -> std::io::Result<bool> {
+    let header_deadline = Instant::now() + HEADER_TIMEOUT;
+    let set_remaining_read_timeout = |s: &TcpStream| -> std::io::Result<()> {
+        let now = Instant::now();
+        if now >= header_deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP header timeout",
+            ));
+        }
+        let rem = header_deadline
+            .duration_since(now)
+            .max(Duration::from_millis(1));
+        s.set_read_timeout(Some(rem))
+    };
+
+    set_remaining_read_timeout(stream)?;
+    let request_line_bytes = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES)? {
+        BoundedLine::Eof => return Ok(false),
         BoundedLine::TooLong => {
-            return write_response(
-                &mut stream,
+            write_response_ext(
+                stream,
                 "414 URI Too Long",
                 "text/plain",
                 b"Request line too long",
                 cfg.cors_origin.as_deref(),
-            );
+                false,
+                false,
+                &[],
+            )?;
+            return Ok(false);
         }
         BoundedLine::Line(bytes) => bytes,
     };
     let request_line = String::from_utf8_lossy(&request_line_bytes).into_owned();
 
-    // Drain remaining HTTP request headers with strict line-length and header-count bounds.
+    // Drain remaining HTTP request headers with strict line-length, count, and total deadline bounds.
     let mut auth_header: Option<String> = None;
+    let mut if_none_match: Option<String> = None;
+    let mut want_keep_alive = false;
+    let mut saw_close = false;
+    let mut has_body_framing = false;
     let mut header_count = 0usize;
     loop {
-        match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES)? {
-            BoundedLine::Eof => break,
+        set_remaining_read_timeout(stream)?;
+        match read_bounded_line(reader, MAX_HTTP_LINE_BYTES)? {
+            BoundedLine::Eof => return Ok(false),
             BoundedLine::TooLong => {
-                return write_response(
-                    &mut stream,
+                write_response_ext(
+                    stream,
                     "431 Request Header Fields Too Large",
                     "text/plain",
                     b"Header line too large",
                     cfg.cors_origin.as_deref(),
-                );
+                    false,
+                    false,
+                    &[],
+                )?;
+                return Ok(false);
             }
             BoundedLine::Line(hdr_bytes) => {
                 if hdr_bytes == b"\r\n" || hdr_bytes == b"\n" {
@@ -233,19 +324,40 @@ fn handle_connection(
                 }
                 header_count += 1;
                 if header_count > MAX_HTTP_HEADERS {
-                    return write_response(
-                        &mut stream,
+                    write_response_ext(
+                        stream,
                         "431 Request Header Fields Too Large",
                         "text/plain",
                         b"Too many request headers",
                         cfg.cors_origin.as_deref(),
-                    );
+                        false,
+                        false,
+                        &[],
+                    )?;
+                    return Ok(false);
                 }
                 if let Some(colon) = hdr_bytes.iter().position(|&b| b == b':') {
                     let key = String::from_utf8_lossy(&hdr_bytes[..colon]);
-                    if key.trim().eq_ignore_ascii_case("authorization") {
-                        let val = String::from_utf8_lossy(&hdr_bytes[colon + 1..]);
-                        auth_header = Some(val.trim().to_string());
+                    let val = String::from_utf8_lossy(&hdr_bytes[colon + 1..]);
+                    let k = key.trim();
+                    let v = val.trim();
+                    if k.eq_ignore_ascii_case("authorization") {
+                        auth_header = Some(v.to_string());
+                    } else if k.eq_ignore_ascii_case("if-none-match") {
+                        if_none_match = Some(v.to_string());
+                    } else if k.eq_ignore_ascii_case("content-length")
+                        || k.eq_ignore_ascii_case("transfer-encoding")
+                    {
+                        has_body_framing = true;
+                    } else if k.eq_ignore_ascii_case("connection") {
+                        for tok in v.split(',') {
+                            let t = tok.trim();
+                            if t.eq_ignore_ascii_case("keep-alive") {
+                                want_keep_alive = true;
+                            } else if t.eq_ignore_ascii_case("close") {
+                                saw_close = true;
+                            }
+                        }
                     }
                 }
             }
@@ -255,36 +367,65 @@ fn handle_connection(
     if let Some((expected_user, expected_pass)) = &cfg.basic_auth {
         let ok = check_basic_auth(auth_header.as_deref(), expected_user, expected_pass);
         if !ok {
-            let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"rust-everything\"\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized";
+            let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"rust-everything\"\r\nX-Content-Type-Options: nosniff\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized";
             stream.write_all(resp.as_bytes())?;
             stream.flush()?;
-            let _ = stream.shutdown(Shutdown::Write);
-            return Ok(());
+            return Ok(false);
         }
     }
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
-    if method != "GET" {
-        return write_response(
-            &mut stream,
+    let version_ok = parts.next().is_some_and(|v| v.starts_with("HTTP/")) && parts.next().is_none();
+    let keep_alive = want_keep_alive && !saw_close && !has_body_framing && version_ok;
+    let is_head = method == "HEAD";
+    if method != "GET" && !is_head {
+        write_response_ext(
+            stream,
             "405 Method Not Allowed",
             "text/plain",
             b"Method Not Allowed",
             cfg.cors_origin.as_deref(),
-        );
+            false,
+            false,
+            &[],
+        )?;
+        return Ok(false);
     }
 
     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
     match path {
-        "/" | "/index.html" => write_response(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            INDEX_HTML.as_bytes(),
-            cfg.cors_origin.as_deref(),
-        ),
+        "/" | "/index.html" => {
+            if let Some(ref inm) = if_none_match
+                && inm
+                    .split(',')
+                    .any(|t| t.trim() == INDEX_ETAG || t.trim() == "*")
+            {
+                write_response_ext(
+                    stream,
+                    "304 Not Modified",
+                    "text/html; charset=utf-8",
+                    b"",
+                    cfg.cors_origin.as_deref(),
+                    keep_alive,
+                    true,
+                    &[("ETag", INDEX_ETAG), ("Cache-Control", "no-cache")],
+                )?;
+                return Ok(keep_alive);
+            }
+            write_response_ext(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                INDEX_HTML.as_bytes(),
+                cfg.cors_origin.as_deref(),
+                keep_alive,
+                is_head,
+                &[("ETag", INDEX_ETAG), ("Cache-Control", "no-cache")],
+            )?;
+            Ok(keep_alive)
+        }
         "/api/search" => {
             let params = parse_query_params(query_str);
             let raw_q = params.get("q").map(|s| s.as_str()).unwrap_or("");
@@ -326,137 +467,184 @@ fn handle_connection(
             );
 
             let tz_offset = local_utc_offset_secs();
-            let mut json = String::with_capacity(res.rows.len() * 192 + 128);
-            json.push_str(&format!(
+            let mut json = Vec::with_capacity(res.rows.len() * 192 + 128);
+            let _ = write!(
+                json,
                 r#"{{"total":{},"elapsed_us":{},"index_version":{},"allow_download":{},"rows":["#,
                 res.total_matches, res.elapsed_us, res.index_version, cfg.allow_download
-            ));
+            );
             for (i, r) in res.rows.iter().enumerate() {
                 if i > 0 {
-                    json.push(',');
+                    json.push(b',');
                 }
                 let mtime_str = format_filetime(r.mtime, tz_offset);
                 let ctime_str = format_filetime(r.ctime, tz_offset);
                 let attrs = format_attributes(r.file_attributes);
-                json.push_str(&format!(
-                    r#"{{"name":"{}","parent_path":"{}","full_path":"{}","extension":"{}","size":{},"mtime":{},"mtime_str":"{}","ctime":{},"ctime_str":"{}","attributes":"{}","is_dir":{}}}"#,
-                    json_escape(&r.name),
-                    json_escape(&r.parent_path),
-                    json_escape(&r.full_path),
-                    json_escape(&r.extension),
-                    r.size,
-                    r.mtime,
-                    json_escape(&mtime_str),
-                    r.ctime,
-                    json_escape(&ctime_str),
-                    json_escape(&attrs),
-                    r.is_dir
-                ));
+                json.extend_from_slice(br#"{"name":""#);
+                write_json_escaped(&mut json, &r.name);
+                json.extend_from_slice(br#"","parent_path":""#);
+                write_json_escaped(&mut json, &r.parent_path);
+                json.extend_from_slice(br#"","full_path":""#);
+                write_json_escaped(&mut json, &r.full_path);
+                json.extend_from_slice(br#"","extension":""#);
+                write_json_escaped(&mut json, &r.extension);
+                let _ = write!(
+                    json,
+                    r#"","size":{},"mtime":{},"mtime_str":""#,
+                    r.size, r.mtime
+                );
+                write_json_escaped(&mut json, &mtime_str);
+                let _ = write!(json, r#"","ctime":{},"ctime_str":""#, r.ctime);
+                write_json_escaped(&mut json, &ctime_str);
+                json.extend_from_slice(br#"","attributes":""#);
+                write_json_escaped(&mut json, &attrs);
+                let _ = write!(json, r#"","is_dir":{}}}"#, r.is_dir);
             }
-            json.push_str("]}");
-            write_response(
-                &mut stream,
+            json.extend_from_slice(b"]}");
+            write_response_ext(
+                stream,
                 "200 OK",
                 "application/json; charset=utf-8",
-                json.as_bytes(),
+                &json,
                 cfg.cors_origin.as_deref(),
-            )
+                keep_alive,
+                is_head,
+                &[("Cache-Control", "no-store")],
+            )?;
+            Ok(keep_alive)
         }
         "/api/stats" => {
             let statuses = engine.statuses();
-            let mut json = format!(
+            let mut json = Vec::with_capacity(statuses.len() * 128 + 96);
+            let _ = write!(
+                json,
                 r#"{{"index_version":{},"allow_download":{},"volumes":["#,
                 engine.index_version(),
                 cfg.allow_download
             );
             for (i, v) in statuses.iter().enumerate() {
                 if i > 0 {
-                    json.push(',');
+                    json.push(b',');
                 }
-                json.push_str(&format!(
-                    r#"{{"mount_point":"{}","volume_guid":"{}","live_entries":{},"memory_bytes":{},"last_usn":{}}}"#,
-                    json_escape(&v.mount_point),
-                    json_escape(&v.volume_guid),
-                    v.live_entries,
-                    v.memory_bytes,
-                    v.last_usn
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| "null".into())
-                ));
+                json.extend_from_slice(br#"{"mount_point":""#);
+                write_json_escaped(&mut json, &v.mount_point);
+                json.extend_from_slice(br#"","volume_guid":""#);
+                write_json_escaped(&mut json, &v.volume_guid);
+                let _ = write!(
+                    json,
+                    r#"","live_entries":{},"memory_bytes":{},"last_usn":"#,
+                    v.live_entries, v.memory_bytes
+                );
+                match v.last_usn {
+                    Some(u) => {
+                        let _ = write!(json, "{u}");
+                    }
+                    None => json.extend_from_slice(b"null"),
+                }
+                json.push(b'}');
             }
-            json.push_str("]}");
-            write_response(
-                &mut stream,
+            json.extend_from_slice(b"]}");
+            write_response_ext(
+                stream,
                 "200 OK",
                 "application/json; charset=utf-8",
-                json.as_bytes(),
+                &json,
                 cfg.cors_origin.as_deref(),
-            )
+                keep_alive,
+                is_head,
+                &[("Cache-Control", "no-store")],
+            )?;
+            Ok(keep_alive)
         }
         "/download" => {
             if !cfg.allow_download {
-                return write_response(
-                    &mut stream,
+                write_response_ext(
+                    stream,
                     "403 Forbidden",
                     "text/plain",
                     b"File download is disabled (start service with --http-download)",
                     cfg.cors_origin.as_deref(),
-                );
+                    keep_alive,
+                    is_head,
+                    &[],
+                )?;
+                return Ok(keep_alive);
             }
             let params = parse_query_params(query_str);
             let Some(file_path) = params.get("path") else {
-                return write_response(
-                    &mut stream,
+                write_response_ext(
+                    stream,
                     "400 Bad Request",
                     "text/plain",
                     b"Missing path",
                     cfg.cors_origin.as_deref(),
-                );
+                    keep_alive,
+                    is_head,
+                    &[],
+                )?;
+                return Ok(keep_alive);
             };
             let (file, meta, canon_path) = match resolve_and_open_indexed_file(file_path, engine) {
-                    Ok(ok) => ok,
-                    Err(FileAccessError::InvalidPath(msg)) => {
-                        return write_response(
-                            &mut stream,
-                            "400 Bad Request",
-                            "text/plain",
-                            msg.as_bytes(),
-                            cfg.cors_origin.as_deref(),
-                        );
-                    }
-                    Err(FileAccessError::Forbidden(msg)) => {
-                        return write_response(
-                            &mut stream,
-                            "403 Forbidden",
-                            "text/plain",
-                            msg.as_bytes(),
-                            cfg.cors_origin.as_deref(),
-                        );
-                    }
-                    Err(FileAccessError::NotFound) => {
-                        return write_response(
-                            &mut stream,
-                            "404 Not Found",
-                            "text/plain",
-                            b"File not found",
-                            cfg.cors_origin.as_deref(),
-                        );
-                    }
-                    Err(FileAccessError::NotAFile) => {
-                        return write_response(
-                            &mut stream,
-                            "400 Bad Request",
-                            "text/plain",
-                            b"Not a file",
-                            cfg.cors_origin.as_deref(),
-                        );
-                    }
-                };
+                Ok(ok) => ok,
+                Err(FileAccessError::InvalidPath(msg)) => {
+                    write_response_ext(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        msg.as_bytes(),
+                        cfg.cors_origin.as_deref(),
+                        keep_alive,
+                        is_head,
+                        &[],
+                    )?;
+                    return Ok(keep_alive);
+                }
+                Err(FileAccessError::Forbidden(msg)) => {
+                    write_response_ext(
+                        stream,
+                        "403 Forbidden",
+                        "text/plain",
+                        msg.as_bytes(),
+                        cfg.cors_origin.as_deref(),
+                        keep_alive,
+                        is_head,
+                        &[],
+                    )?;
+                    return Ok(keep_alive);
+                }
+                Err(FileAccessError::NotFound) => {
+                    write_response_ext(
+                        stream,
+                        "404 Not Found",
+                        "text/plain",
+                        b"File not found",
+                        cfg.cors_origin.as_deref(),
+                        keep_alive,
+                        is_head,
+                        &[],
+                    )?;
+                    return Ok(keep_alive);
+                }
+                Err(FileAccessError::NotAFile) => {
+                    write_response_ext(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"Not a file",
+                        cfg.cors_origin.as_deref(),
+                        keep_alive,
+                        is_head,
+                        &[],
+                    )?;
+                    return Ok(keep_alive);
+                }
+            };
 
             let len = meta.len();
             let disposition = format_content_disposition(&canon_path);
+            let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
             let mut header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nContent-Disposition: {disposition}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nContent-Disposition: {disposition}\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn_hdr}\r\n"
             );
             if let Some(origin) = cfg.cors_origin.as_deref() {
                 let clean = sanitize_single_line(origin);
@@ -466,27 +654,38 @@ fn handle_connection(
 
             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             stream.write_all(header.as_bytes())?;
-
-            let mut limited = file.take(len);
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = limited.read(&mut buf)?;
-                if n == 0 {
-                    break;
+            let mut sent: u64 = 0;
+            if !is_head {
+                let mut limited = file.take(len);
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = limited.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    stream.write_all(&buf[..n])?;
+                    sent += n as u64;
                 }
-                stream.write_all(&buf[..n])?;
             }
             stream.flush()?;
-            let _ = stream.shutdown(Shutdown::Write);
-            Ok(())
+            if !is_head && sent != len {
+                return Ok(false);
+            }
+            Ok(keep_alive)
         }
-        _ => write_response(
-            &mut stream,
-            "404 Not Found",
-            "text/plain",
-            b"Not Found",
-            cfg.cors_origin.as_deref(),
-        ),
+        _ => {
+            write_response_ext(
+                stream,
+                "404 Not Found",
+                "text/plain",
+                b"Not Found",
+                cfg.cors_origin.as_deref(),
+                keep_alive,
+                is_head,
+                &[],
+            )?;
+            Ok(keep_alive)
+        }
     }
 }
 
@@ -523,26 +722,38 @@ fn check_basic_auth(auth_header: Option<&str>, expected_user: &str, expected_pas
     verify_credentials(u, p, expected_user, expected_pass)
 }
 
-fn write_response(
-    stream: &mut TcpStream,
+#[allow(clippy::too_many_arguments)]
+fn write_response_ext(
+    mut stream: &TcpStream,
     status: &str,
     content_type: &str,
     body: &[u8],
     cors_origin: Option<&str>,
+    keep_alive: bool,
+    omit_body: bool,
+    extra_headers: &[(&str, &str)],
 ) -> std::io::Result<()> {
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: {conn_hdr}\r\n",
         body.len()
     );
+    for (k, v) in extra_headers {
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
     if let Some(origin) = cors_origin {
         let clean = sanitize_single_line(origin);
         header.push_str(&format!("Access-Control-Allow-Origin: {clean}\r\n"));
     }
     header.push_str("\r\n");
     stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
+    if !omit_body && !body.is_empty() {
+        stream.write_all(body)?;
+    }
     stream.flush()?;
-    let _ = stream.shutdown(Shutdown::Write);
     Ok(())
 }
 
@@ -667,20 +878,42 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str(r#"\""#),
-            '\\' => out.push_str(r"\\"),
-            '\n' => out.push_str(r"\n"),
-            '\r' => out.push_str(r"\r"),
-            '\t' => out.push_str(r"\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!(r"\u{:04x}", c as u32)),
-            c => out.push(c),
+fn write_json_escaped(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => br#"\""#,
+            b'\\' => br"\\",
+            b'\n' => br"\n",
+            b'\r' => br"\r",
+            b'\t' => br"\t",
+            0..=0x1F => {
+                if i > start {
+                    out.extend_from_slice(&bytes[start..i]);
+                }
+                let _ = write!(out, r"\u{:04x}", b);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
         }
+        out.extend_from_slice(esc);
+        start = i + 1;
     }
-    out
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+#[cfg(test)]
+pub fn json_escape(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len() + 8);
+    write_json_escaped(&mut out, s);
+    String::from_utf8(out).unwrap()
 }
 
 #[cfg(test)]
@@ -713,7 +946,11 @@ mod tests {
         // Case-insensitive Basic scheme (RFC 7617).
         assert!(check_basic_auth(Some("basic dXNlcjpwYXNz"), "user", "pass"));
         assert!(check_basic_auth(Some("BASIC dXNlcjpwYXNz"), "user", "pass"));
-        assert!(!check_basic_auth(Some("Bearer dXNlcjpwYXNz"), "user", "pass"));
+        assert!(!check_basic_auth(
+            Some("Bearer dXNlcjpwYXNz"),
+            "user",
+            "pass"
+        ));
     }
 
     #[test]
@@ -832,9 +1069,15 @@ mod tests {
             b"GET /api/search?q=alpha+%7C+beta&filter=doc HTTP/1.1\r\nHost: localhost\r\nX-Binary: \xff\xfe\r\nAuthorization: basic dXNlcjpwYXNz\r\n\r\n",
         );
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
-        assert!(!resp.contains("Access-Control-Allow-Origin"), "CORS must be omitted by default");
+        assert!(
+            !resp.contains("Access-Control-Allow-Origin"),
+            "CORS must be omitted by default"
+        );
         assert!(resp.contains("alpha.md"));
-        assert!(!resp.contains("beta.exe"), "OR query bypassed filter=doc: {resp}");
+        assert!(
+            !resp.contains("beta.exe"),
+            "OR query bypassed filter=doc: {resp}"
+        );
 
         // 3. Download real indexed non-excluded file -> 200 + RFC 5987 Content-Disposition
         let enc_ok = ok_file
@@ -862,17 +1105,24 @@ mod tests {
             )
             .as_bytes(),
         );
-        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "excluded file must be 403: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "excluded file must be 403: {resp}"
+        );
 
         // 5a. Path traversal with `..` is rejected pre-FS as 400 Bad Request (no existence oracle).
-        let traversal = format!(r"{}\..\outside\escape.txt", allowed_dir.display()).replace('\\', "%5C");
+        let traversal =
+            format!(r"{}\..\outside\escape.txt", allowed_dir.display()).replace('\\', "%5C");
         let resp = send_raw(
             format!(
                 "GET /download?path={traversal} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
             )
             .as_bytes(),
         );
-        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "traversal must be 400 pre-FS: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "traversal must be 400 pre-FS: {resp}"
+        );
 
         // 5b. Direct absolute path outside indexed folder (no `..`) -> 403 Forbidden.
         let enc_outside = outside_file.to_string_lossy().replace('\\', "%5C");
@@ -882,7 +1132,10 @@ mod tests {
             )
             .as_bytes(),
         );
-        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "outside file must be 403: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "outside file must be 403: {resp}"
+        );
 
         // 6. UNC & device & relative paths -> 400 Bad Request (rejected before any FS/SMB access)
         for bad in [
@@ -896,7 +1149,10 @@ mod tests {
                 )
                 .as_bytes(),
             );
-            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "bad path {bad} -> {resp}");
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "bad path {bad} -> {resp}"
+            );
         }
 
         // 7. >64 headers must return 431 (never silently drop Authorization).
@@ -906,12 +1162,109 @@ mod tests {
         }
         many.push_str("Authorization: Basic dXNlcjpwYXNz\r\n\r\n");
         let resp = send_raw(many.as_bytes());
-        assert!(resp.starts_with("HTTP/1.1 431 "), "expected 431, got: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 431 "),
+            "expected 431, got: {resp}"
+        );
 
         // 8. Oversized request line must return 414 without OOM.
-        let huge_req = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_HTTP_LINE_BYTES + 256));
+        let huge_req = format!(
+            "GET /{} HTTP/1.1\r\n\r\n",
+            "a".repeat(MAX_HTTP_LINE_BYTES + 256)
+        );
         let resp = send_raw(huge_req.as_bytes());
-        assert!(resp.starts_with("HTTP/1.1 414 "), "expected 414, got: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 414 "),
+            "expected 414, got: {resp}"
+        );
+
+        // 9. Keep-Alive reuse + ETag 304 + HEAD /api/stats.
+        let mut ka_conn = TcpStream::connect(addr).unwrap();
+        ka_conn
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        ka_conn
+            .write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\nIf-None-Match: {INDEX_ETAG}\r\nConnection: keep-alive\r\n\r\n\
+                     HEAD /api/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut ka_resp = Vec::new();
+        let _ = ka_conn.read_to_end(&mut ka_resp);
+        let ka_text = String::from_utf8_lossy(&ka_resp);
+        assert!(
+            ka_text.starts_with("HTTP/1.1 304 Not Modified"),
+            "expected 304: {ka_text}"
+        );
+        assert!(
+            ka_text.contains("HTTP/1.1 200 OK"),
+            "expected second pipelined/keep-alive HEAD response: {ka_text}"
+        );
+        assert!(
+            ka_text.contains("X-Content-Type-Options: nosniff"),
+            "missing nosniff: {ka_text}"
+        );
+        assert!(
+            ka_text.ends_with("\r\n\r\n"),
+            "HEAD must omit body: {ka_text}"
+        );
+
+        // 10. Body-framing headers (Content-Length / Transfer-Encoding), 405, and mid-header EOF
+        // must force `Connection: close` and never desync into a pipelined second request.
+        let smuggled = "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let cl_req = format!(
+            "GET /api/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{smuggled}",
+            smuggled.len()
+        );
+        let cl_resp = send_raw(cl_req.as_bytes());
+        assert!(
+            cl_resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected cl_resp: {cl_resp}"
+        );
+        assert!(
+            cl_resp.contains("Connection: close"),
+            "Content-Length request must force Connection: close: {cl_resp}"
+        );
+        assert_eq!(
+            cl_resp.matches("HTTP/1.1 ").count(),
+            1,
+            "smuggled second request must not be executed: {cl_resp}"
+        );
+
+        let post_resp = send_raw(
+            b"POST /api/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNz\r\nConnection: keep-alive\r\n\r\nGET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            post_resp.starts_with("HTTP/1.1 405 "),
+            "expected 405: {post_resp}"
+        );
+        assert!(
+            post_resp.contains("Connection: close"),
+            "405 response must force Connection: close: {post_resp}"
+        );
+        assert_eq!(
+            post_resp.matches("HTTP/1.1 ").count(),
+            1,
+            "405 must close without serving pipelined request: {post_resp}"
+        );
+
+        let mut eof_conn = TcpStream::connect(addr).unwrap();
+        eof_conn
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        eof_conn
+            .write_all(b"GET /api/stats HTTP/1.1\r\nHost: localhost\r\n")
+            .unwrap();
+        eof_conn.shutdown(Shutdown::Write).unwrap();
+        let mut eof_resp = Vec::new();
+        let _ = eof_conn.read_to_end(&mut eof_resp);
+        assert!(
+            eof_resp.is_empty(),
+            "EOF mid-headers must not return a response: {eof_resp:?}"
+        );
 
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();

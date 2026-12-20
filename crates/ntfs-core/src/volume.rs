@@ -143,9 +143,7 @@ pub(crate) fn validate_run_disk_range(
         .checked_add(run_bytes)
         .ok_or(NtfsError::InvalidDataRuns("run disk end offset overflow"))?;
     if disk_end > i64::MAX as u64 {
-        return Err(NtfsError::InvalidDataRuns(
-            "disk offset exceeds i64::MAX",
-        ));
+        return Err(NtfsError::InvalidDataRuns("disk offset exceeds i64::MAX"));
     }
     Ok((disk_base, run_bytes))
 }
@@ -154,14 +152,21 @@ pub(crate) fn validate_run_disk_range(
 /// chunk sizes, straddling runs (`cluster_size < record_size`), sparse runs, and short-read EOFs.
 pub(crate) struct MftStreamParser {
     record_size: usize,
+    parse_options: ParseRecordOptions,
     carry: Vec<u8>,
     carry_start_byte: u64,
 }
 
 impl MftStreamParser {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(record_size: usize) -> Self {
+        Self::new_with_options(record_size, ParseRecordOptions::default())
+    }
+
+    pub(crate) fn new_with_options(record_size: usize, parse_options: ParseRecordOptions) -> Self {
         Self {
             record_size,
+            parse_options,
             carry: Vec::new(),
             carry_start_byte: 0,
         }
@@ -197,11 +202,7 @@ impl MftStreamParser {
             if self.carry.len() == rec_sz {
                 let rec_idx = self.carry_start_byte / rec_sz_u64;
                 stats.total_records_visited += 1;
-                match parse_mft_record_in_place(
-                    &mut self.carry,
-                    rec_idx,
-                    ParseRecordOptions::default(),
-                ) {
+                match parse_mft_record_in_place(&mut self.carry, rec_idx, self.parse_options) {
                     Ok(Some(rec)) => {
                         stats.in_use_records += 1;
                         parsed_records.push(rec);
@@ -236,11 +237,7 @@ impl MftStreamParser {
                     || (Vec::new(), 0u64),
                     |(mut acc, mut errs), (i, rec_buf)| {
                         let rec_idx = first_rec_idx + i as u64;
-                        match parse_mft_record_in_place(
-                            rec_buf,
-                            rec_idx,
-                            ParseRecordOptions::default(),
-                        ) {
+                        match parse_mft_record_in_place(rec_buf, rec_idx, self.parse_options) {
                             Ok(Some(rec)) => acc.push(rec),
                             Ok(None) => {}
                             Err(_) => errs += 1,
@@ -283,12 +280,14 @@ mod win_impl {
         WAIT_OBJECT_0,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetLogicalDriveStringsW,
         GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, OPEN_EXISTING, ReadFile,
-        SetFilePointerEx, FILE_BEGIN,
+        SetFilePointerEx,
     };
-    use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::IO::{
+        CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+    };
     use windows::Win32::System::Ioctl::{
         FSCTL_ENUM_USN_DATA, FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA,
         FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
@@ -296,7 +295,7 @@ mod win_impl {
         READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
+        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     };
     use windows::core::PCWSTR;
 
@@ -359,6 +358,18 @@ mod win_impl {
 
         fn event_handle(&self) -> HANDLE {
             self.event.raw()
+        }
+
+        /// Blocks until `cancel()` is signaled or `timeout` elapses (0% idle CPU).
+        /// Returns `true` if cancelled.
+        pub fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+            if self.is_cancelled() {
+                return true;
+            }
+            let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+            // SAFETY: Event handle is owned by `Arc<OwnedHandle>` for the lifetime of `self`.
+            let wait = unsafe { WaitForSingleObject(self.event.raw(), ms) };
+            wait == WAIT_OBJECT_0 || self.is_cancelled()
         }
 
         /// Returns the raw Win32 manual-reset event handle signaled when `cancel()` is called.
@@ -500,7 +511,8 @@ mod win_impl {
         /// Opens a synchronous handle to an NTFS volume (requires Administrator or SYSTEM privilege).
         pub fn open(drive: &str) -> Result<Self> {
             let identity = inspect_volume(drive)?;
-            let handle = Self::open_raw_handle(&identity.device_path, false, &identity.mount_point)?;
+            let handle =
+                Self::open_raw_handle(&identity.device_path, false, &identity.mount_point)?;
             Ok(Self { identity, handle })
         }
 
@@ -674,18 +686,20 @@ mod win_impl {
                 ParseRecordOptions {
                     capture_data_runs: false,
                     capture_attr_list: true,
+                    skip_dos_names_when_win32_present: !assemble_options.include_dos_short_names,
                 },
-            )? else {
+            )?
+            else {
                 return Ok(Vec::new());
             };
 
-            let mut attr_entries = base.attr_list.clone();
-            if !base.attr_list_runs.is_empty() && base.attr_list_size > 0 {
+            let mut attr_entries = base.attr_list().to_vec();
+            if !base.attr_list_runs().is_empty() && base.attr_list_size() > 0 {
                 let vol = self.volume_data()?;
                 let raw_list = self.read_non_resident_runs(
                     &vol,
-                    &base.attr_list_runs,
-                    base.attr_list_size,
+                    base.attr_list_runs(),
+                    base.attr_list_size(),
                     MAX_ATTR_LIST_BYTES,
                 )?;
                 attr_entries.extend(parse_attribute_list(&raw_list));
@@ -701,9 +715,16 @@ mod win_impl {
 
             let mut all = vec![base];
             for ext_idx in ext_indices {
-                if let Ok(Some(ext)) =
-                    self.read_file_record(ext_idx, record_size, ParseRecordOptions::default())
-                {
+                if let Ok(Some(ext)) = self.read_file_record(
+                    ext_idx,
+                    record_size,
+                    ParseRecordOptions {
+                        capture_data_runs: false,
+                        capture_attr_list: false,
+                        skip_dos_names_when_win32_present: !assemble_options
+                            .include_dos_short_names,
+                    },
+                ) {
                     all.push(ext);
                 }
             }
@@ -777,8 +798,12 @@ mod win_impl {
                     continue;
                 };
 
-                let (disk_base, _) =
-                    validate_run_disk_range(lcn, run.cluster_count, cluster_size, vol.total_clusters)?;
+                let (disk_base, _) = validate_run_disk_range(
+                    lcn,
+                    run.cluster_count,
+                    cluster_size,
+                    vol.total_clusters,
+                )?;
                 let mut run_off = 0usize;
                 while run_off < take {
                     let want = (take - run_off).min(MFT_READ_CHUNK_BYTES);
@@ -824,12 +849,13 @@ mod win_impl {
                 ParseRecordOptions {
                     capture_data_runs: true,
                     capture_attr_list: true,
+                    skip_dos_names_when_win32_present: false,
                 },
             )?
             .ok_or(NtfsError::InvalidMftRecord("MFT Record 0 is not in-use"))?;
 
             let mut run_segments: Vec<(u64, Vec<DataRun>)> = Vec::new();
-            for (vcn, runs) in &rec0.unnamed_data_extents {
+            for (vcn, runs) in rec0.unnamed_data_extents() {
                 if !runs.is_empty() {
                     run_segments.push((*vcn, runs.clone()));
                 }
@@ -837,12 +863,12 @@ mod win_impl {
 
             // If `$MFT` is severely fragmented, its `$DATA` extents may spill into extension records listed in `$ATTRIBUTE_LIST`
             // (which may itself be resident or non-resident).
-            let mut attr_entries = rec0.attr_list.clone();
-            if !rec0.attr_list_runs.is_empty() && rec0.attr_list_size > 0 {
+            let mut attr_entries = rec0.attr_list().to_vec();
+            if !rec0.attr_list_runs().is_empty() && rec0.attr_list_size() > 0 {
                 let raw_list = self.read_non_resident_runs(
                     vol,
-                    &rec0.attr_list_runs,
-                    rec0.attr_list_size,
+                    rec0.attr_list_runs(),
+                    rec0.attr_list_size(),
                     MAX_ATTR_LIST_BYTES,
                 )?;
                 attr_entries.extend(parse_attribute_list(&raw_list));
@@ -867,9 +893,11 @@ mod win_impl {
                     ParseRecordOptions {
                         capture_data_runs: true,
                         capture_attr_list: false,
+                        skip_dos_names_when_win32_present: false,
                     },
-                )? {
-                    for (vcn, runs) in ext.unnamed_data_extents {
+                )? && let Some(extra) = ext.extra
+                {
+                    for (vcn, runs) in extra.unnamed_data_extents {
                         if !runs.is_empty() {
                             run_segments.push((vcn, runs));
                         }
@@ -878,10 +906,7 @@ mod win_impl {
             }
 
             run_segments.sort_by_key(|(vcn, _)| *vcn);
-            let runs: Vec<DataRun> = run_segments
-                .into_iter()
-                .flat_map(|(_, seg)| seg)
-                .collect();
+            let runs: Vec<DataRun> = run_segments.into_iter().flat_map(|(_, seg)| seg).collect();
 
             if runs.is_empty() {
                 // Fallback if Record 0 had an unusual layout: assume single contiguous run from MftStartLcn.
@@ -914,8 +939,12 @@ mod win_impl {
             let chunk_aligned = ((MFT_READ_CHUNK_BYTES / record_size).max(1) * record_size)
                 .div_ceil(sector_size)
                 * sector_size;
-            let mut io_buf = vec![0u8; chunk_aligned];
-            let mut stream = MftStreamParser::new(record_size);
+            let parse_options = ParseRecordOptions {
+                capture_data_runs: false,
+                capture_attr_list: false,
+                skip_dos_names_when_win32_present: !assemble_options.include_dos_short_names,
+            };
+            let mut stream = MftStreamParser::new_with_options(record_size, parse_options);
 
             let mut stats = MftScanStats {
                 mft_extents: runs.len(),
@@ -923,73 +952,172 @@ mod win_impl {
             };
 
             let estimated_records = (vol.mft_valid_data_length / (record_size as u64)) as usize;
-            let mut parsed_records: Vec<ParsedMftRecord> = Vec::with_capacity(estimated_records / 2);
+            let mut parsed_records: Vec<ParsedMftRecord> =
+                Vec::with_capacity(estimated_records / 2);
 
-            let mut mft_byte_pos: u64 = 0;
-            let valid_len = vol.mft_valid_data_length;
-
-            for run in &runs {
-                if mft_byte_pos >= valid_len {
-                    break;
-                }
-                let run_bytes_total = run
-                    .cluster_count
-                    .checked_mul(cluster_size)
-                    .ok_or(NtfsError::InvalidDataRuns("run byte size overflow"))?;
-                let run_bytes_to_process = run_bytes_total.min(valid_len - mft_byte_pos);
-
-                let Some(lcn) = run.lcn else {
-                    // Sparse run inside `$MFT`: skip without disk I/O and drop any partial carry.
-                    stream.reset_carry();
-                    mft_byte_pos += run_bytes_to_process;
-                    continue;
-                };
-
-                let (disk_base, _) = validate_run_disk_range(
-                    lcn,
-                    run.cluster_count,
-                    cluster_size,
-                    vol.total_clusters,
-                )?;
-
-                let mut run_offset: u64 = 0;
-                while run_offset < run_bytes_to_process {
-                    let remaining = (run_bytes_to_process - run_offset) as usize;
-                    let raw_to_read = remaining.min(io_buf.len());
-                    // Raw volume reads must be a multiple of sector_size.
-                    let aligned_to_read = raw_to_read.div_ceil(sector_size) * sector_size;
-                    let aligned_to_read = aligned_to_read.min(io_buf.len());
-
-                    let disk_offset = disk_base
-                        .checked_add(run_offset)
-                        .ok_or(NtfsError::InvalidDataRuns("disk offset overflow"))?;
-                    let got = self.read_exact_at(disk_offset, &mut io_buf[..aligned_to_read])?;
-                    if got == 0 {
-                        stream.reset_carry();
-                        break;
-                    }
-                    let valid_in_buf = got.min(raw_to_read);
-                    stats.mft_bytes_read += valid_in_buf as u64;
-
-                    let base_byte_offset = mft_byte_pos + run_offset;
-                    stream.feed_chunk(
-                        base_byte_offset,
-                        &mut io_buf[..valid_in_buf],
-                        &mut parsed_records,
-                        &mut stats,
-                    );
-
-                    run_offset += valid_in_buf as u64;
-                    if got < aligned_to_read {
-                        // Underlying volume reached short-read EOF; avoid issuing an unaligned
-                        // subsequent raw volume read or leaking partial carry across runs.
-                        stream.reset_carry();
-                        break;
-                    }
-                }
-
-                mft_byte_pos += run_bytes_to_process;
+            // Double-buffered I/O + parallel CPU parse pipeline: producer thread reads the next
+            // 4 MiB aligned chunk while the main thread runs Rayon USA fixup + parsing on the previous chunk.
+            enum MftChunkMsg {
+                Data {
+                    base_byte_offset: u64,
+                    buf: Vec<u8>,
+                    valid_len: usize,
+                },
+                ResetCarry,
+                Err(NtfsError),
             }
+
+            let valid_len = vol.mft_valid_data_length;
+            let total_clusters = vol.total_clusters;
+            let this = self;
+            let runs_ref = &runs;
+            let (data_tx, data_rx) = std::sync::mpsc::sync_channel::<MftChunkMsg>(1);
+            let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+            let _ = free_tx.send(vec![0u8; chunk_aligned]);
+            let _ = free_tx.send(vec![0u8; chunk_aligned]);
+
+            let io_res: Result<()> = std::thread::scope(|scope| {
+                let producer = scope.spawn(move || {
+                    let mut mft_byte_pos: u64 = 0;
+                    let mut spare_buf: Option<Vec<u8>> = None;
+                    for run in runs_ref {
+                        if mft_byte_pos >= valid_len {
+                            break;
+                        }
+                        let run_bytes_total = match run.cluster_count.checked_mul(cluster_size) {
+                            Some(v) => v,
+                            None => {
+                                let _ = data_tx.send(MftChunkMsg::Err(NtfsError::InvalidDataRuns(
+                                    "run byte size overflow",
+                                )));
+                                return;
+                            }
+                        };
+                        let run_bytes_to_process = run_bytes_total.min(valid_len - mft_byte_pos);
+
+                        let Some(lcn) = run.lcn else {
+                            if data_tx.send(MftChunkMsg::ResetCarry).is_err() {
+                                return;
+                            }
+                            mft_byte_pos += run_bytes_to_process;
+                            continue;
+                        };
+
+                        let (disk_base, _) = match validate_run_disk_range(
+                            lcn,
+                            run.cluster_count,
+                            cluster_size,
+                            total_clusters,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = data_tx.send(MftChunkMsg::Err(e));
+                                return;
+                            }
+                        };
+
+                        let mut run_offset: u64 = 0;
+                        while run_offset < run_bytes_to_process {
+                            let mut io_buf = if let Some(buf) = spare_buf.take() {
+                                buf
+                            } else {
+                                let Ok(buf) = free_rx.recv() else {
+                                    return;
+                                };
+                                buf
+                            };
+                            let remaining = (run_bytes_to_process - run_offset) as usize;
+                            let raw_to_read = remaining.min(io_buf.len());
+                            // Raw volume reads must be a multiple of sector_size.
+                            let aligned_to_read =
+                                (raw_to_read.div_ceil(sector_size) * sector_size).min(io_buf.len());
+
+                            let disk_offset = match disk_base.checked_add(run_offset) {
+                                Some(v) => v,
+                                None => {
+                                    let _ = data_tx.send(MftChunkMsg::Err(
+                                        NtfsError::InvalidDataRuns("disk offset overflow"),
+                                    ));
+                                    return;
+                                }
+                            };
+                            let got = match this
+                                .read_exact_at(disk_offset, &mut io_buf[..aligned_to_read])
+                            {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    let _ = data_tx.send(MftChunkMsg::Err(e));
+                                    return;
+                                }
+                            };
+                            if got == 0 {
+                                spare_buf = Some(io_buf);
+                                if data_tx.send(MftChunkMsg::ResetCarry).is_err() {
+                                    return;
+                                }
+                                break;
+                            }
+                            let valid_in_buf = got.min(raw_to_read);
+                            let base_byte_offset = mft_byte_pos + run_offset;
+                            if data_tx
+                                .send(MftChunkMsg::Data {
+                                    base_byte_offset,
+                                    buf: io_buf,
+                                    valid_len: valid_in_buf,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+
+                            run_offset += valid_in_buf as u64;
+                            if got < aligned_to_read {
+                                // Underlying volume reached short-read EOF; avoid issuing an unaligned
+                                // subsequent raw volume read or leaking partial carry across runs.
+                                if data_tx.send(MftChunkMsg::ResetCarry).is_err() {
+                                    return;
+                                }
+                                break;
+                            }
+                        }
+
+                        mft_byte_pos += run_bytes_to_process;
+                    }
+                });
+
+                let mut parse_err: Option<NtfsError> = None;
+                for msg in data_rx {
+                    match msg {
+                        MftChunkMsg::Data {
+                            base_byte_offset,
+                            mut buf,
+                            valid_len: valid_in_buf,
+                        } => {
+                            stats.mft_bytes_read += valid_in_buf as u64;
+                            stream.feed_chunk(
+                                base_byte_offset,
+                                &mut buf[..valid_in_buf],
+                                &mut parsed_records,
+                                &mut stats,
+                            );
+                            let _ = free_tx.send(buf);
+                        }
+                        MftChunkMsg::ResetCarry => stream.reset_carry(),
+                        MftChunkMsg::Err(e) => {
+                            parse_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                drop(free_tx);
+                let _ = producer.join();
+                if let Some(e) = parse_err {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
+            });
+            io_res?;
 
             let entries = assemble_mft_entries(parsed_records, assemble_options);
             stats.emitted_entries = entries.len();
@@ -1143,8 +1271,11 @@ mod win_impl {
         where
             F: FnMut(i64, Vec<UsnRecord>),
         {
-            let overlapped_handle =
-                Self::open_raw_handle(&self.identity.device_path, true, &self.identity.mount_point)?;
+            let overlapped_handle = Self::open_raw_handle(
+                &self.identity.device_path,
+                true,
+                &self.identity.mount_point,
+            )?;
             // SAFETY: Creates manual-reset event used for overlapped I/O completion.
             let io_event_raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
                 .map_err(|e| map_win_err("CreateEventW", e, &self.identity.mount_point))?;
@@ -1280,6 +1411,9 @@ mod stub_impl {
         }
         pub fn cancel(&self) {}
         pub fn is_cancelled(&self) -> bool {
+            true
+        }
+        pub fn wait_timeout(&self, _timeout: std::time::Duration) -> bool {
             true
         }
     }

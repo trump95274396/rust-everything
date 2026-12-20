@@ -13,7 +13,9 @@ pub use mft::{
     ParseRecordOptions, ParsedMftRecord, assemble_mft_entries, assemble_single_file_entries,
     parse_data_runs, parse_mft_record_in_place,
 };
-pub use usn::{UsnChange, UsnNormalizer, UsnRecord, normalize_usn_records, parse_usn_buffer, reason};
+pub use usn::{
+    UsnChange, UsnNormalizer, UsnRecord, normalize_usn_records, parse_usn_buffer, reason,
+};
 pub use volume::{
     MftScanResult, MftScanStats, NtfsVolumeData, UsnCancelHandle, UsnJournalInfo, VolumeIdentity,
     enumerate_ntfs_volumes, normalize_drive_letter,

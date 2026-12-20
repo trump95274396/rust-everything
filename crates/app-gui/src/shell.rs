@@ -1,28 +1,34 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, GlobalFree, HANDLE,
-    HWND, LPARAM, LRESULT, POINT, S_OK, WPARAM,
+    DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+    DV_E_DVASPECT, DV_E_FORMATETC, DV_E_TYMED, E_NOTIMPL, GlobalFree, HANDLE, HWND, LPARAM,
+    LRESULT, OLE_E_ADVISENOTSUPPORTED, POINT, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, DVASPECT_CONTENT, FORMATETC,
+    IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
+    STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DoDragDrop,
-    IDropSource, IDropSource_Impl,
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+    DoDragDrop, IDropSource, IDropSource_Impl,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, HIMAGELIST, MEASUREITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, CMF_NORMAL, DROPFILES, DefSubclassProc,
+    CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, DROPFILES, DefSubclassProc,
     IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, RemoveWindowSubclass,
-    SEE_MASK_INVOKEIDLIST, SHBindToParent, SHELLEXECUTEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
-    SHGFI_USEFILEATTRIBUTES, SHFILEINFOW, SHGetFileInfoW, SHOpenFolderAndSelectItems,
+    SEE_MASK_INVOKEIDLIST, SHBindToParent, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_SMALLICON,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHOpenFolderAndSelectItems,
     SHParseDisplayName, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -30,7 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
     WM_NCDESTROY, WM_NULL,
 };
-use windows::core::{HRESULT, Interface, PCSTR, PCWSTR, implement, w};
+use windows::core::{
+    BOOL, HRESULT, Interface, PCSTR, PCWSTR, Ref, Result as WinResult, implement, w,
+};
 
 const CONTEXT_MENU_SUBCLASS_ID: usize = 0x5245_434D;
 
@@ -82,7 +90,27 @@ impl IconCache {
         if dot == 0 || dot + 1 >= name.len() {
             return self.default_file_icon;
         }
-        let ext = name[dot..].to_ascii_lowercase();
+        let raw_ext = &name[dot..];
+        if raw_ext.is_ascii() && raw_ext.len() <= 24 {
+            let mut buf = [0u8; 24];
+            for (dst, &b) in buf.iter_mut().zip(raw_ext.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            // SAFETY: Every byte is valid lowercase ASCII.
+            let ext_str = unsafe { std::str::from_utf8_unchecked(&buf[..raw_ext.len()]) };
+            if let Some(&idx) = self.by_ext.get(ext_str) {
+                return idx;
+            }
+            let mut fake_buf = [0u8; 25];
+            fake_buf[0] = b'f';
+            fake_buf[1..1 + raw_ext.len()].copy_from_slice(&buf[..raw_ext.len()]);
+            let fake_name =
+                unsafe { std::str::from_utf8_unchecked(&fake_buf[..1 + raw_ext.len()]) };
+            let idx = query_sys_icon_index(fake_name, false);
+            self.by_ext.insert(ext_str.to_string(), idx);
+            return idx;
+        }
+        let ext = raw_ext.to_ascii_lowercase();
         if let Some(&idx) = self.by_ext.get(&ext) {
             return idx;
         }
@@ -147,19 +175,28 @@ pub fn launch_elevated(hwnd: HWND, exe: &str, params: &str) {
     }
 }
 
-/// Opens Windows Explorer and highlights the target file/folder (`SHOpenFolderAndSelectItems`).
+/// Opens Windows Explorer and highlights the target file/folder on a detached STA worker thread
+/// so shell parsing / Explorer launch never blocks the main UI thread.
 pub fn reveal_in_explorer(path: &str) {
-    let path_w = to_wide_null(path);
-    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-    // SAFETY: Parses display path into PIDL, selects it in Explorer, then frees PIDL via `CoTaskMemFree`.
-    unsafe {
-        if SHParseDisplayName(PCWSTR(path_w.as_ptr()), None, &mut pidl, 0, None).is_ok()
-            && !pidl.is_null()
-        {
-            let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
-            windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const c_void));
-        }
-    }
+    let owned = path.to_string();
+    let _ = std::thread::Builder::new()
+        .name("gui-shell-reveal".into())
+        .spawn(move || {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let path_w = to_wide_null(&owned);
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            unsafe {
+                if SHParseDisplayName(PCWSTR(path_w.as_ptr()), None, &mut pidl, 0, None).is_ok()
+                    && !pidl.is_null()
+                {
+                    let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+                    windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const c_void));
+                }
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+        });
 }
 
 /// Opens the native Windows Properties dialog for `path` (`ShellExecuteExW("properties")`).
@@ -358,7 +395,10 @@ pub fn show_explorer_context_menu(hwnd: HWND, path: &str, pt: POINT) -> bool {
 
         const ID_FIRST: u32 = 1;
         const ID_LAST: u32 = 0x7FFF;
-        if cm.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, CMF_NORMAL).is_ok() {
+        if cm
+            .QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, CMF_NORMAL)
+            .is_ok()
+        {
             let fwd = ContextMenuMsgForwarder {
                 cm2: cm.cast::<IContextMenu2>().ok(),
                 cm3: cm.cast::<IContextMenu3>().ok(),
@@ -532,15 +572,205 @@ pub fn show_explorer_context_menu_multi(hwnd: HWND, paths: &[String], pt: POINT)
     }
 }
 
-#[implement(IDropSource)]
-struct SimpleDropSource;
+fn hdrop_formatetc() -> FORMATETC {
+    FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
 
-impl IDropSource_Impl for SimpleDropSource_Impl {
-    fn QueryContinueDrag(
+fn build_hdrop_hglobal(paths: &[String]) -> WinResult<windows::Win32::Foundation::HGLOBAL> {
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in paths {
+        wide_list.extend(p.encode_utf16());
+        wide_list.push(0);
+    }
+    wide_list.push(0);
+    let header_len = size_of::<DROPFILES>();
+    let total_bytes = header_len + wide_list.len() * 2;
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes)?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return Err(windows::core::Error::from_hresult(E_NOTIMPL));
+        }
+        let df = DROPFILES {
+            pFiles: header_len as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: false.into(),
+            fWide: true.into(),
+        };
+        std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, ptr, header_len);
+        std::ptr::copy_nonoverlapping(
+            wide_list.as_ptr() as *const u8,
+            ptr.add(header_len),
+            wide_list.len() * 2,
+        );
+        let _ = GlobalUnlock(hmem);
+        Ok(hmem)
+    }
+}
+
+#[implement(IEnumFORMATETC)]
+struct SingleFormatEnum {
+    index: AtomicUsize,
+}
+
+impl IEnumFORMATETC_Impl for SingleFormatEnum_Impl {
+    fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
+        if rgelt.is_null() || celt == 0 {
+            return S_FALSE;
+        }
+        let cur = self.index.load(Ordering::Relaxed);
+        if cur == 0 {
+            self.index.store(1, Ordering::Relaxed);
+            unsafe {
+                *rgelt = hdrop_formatetc();
+                if !pceltfetched.is_null() {
+                    *pceltfetched = 1;
+                }
+            }
+            if celt == 1 { S_OK } else { S_FALSE }
+        } else {
+            if !pceltfetched.is_null() {
+                unsafe { *pceltfetched = 0 };
+            }
+            S_FALSE
+        }
+    }
+
+    fn Skip(&self, celt: u32) -> WinResult<()> {
+        let cur = self.index.load(Ordering::Relaxed);
+        let next = cur.saturating_add(celt as usize).min(1);
+        self.index.store(next, Ordering::Relaxed);
+        if cur + (celt as usize) <= 1 {
+            Ok(())
+        } else {
+            Err(windows::core::Error::from_hresult(S_FALSE))
+        }
+    }
+
+    fn Reset(&self) -> WinResult<()> {
+        self.index.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn Clone(&self) -> WinResult<IEnumFORMATETC> {
+        Ok(SingleFormatEnum {
+            index: AtomicUsize::new(self.index.load(Ordering::Relaxed)),
+        }
+        .into())
+    }
+}
+
+#[implement(IDataObject, IDropSource)]
+struct MultiFileDragObject {
+    paths: Vec<String>,
+}
+
+impl IDataObject_Impl for MultiFileDragObject_Impl {
+    fn GetData(&self, pformatetcin: *const FORMATETC) -> WinResult<STGMEDIUM> {
+        if pformatetcin.is_null() {
+            return Err(windows::core::Error::from_hresult(DV_E_FORMATETC));
+        }
+        let fmt = unsafe { &*pformatetcin };
+        if fmt.cfFormat != CF_HDROP.0 {
+            return Err(windows::core::Error::from_hresult(DV_E_FORMATETC));
+        }
+        if fmt.dwAspect != DVASPECT_CONTENT.0 {
+            return Err(windows::core::Error::from_hresult(DV_E_DVASPECT));
+        }
+        if (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
+            return Err(windows::core::Error::from_hresult(DV_E_TYMED));
+        }
+        let hmem = build_hdrop_hglobal(&self.paths)?;
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: hmem },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        })
+    }
+
+    fn GetDataHere(
         &self,
-        fescapepressed: windows::core::BOOL,
-        grfkeystate: MODIFIERKEYS_FLAGS,
+        _pformatetc: *const FORMATETC,
+        _pmedium: *mut STGMEDIUM,
+    ) -> WinResult<()> {
+        Err(windows::core::Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+        if pformatetc.is_null() {
+            return DV_E_FORMATETC;
+        }
+        let fmt = unsafe { &*pformatetc };
+        if fmt.cfFormat != CF_HDROP.0 {
+            return DV_E_FORMATETC;
+        }
+        if fmt.dwAspect != DVASPECT_CONTENT.0 {
+            return DV_E_DVASPECT;
+        }
+        if (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
+            return DV_E_TYMED;
+        }
+        S_OK
+    }
+
+    fn GetCanonicalFormatEtc(
+        &self,
+        _pformatectin: *const FORMATETC,
+        pformatetcout: *mut FORMATETC,
     ) -> HRESULT {
+        if !pformatetcout.is_null() {
+            unsafe { (*pformatetcout).ptd = std::ptr::null_mut() };
+        }
+        DATA_S_SAMEFORMATETC
+    }
+
+    fn SetData(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _pmedium: *const STGMEDIUM,
+        _frelease: BOOL,
+    ) -> WinResult<()> {
+        Err(windows::core::Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn EnumFormatEtc(&self, dwdirection: u32) -> WinResult<IEnumFORMATETC> {
+        // DATADIR_GET == 1
+        if dwdirection != 1 {
+            return Err(windows::core::Error::from_hresult(E_NOTIMPL));
+        }
+        Ok(SingleFormatEnum {
+            index: AtomicUsize::new(0),
+        }
+        .into())
+    }
+
+    fn DAdvise(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _advf: u32,
+        _padvsink: Ref<IAdviseSink>,
+    ) -> WinResult<u32> {
+        Err(windows::core::Error::from_hresult(OLE_E_ADVISENOTSUPPORTED))
+    }
+
+    fn DUnadvise(&self, _dwconnection: u32) -> WinResult<()> {
+        Err(windows::core::Error::from_hresult(OLE_E_ADVISENOTSUPPORTED))
+    }
+
+    fn EnumDAdvise(&self) -> WinResult<IEnumSTATDATA> {
+        Err(windows::core::Error::from_hresult(OLE_E_ADVISENOTSUPPORTED))
+    }
+}
+
+impl IDropSource_Impl for MultiFileDragObject_Impl {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
         if fescapepressed.as_bool() {
             return DRAGDROP_S_CANCEL;
         }
@@ -555,35 +785,35 @@ impl IDropSource_Impl for SimpleDropSource_Impl {
     }
 }
 
-/// Initiates native OLE Drag & Drop of `path` so users can drag search results into Explorer or other apps.
-pub fn start_file_drag(hwnd: HWND, path: &str) {
-    let path_w = to_wide_null(path);
-    let mut full_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-
-    // SAFETY: Acquires `IDataObject` from Windows Shell and invokes `DoDragDrop`.
-    unsafe {
-        if SHParseDisplayName(PCWSTR(path_w.as_ptr()), None, &mut full_pidl, 0, None).is_err()
-            || full_pidl.is_null()
-        {
-            return;
-        }
-        let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        if let Ok(folder) = SHBindToParent::<IShellFolder>(full_pidl, Some(&mut child_pidl))
-            && !child_pidl.is_null()
-        {
-            let child_arr = [child_pidl as *const ITEMIDLIST];
-            if let Ok(data_obj) = folder.GetUIObjectOf::<IDataObject>(hwnd, &child_arr, None) {
-                let drop_source: IDropSource = SimpleDropSource.into();
-                let mut effect = DROPEFFECT(0);
-                let _ = DoDragDrop(
-                    &data_obj,
-                    &drop_source,
-                    DROPEFFECT_COPY | DROPEFFECT_LINK,
-                    &mut effect,
-                );
-            }
-        }
-        windows::Win32::System::Com::CoTaskMemFree(Some(full_pidl as *const c_void));
+/// Initiates native OLE Drag & Drop for single or cross-directory multi-selected `paths`
+/// via `CF_HDROP`, advertising copy/move/link drop effects.
+pub fn start_files_drag(_hwnd: HWND, paths: &[String]) {
+    if paths.is_empty() {
+        return;
     }
-    let _ = E_FAIL;
+    let drag_obj = MultiFileDragObject {
+        paths: paths.to_vec(),
+    };
+    let com_obj: windows::core::IUnknown = drag_obj.into();
+    let Ok(data_obj) = com_obj.cast::<IDataObject>() else {
+        return;
+    };
+    let Ok(drop_source) = com_obj.cast::<IDropSource>() else {
+        return;
+    };
+    let mut effect = DROPEFFECT(0);
+    unsafe {
+        let _ = DoDragDrop(
+            &data_obj,
+            &drop_source,
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            &mut effect,
+        );
+    }
+}
+
+/// Single-file convenience wrapper delegating to `start_files_drag`.
+#[allow(dead_code)]
+pub fn start_file_drag(hwnd: HWND, path: &str) {
+    start_files_drag(hwnd, &[path.to_string()]);
 }

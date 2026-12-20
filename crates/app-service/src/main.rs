@@ -266,7 +266,15 @@ mod tests {
     #[test]
     fn test_parse_config_fails_closed_on_malformed_and_unknown_options() {
         // Malformed --http-auth (missing colon) MUST fail closed!
-        assert!(parse_config(&to_vec(&["--http", "127.0.0.1:8080", "--http-auth", "secret"])).is_err());
+        assert!(
+            parse_config(&to_vec(&[
+                "--http",
+                "127.0.0.1:8080",
+                "--http-auth",
+                "secret"
+            ]))
+            .is_err()
+        );
         // Missing value MUST fail closed!
         assert!(parse_config(&to_vec(&["--http-auth"])).is_err());
         assert!(parse_config(&to_vec(&["--etp-auth"])).is_err());

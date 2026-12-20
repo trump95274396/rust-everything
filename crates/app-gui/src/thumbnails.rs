@@ -1,5 +1,5 @@
-//! Asynchronous `IShellItemImageFactory` thumbnail cache (96×96 grid & 320×320 preview)
-//! plus sleek double-buffered virtual Thumbnail Grid renderer.
+//! Asynchronous `IShellItemImageFactory` thumbnail cache with bounded LIFO scheduling,
+//! 3 concurrent STA workers, true LRU promotion, and coalesced `WM_APP_THUMB_READY` notifications.
 
 use crate::backend::{ActiveResults, GuiBackend, post_ui};
 use crate::shell::{IconCache, to_wide_null};
@@ -7,7 +7,8 @@ use crate::theme::{ThemePalette, draw_text_safe};
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
+use std::sync::Condvar;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
@@ -26,6 +27,9 @@ use windows::core::PCWSTR;
 
 pub const WM_APP_THUMB_READY: u32 = WM_APP + 12;
 
+const THUMB_WORKERS: usize = 3;
+const THUMB_QUEUE_CAP: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ThumbKey {
     path: String,
@@ -33,20 +37,12 @@ struct ThumbKey {
 }
 
 /// Reference-counted RAII wrapper around a Win32 GDI `HBITMAP`.
-///
-/// Wrapping in `Arc<OwnedBitmap>` prevents cross-thread UAF and GDI leaks:
-/// even if the background LRU worker evicts a cache entry while the UI thread
-/// is painting it, `DeleteObject` only executes after the final `Arc` drops.
 pub struct OwnedBitmap {
     hbmp: HBITMAP,
     pub w: i32,
     pub h: i32,
 }
 
-// SAFETY: Win32 GDI `HBITMAP` handles are process-global objects and may safely be
-// sent/shared across threads so long as the bitmap is never simultaneously selected
-// into two DCs (only the UI thread selects it briefly during paint, and `DeleteObject`
-// runs only after the last `Arc<OwnedBitmap>` reference is dropped).
 unsafe impl Send for OwnedBitmap {}
 unsafe impl Sync for OwnedBitmap {}
 
@@ -63,7 +59,6 @@ impl OwnedBitmap {
 impl Drop for OwnedBitmap {
     fn drop(&mut self) {
         if !self.hbmp.is_invalid() {
-            // SAFETY: Final owner of this GDI bitmap handle; not selected into any DC.
             unsafe {
                 let _ = DeleteObject(self.hbmp.into());
             }
@@ -74,7 +69,6 @@ impl Drop for OwnedBitmap {
 struct ThumbCacheInner {
     map: HashMap<ThumbKey, Option<Arc<OwnedBitmap>>>,
     order: VecDeque<ThumbKey>,
-    pending: HashSet<ThumbKey>,
     max_entries: usize,
 }
 
@@ -84,16 +78,23 @@ impl ThumbCacheInner {
         Self {
             map: HashMap::with_capacity(cap),
             order: VecDeque::with_capacity(cap),
-            pending: HashSet::with_capacity(64),
             max_entries: cap,
         }
     }
 
+    fn promote(&mut self, key: &ThumbKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key)
+            && pos + 1 < self.order.len()
+            && let Some(k) = self.order.remove(pos)
+        {
+            self.order.push_back(k);
+        }
+    }
+
     fn insert(&mut self, key: ThumbKey, val: Option<Arc<OwnedBitmap>>) {
-        self.pending.remove(&key);
         if let Some(existing) = self.map.get_mut(&key) {
-            // Replace cleanly so any previous or duplicate `OwnedBitmap` drops and frees its `HBITMAP`.
             *existing = val;
+            self.promote(&key);
             return;
         }
         while self.order.len() >= self.max_entries {
@@ -108,7 +109,6 @@ impl ThumbCacheInner {
     fn clear_all(&mut self) {
         self.map.clear();
         self.order.clear();
-        self.pending.clear();
     }
 }
 
@@ -118,67 +118,133 @@ impl Drop for ThumbCacheInner {
     }
 }
 
-enum ThumbJob {
-    Load(ThumbKey),
-    Shutdown,
+struct LifoThumbQueue {
+    items: VecDeque<ThumbKey>,
+    pending: HashSet<ThumbKey>,
+    shutdown: bool,
 }
 
-/// Off-thread COM `IShellItemImageFactory` LRU thumbnail cache.
+/// Off-thread COM `IShellItemImageFactory` LRU thumbnail cache with 3 STA workers and LIFO queue.
 pub struct ThumbCache {
     inner: Arc<Mutex<ThumbCacheInner>>,
-    tx: Sender<ThumbJob>,
+    queue: Arc<(std::sync::Mutex<LifoThumbQueue>, Condvar)>,
+    ready_pending: Arc<AtomicBool>,
 }
 
 impl ThumbCache {
     pub fn start(notify_hwnd: HWND, max_entries: usize) -> Self {
         let inner = Arc::new(Mutex::new(ThumbCacheInner::new(max_entries)));
-        let (tx, rx) = mpsc::channel::<ThumbJob>();
-        let cache_bg = Arc::clone(&inner);
+        let queue = Arc::new((
+            std::sync::Mutex::new(LifoThumbQueue {
+                items: VecDeque::with_capacity(THUMB_QUEUE_CAP),
+                pending: HashSet::with_capacity(THUMB_QUEUE_CAP * 2),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let ready_pending = Arc::new(AtomicBool::new(false));
         let hwnd_raw = notify_hwnd.0 as usize;
 
-        let _ = std::thread::Builder::new()
-            .name("gui-thumb-worker".into())
-            .spawn(move || {
-                // Only call `CoUninitialize` if `CoInitializeEx` succeeded (`S_OK` or `S_FALSE`).
-                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        ThumbJob::Load(key) => {
-                            let bmp = fetch_shell_thumbnail(&key.path, key.size).map(Arc::new);
-                            cache_bg.lock().insert(key, bmp);
+        for worker_idx in 0..THUMB_WORKERS {
+            let cache_bg = Arc::clone(&inner);
+            let queue_bg = Arc::clone(&queue);
+            let ready_bg = Arc::clone(&ready_pending);
+            let _ = std::thread::Builder::new()
+                .name(format!("gui-thumb-worker-{worker_idx}"))
+                .spawn(move || {
+                    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                    loop {
+                        let key = {
+                            let (lock, cv) = &*queue_bg;
+                            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.items.is_empty() && !q.shutdown {
+                                q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if q.shutdown {
+                                break;
+                            }
+                            // LIFO: serve most recently visible items first!
+                            q.items.pop_back()
+                        };
+                        let Some(key) = key else { continue };
+                        let bmp = fetch_shell_thumbnail(&key.path, key.size).map(Arc::new);
+                        cache_bg.lock().insert(key.clone(), bmp);
+                        {
+                            let mut q = queue_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                            q.pending.remove(&key);
+                        }
+                        if ready_bg
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
                             post_ui(hwnd_raw, WM_APP_THUMB_READY);
                         }
-                        ThumbJob::Shutdown => break,
                     }
-                }
-                if com_ok {
-                    unsafe {
-                        CoUninitialize();
+                    if com_ok {
+                        unsafe {
+                            CoUninitialize();
+                        }
                     }
-                }
-            });
+                });
+        }
 
-        Self { inner, tx }
+        Self {
+            inner,
+            queue,
+            ready_pending,
+        }
     }
 
-    /// Returns a reference-counted cached bitmap immediately if ready; otherwise queues async extraction.
+    pub fn clear_ready_flag(&self) {
+        self.ready_pending.store(false, Ordering::Release);
+    }
+
+    /// Returns a reference-counted cached bitmap immediately if ready (promoting LRU);
+    /// otherwise pushes/promotes `key` to the LIFO queue back (evicting oldest off-screen items).
     pub fn get_or_request(&self, path: &str, size: i32) -> Option<Arc<OwnedBitmap>> {
+        let size = size.clamp(32, 512);
         let key = ThumbKey {
             path: path.to_string(),
             size,
         };
-        let mut guard = self.inner.lock();
-        if let Some(entry) = guard.map.get(&key) {
-            return entry.clone();
+        {
+            let mut guard = self.inner.lock();
+            if let Some(entry) = guard.map.get(&key).cloned() {
+                guard.promote(&key);
+                return entry;
+            }
         }
-        if guard.pending.len() < 128 && guard.pending.insert(key.clone()) {
-            let _ = self.tx.send(ThumbJob::Load(key));
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.shutdown {
+            return None;
         }
+        if q.pending.contains(&key) {
+            if let Some(pos) = q.items.iter().position(|k| k == &key)
+                && pos + 1 < q.items.len()
+                && let Some(k) = q.items.remove(pos)
+            {
+                q.items.push_back(k);
+            }
+            return None;
+        }
+        while q.items.len() >= THUMB_QUEUE_CAP {
+            if let Some(dropped) = q.items.pop_front() {
+                q.pending.remove(&dropped);
+            }
+        }
+        q.pending.insert(key.clone());
+        q.items.push_back(key);
+        cv.notify_one();
         None
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(ThumbJob::Shutdown);
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.shutdown = true;
+        q.items.clear();
+        cv.notify_all();
     }
 }
 
@@ -207,7 +273,8 @@ fn fetch_shell_thumbnail(path: &str, size: i32) -> Option<OwnedBitmap> {
     }
 }
 
-/// Draws a bitmap centered inside `target_rc` preserving its aspect ratio using high-quality halftone scaling.
+/// Draws a bitmap centered inside `target_rc`, using 1:1 `BitBlt` when dimensions already match
+/// and halftone `StretchBlt` otherwise.
 pub unsafe fn draw_bitmap_fit(hdc: HDC, bmp: &OwnedBitmap, target_rc: RECT) {
     if bmp.raw().is_invalid() || bmp.w <= 0 || bmp.h <= 0 {
         return;
@@ -228,21 +295,25 @@ pub unsafe fn draw_bitmap_fit(hdc: HDC, bmp: &OwnedBitmap, target_rc: RECT) {
             return;
         }
         let old = SelectObject(src_dc, bmp.raw().into());
-        let prev_mode = SetStretchBltMode(hdc, STRETCH_HALFTONE);
-        let _ = StretchBlt(
-            hdc,
-            dst_x,
-            dst_y,
-            dst_w,
-            dst_h,
-            Some(src_dc),
-            0,
-            0,
-            bmp.w,
-            bmp.h,
-            SRCCOPY,
-        );
-        SetStretchBltMode(hdc, STRETCH_BLT_MODE(prev_mode));
+        if dst_w == bmp.w && dst_h == bmp.h {
+            let _ = BitBlt(hdc, dst_x, dst_y, dst_w, dst_h, Some(src_dc), 0, 0, SRCCOPY);
+        } else {
+            let prev_mode = SetStretchBltMode(hdc, STRETCH_HALFTONE);
+            let _ = StretchBlt(
+                hdc,
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                Some(src_dc),
+                0,
+                0,
+                bmp.w,
+                bmp.h,
+                SRCCOPY,
+            );
+            SetStretchBltMode(hdc, STRETCH_BLT_MODE(prev_mode));
+        }
         let _ = SelectObject(src_dc, old);
         let _ = DeleteDC(src_dc);
     }
@@ -483,7 +554,6 @@ impl ThumbGridState {
         (content_h - view_h).max(0)
     }
 
-    /// Clamps `scroll_y` and selection state whenever the result set shrinks or window resizes.
     pub fn clamp_state(&mut self, total: usize, area: RECT, dpi: u32) {
         if total == 0 {
             self.clear_selection();
@@ -503,7 +573,6 @@ impl ThumbGridState {
         self.scroll_y = self.scroll_y.clamp(0, max_s);
     }
 
-    /// Adjusts `scroll_y` so item `idx` is fully visible inside `area`.
     pub fn ensure_visible(&mut self, idx: usize, total: usize, area: RECT, dpi: u32) {
         if total == 0 || idx >= total {
             return;
@@ -524,7 +593,6 @@ impl ThumbGridState {
         self.scroll_y = self.scroll_y.clamp(0, max_s);
     }
 
-    /// Smoothly scrolls using precision touchpad or notched mouse wheel deltas with remainder accumulation.
     pub fn scroll_by_wheel(&mut self, delta: i32, total: usize, area: RECT, dpi: u32) {
         let dpi = dpi.max(96);
         let step = ((80 * dpi as i64) / 96).max(1);
@@ -587,7 +655,7 @@ impl ThumbGridState {
         let (cw64, ch64, pad64, stride_x64, stride_y64) = self.metrics(dpi);
         let cw = cw64 as i32;
         let ch = ch64 as i32;
-        let thumb_sz = ((84 * dpi as i32) / 96).max(16);
+        let thumb_sz = ((84 * dpi as i32) / 96).max(32);
         let cols = self.cols_for_width(area_w, dpi);
 
         unsafe {
@@ -622,6 +690,12 @@ impl ThumbGridState {
 
             SetBkMode(mem, TRANSPARENT);
             let old_f = SelectObject(mem, font_small.into());
+            let mut path_scratch = String::with_capacity(260);
+            let card_br_sel = CreateSolidBrush(palette.row_selected);
+            let card_br_norm = CreateSolidBrush(palette.row_alt);
+            let card_pen_sel = CreatePen(PS_SOLID, 2, palette.accent_fg);
+            let card_pen_norm = CreatePen(PS_SOLID, 1, palette.divider);
+            let rad = (10 * dpi as i32) / 96;
 
             for idx in start_idx..end_idx {
                 let row_i = idx / cols;
@@ -636,64 +710,74 @@ impl ThumbGridState {
                 let cx = cx_i64 as i32;
                 let cy = cy_i64 as i32;
 
-                let Some(row) = backend.get_row(results, idx) else {
-                    continue;
-                };
-
                 let selected = self.is_selected(idx, results.total_matches);
-                let card_bg = if selected {
-                    palette.row_selected
-                } else {
-                    palette.row_alt
-                };
-                let card_border = if selected {
-                    palette.accent_fg
-                } else {
-                    palette.divider
-                };
-                let cbr = CreateSolidBrush(card_bg);
-                let cpen = CreatePen(PS_SOLID, if selected { 2 } else { 1 }, card_border);
-                let op = SelectObject(mem, cpen.into());
-                let ob = SelectObject(mem, cbr.into());
-                let rad = (10 * dpi as i32) / 96;
-                let _ = RoundRect(mem, cx, cy, cx + cw, cy + ch, rad, rad);
-                let _ = SelectObject(mem, ob);
-                let _ = SelectObject(mem, op);
-                let _ = DeleteObject(cbr.into());
-                let _ = DeleteObject(cpen.into());
+                let _ = backend.with_row_view(results, idx, &mut path_scratch, |row| {
+                    let op = SelectObject(
+                        mem,
+                        if selected {
+                            card_pen_sel.into()
+                        } else {
+                            card_pen_norm.into()
+                        },
+                    );
+                    let ob = SelectObject(
+                        mem,
+                        if selected {
+                            card_br_sel.into()
+                        } else {
+                            card_br_norm.into()
+                        },
+                    );
+                    let _ = RoundRect(mem, cx, cy, cx + cw, cy + ch, rad, rad);
+                    let _ = SelectObject(mem, ob);
+                    let _ = SelectObject(mem, op);
 
-                let img_rc = RECT {
-                    left: cx + (cw - thumb_sz) / 2,
-                    top: cy + (10 * dpi as i32) / 96,
-                    right: cx + (cw + thumb_sz) / 2,
-                    bottom: cy + (10 * dpi as i32) / 96 + thumb_sz,
-                };
+                    let img_rc = RECT {
+                        left: cx + (cw - thumb_sz) / 2,
+                        top: cy + (10 * dpi as i32) / 96,
+                        right: cx + (cw + thumb_sz) / 2,
+                        bottom: cy + (10 * dpi as i32) / 96 + thumb_sz,
+                    };
 
-                if let Some(tbmp) = thumbs.get_or_request(&row.full_path, 96) {
-                    draw_bitmap_fit(mem, &tbmp, img_rc);
-                } else if !sys_imagelist.is_invalid() {
-                    let icon_idx = icons.icon_for(&row.name, row.is_dir);
-                    if icon_idx >= 0 {
-                        let ix = img_rc.left + (img_rc.right - img_rc.left - 16) / 2;
-                        let iy = img_rc.top + (img_rc.bottom - img_rc.top - 16) / 2;
-                        let _ = ImageList_Draw(sys_imagelist, icon_idx, mem, ix, iy, ILD_TRANSPARENT);
+                    // Request DPI-scaled thumbnail size directly for fast 1:1 BitBlt.
+                    if let Some(tbmp) = thumbs.get_or_request(row.full_path, thumb_sz) {
+                        draw_bitmap_fit(mem, &tbmp, img_rc);
+                    } else if !sys_imagelist.is_invalid() {
+                        let icon_idx = icons.icon_for(row.name, row.is_dir);
+                        if icon_idx >= 0 {
+                            let ix = img_rc.left + (img_rc.right - img_rc.left - 16) / 2;
+                            let iy = img_rc.top + (img_rc.bottom - img_rc.top - 16) / 2;
+                            let _ = ImageList_Draw(
+                                sys_imagelist,
+                                icon_idx,
+                                mem,
+                                ix,
+                                iy,
+                                ILD_TRANSPARENT,
+                            );
+                        }
                     }
-                }
 
-                SetTextColor(mem, palette.text_fg);
-                let mut lbl_rc = RECT {
-                    left: cx + (6 * dpi as i32) / 96,
-                    top: img_rc.bottom + (6 * dpi as i32) / 96,
-                    right: cx + cw - (6 * dpi as i32) / 96,
-                    bottom: cy + ch - (6 * dpi as i32) / 96,
-                };
-                let _ = draw_text_safe(
-                    mem,
-                    &row.name,
-                    &mut lbl_rc,
-                    DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+                    SetTextColor(mem, palette.text_fg);
+                    let mut lbl_rc = RECT {
+                        left: cx + (6 * dpi as i32) / 96,
+                        top: img_rc.bottom + (6 * dpi as i32) / 96,
+                        right: cx + cw - (6 * dpi as i32) / 96,
+                        bottom: cy + ch - (6 * dpi as i32) / 96,
+                    };
+                    let _ = draw_text_safe(
+                        mem,
+                        row.name,
+                        &mut lbl_rc,
+                        DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                });
             }
+
+            let _ = DeleteObject(card_br_sel.into());
+            let _ = DeleteObject(card_br_norm.into());
+            let _ = DeleteObject(card_pen_sel.into());
+            let _ = DeleteObject(card_pen_norm.into());
 
             let _ = SelectObject(mem, old_f);
             let _ = BitBlt(
@@ -727,15 +811,12 @@ mod tests {
             right: 800,
             bottom: 600,
         };
-        // 50 million items would overflow i32 in rows * (ch + pad)
         let max_s = grid.max_scroll(50_000_000, area, 192);
         assert!(max_s > i32::MAX as i64);
 
         grid.scroll_y = max_s;
         grid.clamp_state(10, area, 192);
         assert_eq!(grid.scroll_y, grid.max_scroll(10, area, 192));
-
-        // Zero DPI guard (must not divide by zero)
         assert!(grid.cols_for_width(800, 0) >= 1);
     }
 
@@ -748,12 +829,10 @@ mod tests {
             right: 400,
             bottom: 300,
         };
-        // 15-unit precision touchpad deltas (<120) must scroll smoothly instead of truncating to 0
         grid.scroll_by_wheel(-15, 200, area, 96);
         assert_eq!(grid.scroll_y, 10);
         grid.scroll_by_wheel(-15, 200, area, 96);
         assert_eq!(grid.scroll_y, 20);
-        // Very small 1-unit deltas accumulate across events
         let before = grid.scroll_y;
         grid.scroll_by_wheel(-1, 200, area, 96);
         grid.scroll_by_wheel(-1, 200, area, 96);
@@ -780,44 +859,62 @@ mod tests {
         let mut grid = ThumbGridState::default();
         let total = 20;
 
-        // Single click selects 1 item
         grid.click_item(Some(3), total, false, false);
         assert_eq!(grid.selected_count(total), 1);
         assert_eq!(grid.selected_indices(total, 100), vec![3]);
         assert_eq!(grid.anchor_idx, Some(3));
         assert_eq!(grid.focus_idx, Some(3));
 
-        // Shift+Click extends range from anchor (3) to 6 -> {3,4,5,6}
         grid.click_item(Some(6), total, false, true);
         assert_eq!(grid.selected_count(total), 4);
         assert_eq!(grid.selected_indices(total, 100), vec![3, 4, 5, 6]);
 
-        // Ctrl+Click toggles item 4 off and item 10 on
         grid.click_item(Some(4), total, true, false);
         grid.click_item(Some(10), total, true, false);
         assert_eq!(grid.selected_indices(total, 100), vec![3, 5, 6, 10]);
         assert_eq!(grid.selected_count(total), 4);
 
-        // Ctrl+A selects all 20 items cleanly in O(1)
         grid.select_all_items(total);
         assert_eq!(grid.selected_count(total), 20);
         assert!(grid.is_selected(0, total));
         assert!(grid.is_selected(19, total));
 
-        // Ctrl+Click after Ctrl+A deselects a single item without materializing all
         grid.click_item(Some(5), total, true, false);
         assert_eq!(grid.selected_count(total), 19);
         assert!(!grid.is_selected(5, total));
         assert!(grid.is_selected(6, total));
 
-        // Shift+Arrow navigation selects contiguous range from anchor
         grid.select_single(2, total);
         grid.navigate_to(5, total, true);
         assert_eq!(grid.selected_indices(total, 100), vec![2, 3, 4, 5]);
 
-        // Clear resets everything
         grid.clear_selection();
         assert_eq!(grid.selected_count(total), 0);
         assert_eq!(grid.primary_selected(total), None);
+    }
+
+    #[test]
+    fn test_thumb_cache_lru_promote_updates_eviction_order() {
+        let mut cache = ThumbCacheInner::new(2);
+        let k1 = ThumbKey {
+            path: "a".into(),
+            size: 64,
+        };
+        let k2 = ThumbKey {
+            path: "b".into(),
+            size: 64,
+        };
+        let k3 = ThumbKey {
+            path: "c".into(),
+            size: 64,
+        };
+        cache.insert(k1.clone(), None);
+        cache.insert(k2.clone(), None);
+        // Touch k1 so k2 becomes oldest
+        cache.promote(&k1);
+        cache.insert(k3.clone(), None);
+        assert!(cache.map.contains_key(&k1));
+        assert!(!cache.map.contains_key(&k2));
+        assert!(cache.map.contains_key(&k3));
     }
 }

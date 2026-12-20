@@ -128,7 +128,9 @@ pub fn parse_date_ymd_with_offset(s: &str, tz_offset_secs: i64) -> Option<(i64, 
     if civil_from_days(days) != (y, m, d) {
         return None;
     }
-    let start_unix = days.checked_mul(SECS_PER_DAY)?.checked_sub(tz_offset_secs)?;
+    let start_unix = days
+        .checked_mul(SECS_PER_DAY)?
+        .checked_sub(tz_offset_secs)?;
     let next_unix = (days + 1)
         .checked_mul(SECS_PER_DAY)?
         .checked_sub(tz_offset_secs)?;

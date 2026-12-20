@@ -12,21 +12,28 @@ pub mod time_util;
 
 pub use arena::{NameArena, NameLoc};
 pub use config::{AppConfig, Bookmark};
-pub use efu::{ExportRow, export_csv, export_efu, export_txt, import_efu};
+pub use efu::{
+    ExportFormat, ExportRow, StreamExporter, export_csv, export_efu, export_txt, import_efu,
+};
 pub use engine::{
-    ExclusionRules, GlobalEntryId, IndexHandle, MultiSearchIds, MultiSearchResult,
+    EntryRenderView, ExclusionRules, GlobalEntryId, IndexHandle, MultiSearchIds, MultiSearchResult,
     MultiVolumeEngine, SearchRow, VolumeStatus,
 };
 pub use error::{EngineError, Result};
-pub use folder_watch::{FolderChange, scan_directory_tree};
 #[cfg(windows)]
 pub use folder_watch::watch_directory_changes;
-pub use pinyin::matches_pinyin;
+pub use folder_watch::{FolderChange, folder_volume_guid, scan_directory_tree};
+pub use pinyin::{
+    compute_needle_masks, compute_pinyin_mask, matches_pinyin, pinyin_mask_may_match,
+};
 pub use query::{
     BuiltInFilter, CompiledQuery, DupeMode, QueryCancelToken, QueryCoordinator, SearchOptions,
     SearchResult, SortColumn, SortOrder, search_volume, search_volume_with_options,
 };
-pub use snapshot::{SnapshotIoStats, load_snapshot, save_snapshot};
+pub use snapshot::{
+    PreparedSnapshot, SnapshotIoStats, load_snapshot, prepare_snapshot, save_snapshot,
+    write_prepared_snapshot,
+};
 pub use store::{
     ApplyUsnStats, HotEntry, IndexMemoryStats, NO_PARENT, VolumeIndex, cmp_name_ci,
     format_attributes, has_cased_unicode,

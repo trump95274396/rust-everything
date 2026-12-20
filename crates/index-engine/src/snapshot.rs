@@ -1,13 +1,13 @@
 use crate::arena::{MAX_CHUNKS, NameArena, NameLoc};
 use crate::error::{EngineError, Result};
 use crate::store::{
-    FLAG_HAS_CASED_UNICODE, FLAG_IS_ASCII, FrnLookup, HotEntry, NO_PARENT, VolumeIndex,
-    has_cased_unicode,
+    ExclusionCacheSlot, FLAG_HAS_CASED_UNICODE, FLAG_IS_ASCII, FrnLookup, HotEntry, NO_PARENT,
+    VolumeIndex, has_cased_unicode,
 };
 use ntfs_core::{MFT_RECORD_ROOT, VolumeIdentity};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -39,6 +39,141 @@ impl SnapshotIoStats {
     }
 }
 
+/// Serialized snapshot payload prepared under lock so compression and disk fsync run lock-free.
+pub struct PreparedSnapshot {
+    payload: Vec<u8>,
+    entries: usize,
+    uncompressed_bytes: u64,
+    payload_crc: u32,
+}
+
+struct CrcCountingWriter<W: Write> {
+    inner: W,
+    hasher: crc32fast::Hasher,
+    count: u64,
+}
+
+impl<W: Write> CrcCountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: crc32fast::Hasher::new(),
+            count: 0,
+        }
+    }
+
+    fn finish(self) -> (W, u64, u32) {
+        (self.inner, self.count, self.hasher.finalize())
+    }
+}
+
+impl<W: Write> Write for CrcCountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.count += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn build_header(
+    uncompressed_bytes: u64,
+    compressed_bytes: u64,
+    payload_crc: u32,
+) -> [u8; HEADER_SIZE] {
+    let mut header = [0u8; HEADER_SIZE];
+    header[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
+    header[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&0u32.to_le_bytes());
+    header[12..20].copy_from_slice(&uncompressed_bytes.to_le_bytes());
+    header[20..28].copy_from_slice(&compressed_bytes.to_le_bytes());
+    header[28..32].copy_from_slice(&payload_crc.to_le_bytes());
+    let header_crc = crc32fast::hash(&header[0..32]);
+    header[32..36].copy_from_slice(&header_crc.to_le_bytes());
+    header
+}
+
+fn make_tmp_path(path: &Path) -> PathBuf {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    PathBuf::from(tmp_os)
+}
+
+/// Phase 1 (under index write lock): compact if needed and capture serialized payload bytes.
+pub fn prepare_snapshot(index: &mut VolumeIndex) -> Result<PreparedSnapshot> {
+    if index.deleted_count > 0
+        || !index.dirty_sorted_ids.is_empty()
+        || index.sorted_prefix_len != index.hot.len()
+    {
+        index.compact_and_resort()?;
+    }
+
+    let est = index.arena.used_bytes() + index.hot.len() * BYTES_PER_ENTRY_RECORD + 256;
+    let mut payload = Vec::with_capacity(est);
+    let mut sink = CrcCountingWriter::new(&mut payload);
+    encode_payload(index, &mut sink)?;
+    let (_, uncompressed_bytes, payload_crc) = sink.finish();
+    Ok(PreparedSnapshot {
+        payload,
+        entries: index.live_len(),
+        uncompressed_bytes,
+        payload_crc,
+    })
+}
+
+/// Phase 2 (lock-free): LZ4-compress a prepared payload directly to `.tmp`, rewrite header, fsync, and atomically replace.
+pub fn write_prepared_snapshot(snap: PreparedSnapshot, path: &Path) -> Result<SnapshotIoStats> {
+    let started = Instant::now();
+    let tmp_path = make_tmp_path(path);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let write_res: Result<u64> = (|| {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(&[0u8; HEADER_SIZE])?;
+        let compressed_bytes = {
+            let bw = BufWriter::with_capacity(1024 * 1024, &mut file);
+            let mut encoder = lz4_flex::frame::FrameEncoder::new(bw);
+            encoder.write_all(&snap.payload)?;
+            let mut bw = encoder.finish().map_err(std::io::Error::other)?;
+            bw.flush()?;
+            let _ = bw.into_inner().map_err(|e| e.into_error())?;
+            let end_pos = file.stream_position()?;
+            end_pos.saturating_sub(HEADER_SIZE as u64)
+        };
+        let header = build_header(snap.uncompressed_bytes, compressed_bytes, snap.payload_crc);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header)?;
+        file.sync_all()?;
+        drop(file);
+        atomic_replace(&tmp_path, path)?;
+        Ok(compressed_bytes)
+    })();
+    let compressed_bytes = match write_res {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    Ok(SnapshotIoStats {
+        entries: snap.entries,
+        uncompressed_bytes: snap.uncompressed_bytes,
+        compressed_bytes: compressed_bytes + HEADER_SIZE as u64,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Streams a `VolumeIndex` directly through CRC32 + LZ4 frame encoder into `.tmp`,
+/// then rewrites the 36-byte header, fsyncs, and atomically replaces `path`.
 pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoStats> {
     let started = Instant::now();
 
@@ -49,58 +184,45 @@ pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoS
         index.compact_and_resort()?;
     }
 
-    let mut payload = Vec::with_capacity(
-        index.arena.used_bytes() + index.hot.len() * (8 + 4 + 4 + 2 + 8 + 8 + 8 + 4) + 256,
-    );
-    encode_payload(index, &mut payload);
-
-    let uncompressed_bytes = payload.len() as u64;
-    let payload_crc = crc32fast::hash(&payload);
-
-    let mut compressed = Vec::with_capacity(payload.len() / 2);
-    {
-        let mut encoder = lz4_flex::frame::FrameEncoder::new(&mut compressed);
-        encoder.write_all(&payload)?;
-        encoder.finish().map_err(std::io::Error::other)?;
-    }
-    let compressed_bytes = compressed.len() as u64;
-
-    let mut header = [0u8; HEADER_SIZE];
-    header[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
-    header[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    header[8..12].copy_from_slice(&0u32.to_le_bytes());
-    header[12..20].copy_from_slice(&uncompressed_bytes.to_le_bytes());
-    header[20..28].copy_from_slice(&compressed_bytes.to_le_bytes());
-    header[28..32].copy_from_slice(&payload_crc.to_le_bytes());
-    let header_crc = crc32fast::hash(&header[0..32]);
-    header[32..36].copy_from_slice(&header_crc.to_le_bytes());
-
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
+    let tmp_path = make_tmp_path(path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
 
-    let write_res: Result<()> = (|| {
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-        writer.write_all(&header)?;
-        writer.write_all(&compressed)?;
-        writer.flush()?;
-        writer
-            .into_inner()
-            .map_err(|e| e.into_error())?
-            .sync_all()?;
+    let write_res: Result<(u64, u64)> = (|| {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(&[0u8; HEADER_SIZE])?;
+        let (uncompressed_bytes, payload_crc) = {
+            let bw = BufWriter::with_capacity(1024 * 1024, &mut file);
+            let encoder = lz4_flex::frame::FrameEncoder::new(bw);
+            let mut crc_writer = CrcCountingWriter::new(encoder);
+            encode_payload(index, &mut crc_writer)?;
+            let (encoder, uncompressed_bytes, payload_crc) = crc_writer.finish();
+            let mut bw = encoder.finish().map_err(std::io::Error::other)?;
+            bw.flush()?;
+            let _ = bw.into_inner().map_err(|e| e.into_error())?;
+            (uncompressed_bytes, payload_crc)
+        };
+        let end_pos = file.stream_position()?;
+        let compressed_bytes = end_pos.saturating_sub(HEADER_SIZE as u64);
+        let header = build_header(uncompressed_bytes, compressed_bytes, payload_crc);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header)?;
+        file.sync_all()?;
+        drop(file);
         atomic_replace(&tmp_path, path)?;
-        Ok(())
+        Ok((uncompressed_bytes, compressed_bytes))
     })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+
+    let (uncompressed_bytes, compressed_bytes) = match write_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
 
     Ok(SnapshotIoStats {
         entries: index.live_len(),
@@ -117,12 +239,14 @@ pub fn load_snapshot(path: &Path) -> Result<(VolumeIndex, SnapshotIoStats)> {
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
 
     let mut header = [0u8; HEADER_SIZE];
-    reader.read_exact(&mut header).map_err(|_| {
-        EngineError::InvalidSnapshot("file smaller than 36-byte snapshot header")
-    })?;
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| EngineError::InvalidSnapshot("file smaller than 36-byte snapshot header"))?;
 
     if header[0..4] != SNAPSHOT_MAGIC {
-        return Err(EngineError::InvalidSnapshot("bad magic bytes (expected REVT)"));
+        return Err(EngineError::InvalidSnapshot(
+            "bad magic bytes (expected REVT)",
+        ));
     }
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
     if version != SNAPSHOT_VERSION {
@@ -201,67 +325,68 @@ pub fn load_snapshot(path: &Path) -> Result<(VolumeIndex, SnapshotIoStats)> {
     Ok((index, stats))
 }
 
-fn encode_payload(index: &VolumeIndex, out: &mut Vec<u8>) {
-    write_str(out, &index.identity.mount_point);
-    write_str(out, &index.identity.device_path);
-    write_str(out, &index.identity.volume_guid);
-    write_str(out, &index.identity.label);
-    out.extend_from_slice(&index.identity.serial_number.to_le_bytes());
-    out.push(index.volume_id);
+fn encode_payload<W: Write>(index: &VolumeIndex, out: &mut W) -> Result<()> {
+    write_str(out, &index.identity.mount_point)?;
+    write_str(out, &index.identity.device_path)?;
+    write_str(out, &index.identity.volume_guid)?;
+    write_str(out, &index.identity.label)?;
+    out.write_all(&index.identity.serial_number.to_le_bytes())?;
+    out.write_all(&[index.volume_id])?;
 
     match index.usn_journal_id {
         Some(id) => {
-            out.push(1);
-            out.extend_from_slice(&id.to_le_bytes());
+            out.write_all(&[1])?;
+            out.write_all(&id.to_le_bytes())?;
         }
-        None => out.push(0),
+        None => out.write_all(&[0])?,
     }
     match index.last_usn {
         Some(usn) => {
-            out.push(1);
-            out.extend_from_slice(&usn.to_le_bytes());
+            out.write_all(&[1])?;
+            out.write_all(&usn.to_le_bytes())?;
         }
-        None => out.push(0),
+        None => out.write_all(&[0])?,
     }
 
     let n = index.hot.len() as u32;
-    out.extend_from_slice(&n.to_le_bytes());
-    out.extend_from_slice(&(index.sorted_prefix_len as u32).to_le_bytes());
-    out.extend_from_slice(&index.root_entry_id.to_le_bytes());
+    out.write_all(&n.to_le_bytes())?;
+    out.write_all(&(index.sorted_prefix_len as u32).to_le_bytes())?;
+    out.write_all(&index.root_entry_id.to_le_bytes())?;
 
     let chunks = index.arena.chunks();
-    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    out.write_all(&(chunks.len() as u32).to_le_bytes())?;
     for chunk in chunks {
-        out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-        out.extend_from_slice(chunk);
+        out.write_all(&(chunk.len() as u32).to_le_bytes())?;
+        out.write_all(chunk)?;
     }
 
     for h in &index.hot {
-        out.extend_from_slice(&h.name_loc.0.to_le_bytes());
-        out.extend_from_slice(&h.meta_pack.to_le_bytes());
+        out.write_all(&h.name_loc.0.to_le_bytes())?;
+        out.write_all(&h.meta_pack.to_le_bytes())?;
     }
     for &p in &index.parents {
-        out.extend_from_slice(&p.to_le_bytes());
+        out.write_all(&p.to_le_bytes())?;
     }
     for &r in &index.frn_records {
-        out.extend_from_slice(&r.to_le_bytes());
+        out.write_all(&r.to_le_bytes())?;
     }
     for &s in &index.frn_seqs {
-        out.extend_from_slice(&s.to_le_bytes());
+        out.write_all(&s.to_le_bytes())?;
     }
     for (i, &sz) in index.sizes.iter().enumerate() {
         let raw_sz = if index.hot[i].is_dir() { 0 } else { sz };
-        out.extend_from_slice(&raw_sz.to_le_bytes());
+        out.write_all(&raw_sz.to_le_bytes())?;
     }
     for &mt in &index.mtimes {
-        out.extend_from_slice(&mt.to_le_bytes());
+        out.write_all(&mt.to_le_bytes())?;
     }
     for &ct in &index.ctimes {
-        out.extend_from_slice(&ct.to_le_bytes());
+        out.write_all(&ct.to_le_bytes())?;
     }
     for &fa in &index.file_attrs {
-        out.extend_from_slice(&fa.to_le_bytes());
+        out.write_all(&fa.to_le_bytes())?;
     }
+    Ok(())
 }
 
 fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
@@ -288,7 +413,9 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
     let sorted_prefix_len = c.read_u32()? as usize;
     let root_entry_id = c.read_u32()?;
     if sorted_prefix_len > n {
-        return Err(EngineError::InvalidSnapshot("sorted_prefix_len exceeds entry count"));
+        return Err(EngineError::InvalidSnapshot(
+            "sorted_prefix_len exceeds entry count",
+        ));
     }
     if root_entry_id != NO_PARENT && (root_entry_id as usize) >= n {
         return Err(EngineError::InvalidSnapshot("root_entry_id out of bounds"));
@@ -308,9 +435,11 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
     }
     let arena = NameArena::from_raw_chunks(chunks)?;
 
-    let required_entry_bytes = n
-        .checked_mul(BYTES_PER_ENTRY_RECORD)
-        .ok_or(EngineError::InvalidSnapshot("entry count byte size overflow"))?;
+    let required_entry_bytes =
+        n.checked_mul(BYTES_PER_ENTRY_RECORD)
+            .ok_or(EngineError::InvalidSnapshot(
+                "entry count byte size overflow",
+            ))?;
     if required_entry_bytes > c.remaining() {
         return Err(EngineError::InvalidSnapshot(
             "entry count exceeds remaining payload bytes",
@@ -345,7 +474,9 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
         let len = entry.name_len();
         let chunk_str = *chunk_strs
             .get(chunk_idx)
-            .ok_or(EngineError::InvalidSnapshot("HotEntry chunk index out of bounds"))?;
+            .ok_or(EngineError::InvalidSnapshot(
+                "HotEntry chunk index out of bounds",
+            ))?;
         let end = off
             .checked_add(len)
             .ok_or(EngineError::InvalidSnapshot("HotEntry offset overflow"))?;
@@ -372,7 +503,9 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
     for _ in 0..n {
         let p = c.read_u32()?;
         if p != NO_PARENT && (p as usize) >= n {
-            return Err(EngineError::InvalidSnapshot("parent entry_id out of bounds"));
+            return Err(EngineError::InvalidSnapshot(
+                "parent entry_id out of bounds",
+            ));
         }
         parents.push(p);
     }
@@ -447,20 +580,24 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
         file_attrs,
         child_counts: Vec::new(),
         depths: Vec::new(),
+        pinyin_masks: Vec::new(),
         root_entry_id,
         sorted_prefix_len,
         dirty_sorted_ids: HashSet::new(),
         deleted_count: 0,
         frn_lookup,
+        compaction_epoch: 1,
+        exclusion_cache: ExclusionCacheSlot::default(),
     };
+    index.rebuild_pinyin_masks();
     index.recompute_dir_aggregates();
     Ok(index)
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
+fn write_str<W: Write>(out: &mut W, s: &str) -> std::io::Result<()> {
     let bytes = s.as_bytes();
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(bytes);
+    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    out.write_all(bytes)
 }
 
 struct CursorSlice<'a> {
@@ -486,7 +623,9 @@ impl<'a> CursorSlice<'a> {
         let slice = self
             .buf
             .get(self.pos..end)
-            .ok_or(EngineError::InvalidSnapshot("unexpected EOF in snapshot payload"))?;
+            .ok_or(EngineError::InvalidSnapshot(
+                "unexpected EOF in snapshot payload",
+            ))?;
         self.pos = end;
         Ok(slice)
     }
@@ -683,20 +822,20 @@ mod tests {
             orig_hot.name_loc.offset() + 1,
         );
         let mut bad_payload = Vec::new();
-        encode_payload(&index, &mut bad_payload);
+        encode_payload(&index, &mut bad_payload).unwrap();
         assert!(decode_payload(&bad_payload).is_err());
 
         // Restore valid HotEntry; verify trailing garbage bytes are rejected.
         index.hot[cjk_id as usize] = orig_hot;
         let mut trailing_payload = Vec::new();
-        encode_payload(&index, &mut trailing_payload);
+        encode_payload(&index, &mut trailing_payload).unwrap();
         trailing_payload.push(0xAA);
         assert!(decode_payload(&trailing_payload).is_err());
 
         // 2. Verify HotEntry with FLAG_DELETED is rejected.
         index.hot[cjk_id as usize].set_deleted();
         let mut deleted_payload = Vec::new();
-        encode_payload(&index, &mut deleted_payload);
+        encode_payload(&index, &mut deleted_payload).unwrap();
         assert!(decode_payload(&deleted_payload).is_err());
         index.hot[cjk_id as usize] = orig_hot;
 

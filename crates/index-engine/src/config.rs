@@ -192,10 +192,16 @@ impl AppConfig {
                 None => "auto",
             }
         ));
-        out.push_str(&format!("pinyin_enabled={}\n", u8::from(self.pinyin_enabled)));
+        out.push_str(&format!(
+            "pinyin_enabled={}\n",
+            u8::from(self.pinyin_enabled)
+        ));
         out.push_str(&format!("show_preview={}\n", u8::from(self.show_preview)));
         out.push_str(&format!("preview_width={}\n", self.preview_width));
-        out.push_str(&format!("thumbnail_view={}\n", u8::from(self.thumbnail_view)));
+        out.push_str(&format!(
+            "thumbnail_view={}\n",
+            u8::from(self.thumbnail_view)
+        ));
         out.push_str(&format!(
             "minimize_to_tray={}\n",
             u8::from(self.minimize_to_tray)

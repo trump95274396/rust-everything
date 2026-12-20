@@ -1,5 +1,5 @@
-use crate::pinyin::matches_pinyin;
-use crate::store::{NO_PARENT, VolumeIndex, cmp_name_ci, has_cased_unicode};
+use crate::pinyin::{compute_needle_masks, matches_pinyin, pinyin_mask_may_match};
+use crate::store::{ExclusionBitmap, NO_PARENT, VolumeIndex, cmp_name_ci, has_cased_unicode};
 use crate::time_util::{
     SECS_PER_DAY, civil_from_days, days_from_civil, filetime_to_unix_secs, local_utc_offset_secs,
     now_filetime, parse_date_ymd_with_offset, unix_secs_to_filetime,
@@ -11,6 +11,7 @@ use ntfs_core::{
 };
 use rayon::prelude::*;
 use regex::RegexBuilder;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
@@ -97,13 +98,19 @@ impl BuiltInFilter {
     pub fn query_prefix(self) -> &'static str {
         match self {
             Self::All => "",
-            Self::Audio => "ext:aac;ac3;aif;aifc;aiff;au;cda;dts;fla;flac;m4a;mid;midi;mka;mp2;mp3;ogg;opus;wav;wma",
+            Self::Audio => {
+                "ext:aac;ac3;aif;aifc;aiff;au;cda;dts;fla;flac;m4a;mid;midi;mka;mp2;mp3;ogg;opus;wav;wma"
+            }
             Self::Compressed => "ext:7z;ace;arj;bz2;cab;gz;gzip;jar;rar;tar;tgz;xz;z;zip;zst",
-            Self::Document => "ext:c;chm;cpp;csv;doc;docm;docx;dot;dotx;h;hpp;htm;html;ini;java;js;json;md;odt;pdf;ppt;pptx;py;rs;rtf;toml;ts;txt;xls;xlsx;xml;yaml;yml",
+            Self::Document => {
+                "ext:c;chm;cpp;csv;doc;docm;docx;dot;dotx;h;hpp;htm;html;ini;java;js;json;md;odt;pdf;ppt;pptx;py;rs;rtf;toml;ts;txt;xls;xlsx;xml;yaml;yml"
+            }
             Self::Executable => "ext:bat;cmd;com;exe;msi;msp;ps1;scr",
             Self::Folder => "folder:",
             Self::Picture => "ext:avif;bmp;gif;heic;ico;jpe;jpeg;jpg;png;psd;svg;tga;tif;tiff;webp",
-            Self::Video => "ext:asf;avi;flv;m2ts;m4v;mkv;mov;mp4;mpeg;mpg;mts;ogv;rm;rmvb;ts;vob;webm;wmv",
+            Self::Video => {
+                "ext:asf;avi;flv;m2ts;m4v;mkv;mov;mp4;mpeg;mpg;mts;ogv;rm;rmvb;ts;vob;webm;wmv"
+            }
         }
     }
 }
@@ -394,9 +401,11 @@ impl MatcherCore {
         match self {
             Self::Exact(finder) => finder.needle().len().saturating_sub(1).min(4096),
             Self::AsciiCi { needle_lower, .. } => needle_lower.len().saturating_sub(1).min(4096),
-            Self::UnicodeCi { unicode_lower } => {
-                unicode_lower.len().saturating_mul(2).saturating_add(4).min(4096)
-            }
+            Self::UnicodeCi { unicode_lower } => unicode_lower
+                .len()
+                .saturating_mul(2)
+                .saturating_add(4)
+                .min(4096),
         }
     }
 }
@@ -430,7 +439,12 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 #[inline]
-fn contains_ascii_ci_simd(haystack: &[u8], needle_lower: &[u8], first_lo: u8, first_hi: u8) -> bool {
+fn contains_ascii_ci_simd(
+    haystack: &[u8],
+    needle_lower: &[u8],
+    first_lo: u8,
+    first_hi: u8,
+) -> bool {
     let nlen = needle_lower.len();
     if nlen == 0 {
         return true;
@@ -569,8 +583,8 @@ enum LeafPred {
         slot: usize,
     },
     Parent {
-        target_normalized: String,
-        has_cased_unicode: bool,
+        /// Index into precomputed `parent_sets` for the volume.
+        slot: usize,
     },
     ExactName {
         target: String,
@@ -583,6 +597,8 @@ enum LeafPred {
         force_pinyin: bool,
         allow_auto_pinyin: bool,
         pinyin_needle: Option<Vec<u8>>,
+        pinyin_first_bit: u32,
+        pinyin_all_bits: u32,
     },
     FullPath {
         matcher: MatcherCore,
@@ -625,14 +641,39 @@ enum Expr {
     Leaf(LeafPred),
 }
 
+#[derive(Default)]
+struct ParentEntrySet {
+    dir_ids: HashSet<u32>,
+    match_root_no_parent: bool,
+    match_orphan: bool,
+}
+
+impl ParentEntrySet {
+    #[inline]
+    fn matches(&self, index: &VolumeIndex, entry_id: u32) -> bool {
+        let p = index.parent_of(entry_id);
+        if p == NO_PARENT {
+            if entry_id == index.root_entry_id() {
+                self.match_root_no_parent
+            } else {
+                self.match_orphan
+            }
+        } else {
+            self.dir_ids.contains(&p)
+        }
+    }
+}
+
 impl Expr {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn eval(
         &self,
         index: &VolumeIndex,
         entry_id: u32,
         pinyin_enabled: bool,
         child_sets: &[HashSet<u32>],
+        parent_sets: &[ParentEntrySet],
         path_scratch: &mut String,
         path_ready: &mut bool,
     ) -> bool {
@@ -643,6 +684,7 @@ impl Expr {
                     entry_id,
                     pinyin_enabled,
                     child_sets,
+                    parent_sets,
                     path_scratch,
                     path_ready,
                 )
@@ -653,6 +695,7 @@ impl Expr {
                     entry_id,
                     pinyin_enabled,
                     child_sets,
+                    parent_sets,
                     path_scratch,
                     path_ready,
                 )
@@ -662,6 +705,7 @@ impl Expr {
                 entry_id,
                 pinyin_enabled,
                 child_sets,
+                parent_sets,
                 path_scratch,
                 path_ready,
             ),
@@ -671,6 +715,7 @@ impl Expr {
                 entry_id,
                 pinyin_enabled,
                 child_sets,
+                parent_sets,
                 path_scratch,
                 path_ready,
             ),
@@ -679,12 +724,14 @@ impl Expr {
 
     /// Evaluates metadata/name predicates without performing disk I/O for `content:` leaves.
     /// Returns `TriState::Unknown` only when disk content scanning is required to decide the entry.
+    #[allow(clippy::too_many_arguments)]
     fn eval_no_io(
         &self,
         index: &VolumeIndex,
         entry_id: u32,
         pinyin_enabled: bool,
         child_sets: &[HashSet<u32>],
+        parent_sets: &[ParentEntrySet],
         path_scratch: &mut String,
         path_ready: &mut bool,
     ) -> TriState {
@@ -697,6 +744,7 @@ impl Expr {
                         entry_id,
                         pinyin_enabled,
                         child_sets,
+                        parent_sets,
                         path_scratch,
                         path_ready,
                     ) {
@@ -719,6 +767,7 @@ impl Expr {
                         entry_id,
                         pinyin_enabled,
                         child_sets,
+                        parent_sets,
                         path_scratch,
                         path_ready,
                     ) {
@@ -738,6 +787,7 @@ impl Expr {
                 entry_id,
                 pinyin_enabled,
                 child_sets,
+                parent_sets,
                 path_scratch,
                 path_ready,
             ) {
@@ -758,6 +808,7 @@ impl Expr {
                 entry_id,
                 pinyin_enabled,
                 child_sets,
+                parent_sets,
                 path_scratch,
                 path_ready,
             )),
@@ -772,6 +823,7 @@ impl Expr {
         entry_id: u32,
         pinyin_enabled: bool,
         child_sets: &[HashSet<u32>],
+        parent_sets: &[ParentEntrySet],
         path_scratch: &mut String,
         path_ready: &mut bool,
         cancel: &QueryCancelToken,
@@ -784,6 +836,7 @@ impl Expr {
                         entry_id,
                         pinyin_enabled,
                         child_sets,
+                        parent_sets,
                         path_scratch,
                         path_ready,
                         cancel,
@@ -796,6 +849,7 @@ impl Expr {
                         entry_id,
                         pinyin_enabled,
                         child_sets,
+                        parent_sets,
                         path_scratch,
                         path_ready,
                         cancel,
@@ -810,6 +864,7 @@ impl Expr {
                     entry_id,
                     pinyin_enabled,
                     child_sets,
+                    parent_sets,
                     path_scratch,
                     path_ready,
                     cancel,
@@ -828,6 +883,7 @@ impl Expr {
                 entry_id,
                 pinyin_enabled,
                 child_sets,
+                parent_sets,
                 path_scratch,
                 path_ready,
             ),
@@ -863,12 +919,14 @@ fn ensure_full_path<'a>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_leaf(
     pred: &LeafPred,
     index: &VolumeIndex,
     entry_id: u32,
     pinyin_enabled: bool,
     child_sets: &[HashSet<u32>],
+    parent_sets: &[ParentEntrySet],
     path_scratch: &mut String,
     path_ready: &mut bool,
 ) -> bool {
@@ -940,15 +998,9 @@ fn eval_leaf(
                     .get(*slot)
                     .is_some_and(|set| set.contains(&entry_id))
         }
-        LeafPred::Parent {
-            target_normalized,
-            has_cased_unicode: target_cu,
-        } => {
-            let parent_path = index.parent_path(entry_id);
-            let p_cu = !parent_path.is_ascii() && has_cased_unicode(&parent_path);
-            cmp_name_ci(&parent_path, p_cu, target_normalized, *target_cu)
-                == std::cmp::Ordering::Equal
-        }
+        LeafPred::Parent { slot } => parent_sets
+            .get(*slot)
+            .is_some_and(|set| set.matches(index, entry_id)),
         LeafPred::ExactName {
             target,
             case_sensitive,
@@ -968,6 +1020,8 @@ fn eval_leaf(
             force_pinyin,
             allow_auto_pinyin,
             pinyin_needle,
+            pinyin_first_bit,
+            pinyin_all_bits,
         } => {
             let name_bytes = index.arena.get_bytes(hot.name_loc, hot.name_len());
             if *force_pinyin {
@@ -975,6 +1029,13 @@ fn eval_leaf(
                     return false;
                 }
                 if let Some(needle) = pinyin_needle.as_deref() {
+                    if !pinyin_mask_may_match(
+                        index.pinyin_mask_of(entry_id),
+                        *pinyin_first_bit,
+                        *pinyin_all_bits,
+                    ) {
+                        return false;
+                    }
                     let name_str = index.arena.get_str(hot.name_loc, hot.name_len());
                     return matches_pinyin(name_str, needle);
                 }
@@ -994,6 +1055,13 @@ fn eval_leaf(
                 && !hot.is_ascii()
                 && let Some(needle) = pinyin_needle.as_deref()
             {
+                if !pinyin_mask_may_match(
+                    index.pinyin_mask_of(entry_id),
+                    *pinyin_first_bit,
+                    *pinyin_all_bits,
+                ) {
+                    return false;
+                }
                 let name_str = index.arena.get_str(hot.name_loc, hot.name_len());
                 return matches_pinyin(name_str, needle);
             }
@@ -1023,7 +1091,12 @@ fn eval_leaf(
             } else {
                 index.arena.get_str(hot.name_loc, hot.name_len())
             };
-            wildcard_match_str(text, pattern_chars, pattern_ascii.as_deref(), *case_sensitive)
+            wildcard_match_str(
+                text,
+                pattern_chars,
+                pattern_ascii.as_deref(),
+                *case_sensitive,
+            )
         }
         LeafPred::Regex { regex, match_path } => {
             let text = if *match_path {
@@ -1043,6 +1116,8 @@ pub struct CompiledQuery {
     pub dupe_mode: DupeMode,
     /// `child:<pattern>` clauses evaluated once per volume in O(N) into matching parent directory sets.
     child_matchers: Vec<MatcherCore>,
+    /// `parent:<path>` clauses pre-resolved per volume into matching parent entry sets.
+    parent_targets: Vec<(String, bool)>,
     /// Whether the AST contains at least one `content:<text>` predicate requiring lazy disk scanning.
     has_content: bool,
     pub highlight_terms: Vec<String>,
@@ -1057,6 +1132,7 @@ impl CompiledQuery {
             depth: 0,
             dupe_mode: DupeMode::None,
             child_matchers: Vec::new(),
+            parent_targets: Vec::new(),
             highlight_terms: Vec::new(),
         };
         let root = parser.parse_top_level();
@@ -1065,6 +1141,7 @@ impl CompiledQuery {
             root,
             dupe_mode: parser.dupe_mode,
             child_matchers: parser.child_matchers,
+            parent_targets: parser.parent_targets,
             has_content,
             highlight_terms: parser.highlight_terms,
         }
@@ -1078,6 +1155,7 @@ impl CompiledQuery {
                 root: self.root,
                 dupe_mode: DupeMode::None,
                 child_matchers: self.child_matchers,
+                parent_targets: self.parent_targets,
                 has_content: self.has_content,
                 highlight_terms: Vec::new(),
             },
@@ -1089,6 +1167,7 @@ impl CompiledQuery {
     pub fn is_match_all(&self) -> bool {
         self.dupe_mode == DupeMode::None
             && self.child_matchers.is_empty()
+            && self.parent_targets.is_empty()
             && !self.has_content
             && self.root.is_match_all()
     }
@@ -1105,6 +1184,9 @@ impl CompiledQuery {
         if index.hot_entry(entry_id).is_deleted() || index.is_virtual_container_root(entry_id) {
             return false;
         }
+        let parent_sets =
+            compute_parent_entry_sets(index, &self.parent_targets, &QueryCancelToken::never())
+                .unwrap_or_default();
         let mut path_ready = false;
         if self.has_content {
             let never = QueryCancelToken::never();
@@ -1113,6 +1195,7 @@ impl CompiledQuery {
                 entry_id,
                 pinyin_enabled,
                 child_sets,
+                &parent_sets,
                 path_scratch,
                 &mut path_ready,
                 &never,
@@ -1123,6 +1206,7 @@ impl CompiledQuery {
                 entry_id,
                 pinyin_enabled,
                 child_sets,
+                &parent_sets,
                 path_scratch,
                 &mut path_ready,
             )
@@ -1286,6 +1370,7 @@ struct Parser<'a> {
     depth: usize,
     dupe_mode: DupeMode,
     child_matchers: Vec<MatcherCore>,
+    parent_targets: Vec<(String, bool)>,
     highlight_terms: Vec<String>,
 }
 
@@ -1481,8 +1566,8 @@ impl<'a> Parser<'a> {
                 is_regex = true;
                 rest = after;
                 break;
-            } else if let Some(after) =
-                strip_prefix_ascii_ci(rest, "pinyin:").or_else(|| strip_prefix_ascii_ci(rest, "py:"))
+            } else if let Some(after) = strip_prefix_ascii_ci(rest, "pinyin:")
+                .or_else(|| strip_prefix_ascii_ci(rest, "py:"))
             {
                 force_pinyin = true;
                 rest = after;
@@ -1543,7 +1628,12 @@ impl<'a> Parser<'a> {
         if let Some(ext_spec) = strip_prefix_ascii_ci(rest, "ext:") {
             let exts: Vec<Vec<u8>> = ext_spec
                 .split([';', ','])
-                .map(|s| s.trim().trim_start_matches('.').as_bytes().to_ascii_lowercase())
+                .map(|s| {
+                    s.trim()
+                        .trim_start_matches('.')
+                        .as_bytes()
+                        .to_ascii_lowercase()
+                })
                 .filter(|v| !v.is_empty())
                 .collect();
             return if !exts.is_empty() {
@@ -1586,8 +1676,8 @@ impl<'a> Parser<'a> {
         }
 
         // Windows Attributes filter (`attrib:h`, `attrib:hs`, `attrib:r`).
-        if let Some(attr_spec) =
-            strip_prefix_ascii_ci(rest, "attrib:").or_else(|| strip_prefix_ascii_ci(rest, "attributes:"))
+        if let Some(attr_spec) = strip_prefix_ascii_ci(rest, "attrib:")
+            .or_else(|| strip_prefix_ascii_ci(rest, "attributes:"))
         {
             let mut mask = 0u32;
             for ch in attr_spec.chars() {
@@ -1619,8 +1709,8 @@ impl<'a> Parser<'a> {
         }
 
         // Folder depth (`depth:1`, `parents:<=3`).
-        if let Some(depth_spec) =
-            strip_prefix_ascii_ci(rest, "depth:").or_else(|| strip_prefix_ascii_ci(rest, "parents:"))
+        if let Some(depth_spec) = strip_prefix_ascii_ci(rest, "depth:")
+            .or_else(|| strip_prefix_ascii_ci(rest, "parents:"))
         {
             if depth_spec.trim().is_empty() {
                 return Expr::Leaf(LeafPred::MatchAll);
@@ -1686,10 +1776,9 @@ impl<'a> Parser<'a> {
                 .trim_end_matches('\\')
                 .to_string();
             let cu = !norm.is_ascii() && has_cased_unicode(&norm);
-            return Expr::Leaf(LeafPred::Parent {
-                target_normalized: norm,
-                has_cased_unicode: cu,
-            });
+            let slot = self.parent_targets.len();
+            self.parent_targets.push((norm, cu));
+            return Expr::Leaf(LeafPred::Parent { slot });
         }
 
         // Streaming file content search evaluated as a true AST node (supports `!content:` and `|`).
@@ -1772,12 +1861,18 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            let (pinyin_first_bit, pinyin_all_bits) = pinyin_needle
+                .as_deref()
+                .map(compute_needle_masks)
+                .unwrap_or((0, 0));
             Expr::Leaf(LeafPred::Name {
                 matcher,
                 whole_word,
                 force_pinyin,
                 allow_auto_pinyin,
                 pinyin_needle,
+                pinyin_first_bit,
+                pinyin_all_bits,
             })
         }
     }
@@ -1802,8 +1897,16 @@ fn parse_u64_range(spec: &str) -> Option<U64Range> {
         if a.is_empty() && b.is_empty() {
             return None;
         }
-        let min = if a.is_empty() { None } else { Some(a.parse().ok()?) };
-        let max = if b.is_empty() { None } else { Some(b.parse().ok()?) };
+        let min = if a.is_empty() {
+            None
+        } else {
+            Some(a.parse().ok()?)
+        };
+        let max = if b.is_empty() {
+            None
+        } else {
+            Some(b.parse().ok()?)
+        };
         return Some(U64Range { min, max });
     }
     if let Some(rest) = s.strip_prefix(">=") {
@@ -1851,13 +1954,48 @@ fn parse_size_spec(spec: &str) -> Option<U64Range> {
         return None;
     }
     match s.as_str() {
-        "empty" => return Some(U64Range { min: Some(0), max: Some(0) }),
-        "tiny" => return Some(U64Range { min: Some(1), max: Some(10 * 1024) }),
-        "small" => return Some(U64Range { min: Some(10 * 1024), max: Some(100 * 1024) }),
-        "medium" => return Some(U64Range { min: Some(100 * 1024), max: Some(1024 * 1024) }),
-        "large" => return Some(U64Range { min: Some(1024 * 1024), max: Some(16 * 1024 * 1024) }),
-        "huge" => return Some(U64Range { min: Some(16 * 1024 * 1024), max: Some(128 * 1024 * 1024) }),
-        "gigantic" => return Some(U64Range { min: Some(128 * 1024 * 1024), max: None }),
+        "empty" => {
+            return Some(U64Range {
+                min: Some(0),
+                max: Some(0),
+            });
+        }
+        "tiny" => {
+            return Some(U64Range {
+                min: Some(1),
+                max: Some(10 * 1024),
+            });
+        }
+        "small" => {
+            return Some(U64Range {
+                min: Some(10 * 1024),
+                max: Some(100 * 1024),
+            });
+        }
+        "medium" => {
+            return Some(U64Range {
+                min: Some(100 * 1024),
+                max: Some(1024 * 1024),
+            });
+        }
+        "large" => {
+            return Some(U64Range {
+                min: Some(1024 * 1024),
+                max: Some(16 * 1024 * 1024),
+            });
+        }
+        "huge" => {
+            return Some(U64Range {
+                min: Some(16 * 1024 * 1024),
+                max: Some(128 * 1024 * 1024),
+            });
+        }
+        "gigantic" => {
+            return Some(U64Range {
+                min: Some(128 * 1024 * 1024),
+                max: None,
+            });
+        }
         _ => {}
     }
 
@@ -2066,8 +2204,56 @@ fn compute_child_parent_sets(
     if matchers.is_empty() {
         return Some(Vec::new());
     }
+    let len = index.hot.len();
+    if len >= PARALLEL_THRESHOLD {
+        let num_chunks = len.div_ceil(PARALLEL_CHUNK_LEN);
+        let sets = (0..num_chunks)
+            .into_par_iter()
+            .fold(
+                || -> Vec<HashSet<u32>> { matchers.iter().map(|_| HashSet::new()).collect() },
+                |mut local, chunk_idx| {
+                    let start = chunk_idx * PARALLEL_CHUNK_LEN;
+                    let end = (start + PARALLEL_CHUNK_LEN).min(len);
+                    for id in start..end {
+                        if (id & (CANCEL_CHECK_STRIDE - 1)) == 0 && cancel.is_cancelled() {
+                            break;
+                        }
+                        let h = index.hot[id];
+                        if h.is_deleted() {
+                            continue;
+                        }
+                        let parent = index.parents[id];
+                        if parent == NO_PARENT {
+                            continue;
+                        }
+                        let bytes = index.arena.get_bytes(h.name_loc, h.name_len());
+                        let cased_uni = h.has_cased_unicode();
+                        for (slot, m) in matchers.iter().enumerate() {
+                            if m.matches(bytes, cased_uni) {
+                                local[slot].insert(parent);
+                            }
+                        }
+                    }
+                    local
+                },
+            )
+            .reduce(
+                || matchers.iter().map(|_| HashSet::new()).collect(),
+                |mut acc, part| {
+                    for (a, p) in acc.iter_mut().zip(part) {
+                        a.extend(p);
+                    }
+                    acc
+                },
+            );
+        if cancel.is_cancelled() {
+            return None;
+        }
+        return Some(sets);
+    }
+
     let mut sets: Vec<HashSet<u32>> = matchers.iter().map(|_| HashSet::new()).collect();
-    for id in 0..index.hot.len() {
+    for id in 0..len {
         if (id & (CANCEL_CHECK_STRIDE - 1)) == 0 && cancel.is_cancelled() {
             return None;
         }
@@ -2088,6 +2274,98 @@ fn compute_child_parent_sets(
         }
     }
     Some(sets)
+}
+
+/// Pre-resolves `parent:<path>` targets into matching parent entry ID sets for O(1) lookup during scan.
+fn compute_parent_entry_sets(
+    index: &VolumeIndex,
+    targets: &[(String, bool)],
+    cancel: &QueryCancelToken,
+) -> Option<Vec<ParentEntrySet>> {
+    if targets.is_empty() {
+        return Some(Vec::new());
+    }
+    let mount = index.identity.mount_point.as_str();
+    let orphan_label = if mount.is_empty() {
+        Cow::Borrowed("<orphan>")
+    } else {
+        Cow::Owned(format!(r"{mount}\<orphan>"))
+    };
+    let orphan_cu = !orphan_label.is_ascii() && has_cased_unicode(&orphan_label);
+
+    let mut sets = Vec::with_capacity(targets.len());
+    let mut active_indices = Vec::new();
+    for (i, (target, target_cu)) in targets.iter().enumerate() {
+        let mut set = ParentEntrySet::default();
+        if target.is_empty() {
+            set.match_root_no_parent = true;
+            sets.push(set);
+            continue;
+        }
+        if cmp_name_ci(&orphan_label, orphan_cu, target, *target_cu) == std::cmp::Ordering::Equal {
+            set.match_orphan = true;
+        }
+        // Drive-prefix fast-reject when the volume has a single drive mount point (e.g. "C:").
+        let tb = target.as_bytes();
+        let mb = mount.as_bytes();
+        if mb.len() >= 2
+            && mb[1] == b':'
+            && tb.len() >= 2
+            && tb[0].is_ascii_alphabetic()
+            && tb[1] == b':'
+            && !mb[0].eq_ignore_ascii_case(&tb[0])
+        {
+            sets.push(set);
+            continue;
+        }
+        active_indices.push(i);
+        sets.push(set);
+    }
+
+    if active_indices.is_empty() {
+        return Some(sets);
+    }
+
+    let mut path_scratch = String::new();
+    for id in 0..index.hot.len() {
+        if (id & (CANCEL_CHECK_STRIDE - 1)) == 0 && cancel.is_cancelled() {
+            return None;
+        }
+        let h = index.hot[id];
+        if h.is_deleted() || !h.is_dir() {
+            continue;
+        }
+        let eid = id as u32;
+        index.write_full_path(eid, &mut path_scratch);
+        let p_cu = !path_scratch.is_ascii() && has_cased_unicode(&path_scratch);
+        for &slot in &active_indices {
+            let (ref target, target_cu) = targets[slot];
+            if cmp_name_ci(&path_scratch, p_cu, target, target_cu) == std::cmp::Ordering::Equal {
+                sets[slot].dir_ids.insert(eid);
+            }
+        }
+    }
+    Some(sets)
+}
+
+#[inline]
+pub(crate) fn lowercase_key_cow<'a>(name: &'a str, stack_buf: &'a mut [u8; 256]) -> Cow<'a, str> {
+    if name.is_ascii() {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(name);
+        }
+        if name.len() <= stack_buf.len() {
+            for (dst, &src) in stack_buf[..name.len()].iter_mut().zip(name.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: ASCII lowercasing preserves UTF-8 validity.
+            let s = unsafe { std::str::from_utf8_unchecked(&stack_buf[..name.len()]) };
+            return Cow::Borrowed(s);
+        }
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Owned(name.to_lowercase())
+    }
 }
 
 /// Streams a regular file in bounded 64 KiB chunks (capped strictly by `.take(MAX_CONTENT_SCAN_BYTES)`)
@@ -2171,6 +2449,16 @@ pub fn search_volume_with_options(
     options: SearchOptions,
     cancel: &QueryCancelToken,
 ) -> SearchResult {
+    search_volume_with_options_and_exclusions(index, query, options, None, cancel)
+}
+
+pub(crate) fn search_volume_with_options_and_exclusions(
+    index: &VolumeIndex,
+    query: &CompiledQuery,
+    options: SearchOptions,
+    exclusions: Option<&ExclusionBitmap>,
+    cancel: &QueryCancelToken,
+) -> SearchResult {
     let started = Instant::now();
     if cancel.is_cancelled() {
         return SearchResult {
@@ -2186,7 +2474,8 @@ pub fn search_volume_with_options(
     let default_order =
         options.sort_col == SortColumn::Name && options.sort_order == SortOrder::Asc;
 
-    if query.is_match_all()
+    if exclusions.is_none()
+        && query.is_match_all()
         && default_order
         && !has_dirty
         && index.deleted_count == 0
@@ -2216,9 +2505,22 @@ pub fn search_volume_with_options(
             elapsed_us: started.elapsed().as_micros() as u64,
         };
     };
+    let Some(parent_sets) = compute_parent_entry_sets(index, &query.parent_targets, cancel) else {
+        return SearchResult {
+            hits: Vec::new(),
+            total_matches: 0,
+            cancelled: true,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        };
+    };
 
     let eval_stage1 = |eid: u32, path_scratch: &mut String| -> Option<(u32, bool)> {
         if index.hot_entry(eid).is_deleted() || index.is_virtual_container_root(eid) {
+            return None;
+        }
+        if let Some(bm) = exclusions
+            && bm.is_excluded(eid)
+        {
             return None;
         }
         if !query.has_content {
@@ -2228,6 +2530,7 @@ pub fn search_volume_with_options(
                 eid,
                 options.pinyin_enabled,
                 &child_sets,
+                &parent_sets,
                 path_scratch,
                 &mut path_ready,
             ) {
@@ -2242,6 +2545,7 @@ pub fn search_volume_with_options(
                 eid,
                 options.pinyin_enabled,
                 &child_sets,
+                &parent_sets,
                 path_scratch,
                 &mut path_ready,
             ) {
@@ -2400,6 +2704,7 @@ pub fn search_volume_with_options(
                     eid,
                     options.pinyin_enabled,
                     &child_sets,
+                    &parent_sets,
                     &mut scratch,
                     &mut path_ready,
                     cancel,
@@ -2427,16 +2732,29 @@ pub fn search_volume_with_options(
     match query.dupe_mode {
         DupeMode::None => {}
         DupeMode::Name => {
-            let mut counts: HashMap<String, u32> = HashMap::with_capacity(hits.len());
+            let mut counts: HashMap<Cow<'_, str>, u32> = HashMap::with_capacity(hits.len());
+            let mut stack_buf = [0u8; 256];
             for &id in &hits {
-                *counts.entry(index.name_of(id).to_lowercase()).or_insert(0) += 1;
+                let name = index.name_of(id);
+                let key = lowercase_key_cow(name, &mut stack_buf);
+                if let Some(cnt) = counts.get_mut(key.as_ref()) {
+                    *cnt += 1;
+                } else {
+                    let owned_key: Cow<'_, str> = if name.is_ascii() {
+                        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+                            Cow::Borrowed(name)
+                        } else {
+                            Cow::Owned(key.into_owned())
+                        }
+                    } else {
+                        Cow::Owned(key.into_owned())
+                    };
+                    counts.insert(owned_key, 1);
+                }
             }
             hits.retain(|&id| {
-                counts
-                    .get(&index.name_of(id).to_lowercase())
-                    .copied()
-                    .unwrap_or(0)
-                    > 1
+                let key = lowercase_key_cow(index.name_of(id), &mut stack_buf);
+                counts.get(key.as_ref()).copied().unwrap_or(0) > 1
             });
         }
         DupeMode::Size => {
@@ -2464,11 +2782,31 @@ pub fn search_volume_with_options(
         }
     }
 
-    if !default_order && hits.len() > 1 {
-        sort_volume_hits(index, &mut hits, options.sort_col, options.sort_order);
+    let total_matches = hits.len();
+    if options.limit == Some(0) {
+        hits.clear();
+        return SearchResult {
+            hits,
+            total_matches,
+            cancelled: false,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        };
     }
 
-    let total_matches = hits.len();
+    if !default_order && hits.len() > 1 {
+        let top_k = options
+            .limit
+            .map(|l| options.offset.saturating_add(l))
+            .filter(|&k| k > 0 && k <= 32_768 && k.saturating_mul(4) < hits.len());
+        sort_volume_hits(
+            index,
+            &mut hits,
+            options.sort_col,
+            options.sort_order,
+            top_k,
+        );
+    }
+
     if options.offset > 0 || options.limit.is_some() {
         let start = options.offset.min(total_matches);
         let end = options
@@ -2486,11 +2824,33 @@ pub fn search_volume_with_options(
     }
 }
 
-fn sort_volume_hits(index: &VolumeIndex, hits: &mut [u32], col: SortColumn, order: SortOrder) {
+fn sort_with_optional_top_k<T, F>(slice: &mut [T], top_k: Option<usize>, cmp: F)
+where
+    T: Send,
+    F: Fn(&T, &T) -> std::cmp::Ordering + Sync,
+{
+    if let Some(k) = top_k
+        && k > 0
+        && k < slice.len()
+    {
+        slice.select_nth_unstable_by(k - 1, &cmp);
+        slice[..k].sort_unstable_by(&cmp);
+    } else {
+        slice.par_sort_unstable_by(&cmp);
+    }
+}
+
+fn sort_volume_hits(
+    index: &VolumeIndex,
+    hits: &mut [u32],
+    col: SortColumn,
+    order: SortOrder,
+    top_k: Option<usize>,
+) {
     let desc = order == SortOrder::Desc;
     match col {
         SortColumn::Name => {
-            hits.par_sort_unstable_by(|&a, &b| {
+            sort_with_optional_top_k(hits, top_k, |&a, &b| {
                 let da = index.hot_entry(a).is_dir();
                 let db = index.hot_entry(b).is_dir();
                 match db.cmp(&da) {
@@ -2503,28 +2863,28 @@ fn sort_volume_hits(index: &VolumeIndex, hits: &mut [u32], col: SortColumn, orde
             });
         }
         SortColumn::Size => {
-            hits.par_sort_unstable_by(|&a, &b| {
+            sort_with_optional_top_k(hits, top_k, |&a, &b| {
                 let cmp = index.size_of(a).cmp(&index.size_of(b));
                 let ordered = if desc { cmp.reverse() } else { cmp };
                 ordered.then_with(|| a.cmp(&b))
             });
         }
         SortColumn::DateModified => {
-            hits.par_sort_unstable_by(|&a, &b| {
+            sort_with_optional_top_k(hits, top_k, |&a, &b| {
                 let cmp = index.mtime_of(a).cmp(&index.mtime_of(b));
                 let ordered = if desc { cmp.reverse() } else { cmp };
                 ordered.then_with(|| a.cmp(&b))
             });
         }
         SortColumn::DateCreated => {
-            hits.par_sort_unstable_by(|&a, &b| {
+            sort_with_optional_top_k(hits, top_k, |&a, &b| {
                 let cmp = index.ctime_of(a).cmp(&index.ctime_of(b));
                 let ordered = if desc { cmp.reverse() } else { cmp };
                 ordered.then_with(|| a.cmp(&b))
             });
         }
         SortColumn::Extension => {
-            hits.par_sort_unstable_by(|&a, &b| {
+            sort_with_optional_top_k(hits, top_k, |&a, &b| {
                 let ha = index.hot_entry(a);
                 let hb = index.hot_entry(b);
                 let ea = index.extension_of(a);
@@ -2540,7 +2900,7 @@ fn sort_volume_hits(index: &VolumeIndex, hits: &mut [u32], col: SortColumn, orde
             });
         }
         SortColumn::Attributes => {
-            hits.par_sort_unstable_by(|&a, &b| {
+            sort_with_optional_top_k(hits, top_k, |&a, &b| {
                 let cmp = index.file_attrs_of(a).cmp(&index.file_attrs_of(b));
                 let ordered = if desc { cmp.reverse() } else { cmp };
                 ordered.then_with(|| index.cmp_entries(a, b))
@@ -2567,7 +2927,7 @@ fn sort_volume_hits(index: &VolumeIndex, hits: &mut [u32], col: SortColumn, orde
                     (p, cu)
                 });
             }
-            hits.par_sort_unstable_by(|&a, &b| {
+            sort_with_optional_top_k(hits, top_k, |&a, &b| {
                 let (pa, ca) = parent_cache
                     .get(&key_for(a))
                     .map(|(s, c)| (s.as_str(), *c))
@@ -2615,10 +2975,37 @@ mod tests {
             entry(5, 5, ".", true, 0, today, old, FILE_ATTR_DIRECTORY),
             entry(10, 5, "Windows", true, 0, old, old, FILE_ATTR_DIRECTORY),
             entry(11, 10, "System32", true, 0, old, old, FILE_ATTR_DIRECTORY),
-            entry(12, 11, "notepad.exe", false, 200_000, old, old, FILE_ATTR_ARCHIVE),
-            entry(13, 11, "cmd.exe", false, 300_000, old, old, FILE_ATTR_ARCHIVE),
+            entry(
+                12,
+                11,
+                "notepad.exe",
+                false,
+                200_000,
+                old,
+                old,
+                FILE_ATTR_ARCHIVE,
+            ),
+            entry(
+                13,
+                11,
+                "cmd.exe",
+                false,
+                300_000,
+                old,
+                old,
+                FILE_ATTR_ARCHIVE,
+            ),
             entry(20, 5, "Docs", true, 0, today, today, FILE_ATTR_DIRECTORY),
-            entry(25, 20, "EmptySub", true, 0, today, today, FILE_ATTR_DIRECTORY),
+            entry(
+                25,
+                20,
+                "EmptySub",
+                true,
+                0,
+                today,
+                today,
+                FILE_ATTR_DIRECTORY,
+            ),
             entry(
                 21,
                 20,
@@ -2629,9 +3016,36 @@ mod tests {
                 today,
                 FILE_ATTR_ARCHIVE | FILE_ATTR_HIDDEN,
             ),
-            entry(22, 20, "ÜBER_notes.txt", false, 500, today, today, FILE_ATTR_ARCHIVE),
-            entry(23, 20, "Cargo.toml", false, 1200, today, today, FILE_ATTR_ARCHIVE),
-            entry(24, 10, "Cargo.toml", false, 1200, old, old, FILE_ATTR_ARCHIVE),
+            entry(
+                22,
+                20,
+                "ÜBER_notes.txt",
+                false,
+                500,
+                today,
+                today,
+                FILE_ATTR_ARCHIVE,
+            ),
+            entry(
+                23,
+                20,
+                "Cargo.toml",
+                false,
+                1200,
+                today,
+                today,
+                FILE_ATTR_ARCHIVE,
+            ),
+            entry(
+                24,
+                10,
+                "Cargo.toml",
+                false,
+                1200,
+                old,
+                old,
+                FILE_ATTR_ARCHIVE,
+            ),
         ];
         VolumeIndex::from_mft_entries(id, None, entries, 0).unwrap()
     }
@@ -2647,7 +3061,12 @@ mod tests {
         assert_eq!(index.name_of(r.hits[0]), "EmptySub");
 
         // `child:Cargo.toml` finds both Docs and Windows!
-        let r = search_volume(&index, &CompiledQuery::parse("child:Cargo.toml"), None, &token);
+        let r = search_volume(
+            &index,
+            &CompiledQuery::parse("child:Cargo.toml"),
+            None,
+            &token,
+        );
         assert_eq!(r.total_matches, 2);
 
         // `attrib:h` finds hidden docx.
@@ -2664,7 +3083,12 @@ mod tests {
         assert_eq!(r.total_matches, 2);
 
         // `startwith:note` and `endwith:.exe`.
-        let r = search_volume(&index, &CompiledQuery::parse("startwith:note endwith:.exe"), None, &token);
+        let r = search_volume(
+            &index,
+            &CompiledQuery::parse("startwith:note endwith:.exe"),
+            None,
+            &token,
+        );
         assert_eq!(r.total_matches, 1);
         assert_eq!(index.name_of(r.hits[0]), "notepad.exe");
 
@@ -2673,11 +3097,21 @@ mod tests {
         assert_eq!(r.total_matches, 1);
 
         // `dc:today` (date created).
-        let r = search_volume(&index, &CompiledQuery::parse("file: dc:today"), None, &token);
+        let r = search_volume(
+            &index,
+            &CompiledQuery::parse("file: dc:today"),
+            None,
+            &token,
+        );
         assert_eq!(r.total_matches, 3);
 
         // `folder: size:>1mb` works because folder sizes are computed recursively!
-        let r = search_volume(&index, &CompiledQuery::parse("folder: size:>1mb"), None, &token);
+        let r = search_volume(
+            &index,
+            &CompiledQuery::parse("folder: size:>1mb"),
+            None,
+            &token,
+        );
         assert!(r.hits.iter().any(|&id| index.name_of(id) == "Docs"));
     }
 
@@ -2719,7 +3153,12 @@ mod tests {
         assert!(r_all.cancelled);
         assert!(r_all.hits.is_empty());
 
-        let r_child = search_volume(&index, &CompiledQuery::parse("child:Cargo.toml"), None, &old_token);
+        let r_child = search_volume(
+            &index,
+            &CompiledQuery::parse("child:Cargo.toml"),
+            None,
+            &old_token,
+        );
         assert!(r_child.cancelled);
         assert!(r_child.hits.is_empty());
     }
@@ -2761,11 +3200,21 @@ mod tests {
         let token = QueryCancelToken::never();
 
         // Regex with alternation and capture group must not be split by lexer.
-        let r_re = search_volume(&index, &CompiledQuery::parse("regex:^(notepad|cmd)\\.exe$"), None, &token);
+        let r_re = search_volume(
+            &index,
+            &CompiledQuery::parse("regex:^(notepad|cmd)\\.exe$"),
+            None,
+            &token,
+        );
         assert_eq!(r_re.total_matches, 2);
 
         // Regex inside query grouping parens.
-        let r_grp = search_volume(&index, &CompiledQuery::parse("(regex:^note(pad)+\\.exe$ | exact:cmd.exe)"), None, &token);
+        let r_grp = search_volume(
+            &index,
+            &CompiledQuery::parse("(regex:^note(pad)+\\.exe$ | exact:cmd.exe)"),
+            None,
+            &token,
+        );
         assert_eq!(r_grp.total_matches, 2);
 
         // Mid-word parens in filenames.
@@ -2774,7 +3223,12 @@ mod tests {
         assert_eq!(index.name_of(r_mid.hits[0]), "test(1).txt");
 
         // Regex with character class containing `)` (including inside outer grouping parens).
-        let r_cls = search_volume(&index, &CompiledQuery::parse("regex:test\\(1[)]\\.txt"), None, &token);
+        let r_cls = search_volume(
+            &index,
+            &CompiledQuery::parse("regex:test\\(1[)]\\.txt"),
+            None,
+            &token,
+        );
         assert_eq!(r_cls.total_matches, 1);
         assert_eq!(index.name_of(r_cls.hits[0]), "test(1).txt");
 
@@ -2786,7 +3240,12 @@ mod tests {
         );
         assert_eq!(r_cls_grp.total_matches, 2);
 
-        let r_cls_neg = search_volume(&index, &CompiledQuery::parse("regex:^test\\([^)]+[)]\\.txt$"), None, &token);
+        let r_cls_neg = search_volume(
+            &index,
+            &CompiledQuery::parse("regex:^test\\([^)]+[)]\\.txt$"),
+            None,
+            &token,
+        );
         assert_eq!(r_cls_neg.total_matches, 1);
 
         // Stray unmatched `)` must NOT drop trailing query terms (`notepad) .exe` == `notepad .exe`).
@@ -2845,18 +3304,43 @@ mod tests {
         let token = QueryCancelToken::never();
 
         // `<0` and `>u64::MAX` must match nothing.
-        assert_eq!(search_volume(&index, &CompiledQuery::parse("size:<0"), None, &token).total_matches, 0);
-        assert_eq!(search_volume(&index, &CompiledQuery::parse("len:<0"), None, &token).total_matches, 0);
-        assert_eq!(search_volume(&index, &CompiledQuery::parse("depth:<0"), None, &token).total_matches, 0);
-        assert_eq!(search_volume(&index, &CompiledQuery::parse("childcount:<0"), None, &token).total_matches, 0);
         assert_eq!(
-            search_volume(&index, &CompiledQuery::parse("size:>18446744073709551615"), None, &token).total_matches,
+            search_volume(&index, &CompiledQuery::parse("size:<0"), None, &token).total_matches,
+            0
+        );
+        assert_eq!(
+            search_volume(&index, &CompiledQuery::parse("len:<0"), None, &token).total_matches,
+            0
+        );
+        assert_eq!(
+            search_volume(&index, &CompiledQuery::parse("depth:<0"), None, &token).total_matches,
+            0
+        );
+        assert_eq!(
+            search_volume(&index, &CompiledQuery::parse("childcount:<0"), None, &token)
+                .total_matches,
+            0
+        );
+        assert_eq!(
+            search_volume(
+                &index,
+                &CompiledQuery::parse("size:>18446744073709551615"),
+                None,
+                &token
+            )
+            .total_matches,
             0
         );
 
         // Invalid operand returns MatchNone so `!size:>abc` matches all entries instead of 0.
-        assert_eq!(search_volume(&index, &CompiledQuery::parse("size:>abc"), None, &token).total_matches, 0);
-        assert_eq!(search_volume(&index, &CompiledQuery::parse("len:a..b"), None, &token).total_matches, 0);
+        assert_eq!(
+            search_volume(&index, &CompiledQuery::parse("size:>abc"), None, &token).total_matches,
+            0
+        );
+        assert_eq!(
+            search_volume(&index, &CompiledQuery::parse("len:a..b"), None, &token).total_matches,
+            0
+        );
         assert_eq!(
             search_volume(&index, &CompiledQuery::parse("!size:>abc"), None, &token).total_matches,
             index.live_len()
@@ -2865,7 +3349,10 @@ mod tests {
         // `py:<digits>` and `case:py:<ascii>` work properly.
         let r_py_digits = search_volume(&index, &CompiledQuery::parse("py:2026"), None, &token);
         assert_eq!(r_py_digits.total_matches, 1);
-        assert_eq!(index.name_of(r_py_digits.hits[0]), "2026项目规划_Report.docx");
+        assert_eq!(
+            index.name_of(r_py_digits.hits[0]),
+            "2026项目规划_Report.docx"
+        );
 
         let r_case_py = search_volume(&index, &CompiledQuery::parse("case:py:xmgh"), None, &token);
         assert_eq!(r_case_py.total_matches, 1);
@@ -2897,12 +3384,22 @@ mod tests {
         let token = QueryCancelToken::never();
 
         // Streaming cross-chunk match.
-        let r_cross = search_volume(&idx, &CompiledQuery::parse("ext:bin content:cross_boundary_token"), None, &token);
+        let r_cross = search_volume(
+            &idx,
+            &CompiledQuery::parse("ext:bin content:cross_boundary_token"),
+            None,
+            &token,
+        );
         assert_eq!(r_cross.total_matches, 1);
         assert_eq!(idx.name_of(r_cross.hits[0]), "a.bin");
 
         // Non-UTF-8 file with Unicode case-insensitive content match.
-        let r_uni = search_volume(&idx, &CompiledQuery::parse("ext:bin content:über_secret"), None, &token);
+        let r_uni = search_volume(
+            &idx,
+            &CompiledQuery::parse("ext:bin content:über_secret"),
+            None,
+            &token,
+        );
         assert_eq!(r_uni.total_matches, 1);
         assert_eq!(idx.name_of(r_uni.hits[0]), "b.bin");
 

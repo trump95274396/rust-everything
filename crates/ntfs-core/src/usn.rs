@@ -87,9 +87,7 @@ pub enum UsnChange {
         timestamp: i64,
     },
     /// Hard links on `file_ref` changed; caller should re-read MFT record via `FSCTL_GET_NTFS_FILE_RECORD`.
-    HardLinkChanged {
-        file_ref: FileRef,
-    },
+    HardLinkChanged { file_ref: FileRef },
     /// Data or basic metadata changed (emitted on CLOSE to avoid write storms).
     MetadataChanged {
         file_ref: FileRef,
@@ -107,7 +105,9 @@ pub enum UsnChange {
 /// followed by zero or more variable-length `USN_RECORD_V2` / `USN_RECORD_V3` structures.
 pub fn parse_usn_buffer(buf: &[u8]) -> Result<(i64, Vec<UsnRecord>)> {
     if buf.len() < 8 {
-        return Err(NtfsError::InvalidUsnRecord("buffer shorter than 8-byte cursor"));
+        return Err(NtfsError::InvalidUsnRecord(
+            "buffer shorter than 8-byte cursor",
+        ));
     }
 
     let next_cursor = i64::from_le_bytes(buf[0..8].try_into().unwrap());
@@ -132,7 +132,9 @@ pub fn parse_usn_buffer(buf: &[u8]) -> Result<(i64, Vec<UsnRecord>)> {
         match major {
             2 => {
                 if slice.len() < 60 {
-                    return Err(NtfsError::InvalidUsnRecord("USN_RECORD_V2 shorter than 60 bytes"));
+                    return Err(NtfsError::InvalidUsnRecord(
+                        "USN_RECORD_V2 shorter than 60 bytes",
+                    ));
                 }
                 let file_ref = FileRef(u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap()));
                 let parent_ref = FileRef(u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap()));
@@ -164,7 +166,9 @@ pub fn parse_usn_buffer(buf: &[u8]) -> Result<(i64, Vec<UsnRecord>)> {
             }
             3 => {
                 if slice.len() < 76 {
-                    return Err(NtfsError::InvalidUsnRecord("USN_RECORD_V3 shorter than 76 bytes"));
+                    return Err(NtfsError::InvalidUsnRecord(
+                        "USN_RECORD_V3 shorter than 76 bytes",
+                    ));
                 }
                 // Low 64 bits of 128-bit FILE_ID_128 match NTFS 64-bit FRN.
                 let file_ref = FileRef(u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap()));
@@ -536,7 +540,9 @@ mod tests {
                 ..
             } if *op == root && on == "old_split.txt" && *new_parent_ref == dir2 && new_name == "new_split.txt"
         ));
-        assert!(matches!(&c2[1], UsnChange::MetadataChanged { name, .. } if name == "new_split.txt"));
+        assert!(
+            matches!(&c2[1], UsnChange::MetadataChanged { name, .. } if name == "new_split.txt")
+        );
         assert_eq!(normalizer.pending_renames_len(), 0);
     }
 
@@ -548,7 +554,16 @@ mod tests {
         // V2 with name_off = 58 (< 60)
         let mut buf = Vec::new();
         buf.extend_from_slice(&123i64.to_le_bytes());
-        push_usn_v2(&mut buf, file, root, 1, 1, reason::FILE_CREATE, FILE_ATTR_ARCHIVE, "a.txt");
+        push_usn_v2(
+            &mut buf,
+            file,
+            root,
+            1,
+            1,
+            reason::FILE_CREATE,
+            FILE_ATTR_ARCHIVE,
+            "a.txt",
+        );
         buf[8 + 0x3A..8 + 0x3C].copy_from_slice(&58u16.to_le_bytes());
         assert!(parse_usn_buffer(&buf).is_err());
 

@@ -65,7 +65,9 @@ impl NameArena {
                 return Err(EngineError::InvalidSnapshot("arena chunk exceeds 4 MiB"));
             }
             if std::str::from_utf8(chunk).is_err() {
-                return Err(EngineError::InvalidSnapshot("arena chunk contains invalid UTF-8"));
+                return Err(EngineError::InvalidSnapshot(
+                    "arena chunk contains invalid UTF-8",
+                ));
             }
         }
         Ok(Self {
@@ -184,7 +186,10 @@ mod tests {
         let (l2, n2) = arena.push("中文测试文档.docx").unwrap();
         assert_eq!(arena.get_str(l1, n1 as usize), "notepad.exe");
         assert_eq!(arena.get_str(l2, n2 as usize), "中文测试文档.docx");
-        assert_eq!(arena.used_bytes(), "notepad.exe".len() + "中文测试文档.docx".len());
+        assert_eq!(
+            arena.used_bytes(),
+            "notepad.exe".len() + "中文测试文档.docx".len()
+        );
     }
 
     #[test]

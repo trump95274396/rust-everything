@@ -1,9 +1,9 @@
 //! Native Windows file operations: Recycle Bin / Permanent Delete, Cut (`DROPEFFECT_MOVE`),
 //! Export (`.efu`/`.csv`/`.txt`), File/Folder pickers, and Single / Batch Regex Renamer.
 
+use crate::backend::GuiBackend;
 use crate::shell::to_wide_null;
 use crate::theme::ThemePalette;
-use index_engine::{ExportRow, export_csv, export_efu, export_txt};
 use regex::Regex;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -38,8 +38,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, ES_MULTILINE,
-    ES_READONLY, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, HMENU, IDC_ARROW, IDCANCEL, IDOK, IDYES,
+    ES_READONLY, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL, IDOK, IDYES,
     IsDialogMessageW, LoadCursorW, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW,
     PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW,
     ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
@@ -148,13 +148,20 @@ pub fn cut_files_to_clipboard(hwnd: HWND, paths: &[String]) -> bool {
 
 /// Resolves the output path and export format (`"efu"`, `"csv"`, or `"txt"`) from the user's
 /// picked path and `OPENFILENAMEW::nFilterIndex`.
-pub fn resolve_export_path_and_format(mut path: PathBuf, filter_index: u32) -> (PathBuf, &'static str) {
+pub fn resolve_export_path_and_format(
+    mut path: PathBuf,
+    filter_index: u32,
+) -> (PathBuf, &'static str) {
     let filter_ext = match filter_index {
         2 => "csv",
         3 => "txt",
         _ => "efu",
     };
-    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase) {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+    {
         Some(ref e) if e == "csv" => (path, "csv"),
         Some(ref e) if e == "txt" => (path, "txt"),
         Some(ref e) if e == "efu" => (path, "efu"),
@@ -166,8 +173,9 @@ pub fn resolve_export_path_and_format(mut path: PathBuf, filter_index: u32) -> (
     }
 }
 
-/// Prompts the user with a native Save File dialog to export search results as `.efu`, `.csv`, or `.txt`.
-pub fn export_results_dialog(hwnd: HWND, rows: &[ExportRow]) -> Result<Option<PathBuf>, String> {
+/// Prompts the user with a native Save File dialog and returns the picked output path
+/// without loading rows upfront, enabling unbounded off-thread streaming export.
+pub fn pick_export_path_dialog(hwnd: HWND) -> Option<PathBuf> {
     let filter: Vec<u16> =
         "Everything 文件列表 (*.efu)\0*.efu\0CSV 表格 (*.csv)\0*.csv\0纯文本路径 (*.txt)\0*.txt\0\0"
             .encode_utf16()
@@ -192,19 +200,17 @@ pub fn export_results_dialog(hwnd: HWND, rows: &[ExportRow]) -> Result<Option<Pa
 
     let picked = unsafe { GetSaveFileNameW(&mut ofn).as_bool() };
     if !picked {
-        return Ok(None);
+        return None;
     }
-    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let end = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
     let raw_path = PathBuf::from(String::from_utf16_lossy(&file_buf[..end]));
-    let (path, fmt) = resolve_export_path_and_format(raw_path.clone(), ofn.nFilterIndex);
+    let (path, _fmt) = resolve_export_path_and_format(raw_path.clone(), ofn.nFilterIndex);
 
-    // Since `lpstrDefExt` is null to avoid forcing `.efu` on CSV/TXT, confirm overwrite if appending
-    // the filter extension matched an already-existing file on disk.
     if path != raw_path && path.exists() {
-        let prompt = to_wide_null(&format!(
-            "文件已存在：\n{}\n\n是否覆盖？",
-            path.display()
-        ));
+        let prompt = to_wide_null(&format!("文件已存在：\n{}\n\n是否覆盖？", path.display()));
         let choice = unsafe {
             MessageBoxW(
                 Some(hwnd),
@@ -214,16 +220,11 @@ pub fn export_results_dialog(hwnd: HWND, rows: &[ExportRow]) -> Result<Option<Pa
             )
         };
         if choice != IDYES {
-            return Ok(None);
+            return None;
         }
     }
 
-    match fmt {
-        "csv" => export_csv(rows, &path).map_err(|e| e.to_string())?,
-        "txt" => export_txt(rows, &path).map_err(|e| e.to_string())?,
-        _ => export_efu(rows, &path).map_err(|e| e.to_string())?,
-    };
-    Ok(Some(path))
+    Some(path)
 }
 
 /// Prompts the user to pick an `.efu` file list to mount into the index.
@@ -247,7 +248,10 @@ pub fn open_efu_dialog(hwnd: HWND) -> Option<PathBuf> {
     };
 
     if unsafe { GetOpenFileNameW(&mut ofn).as_bool() } {
-        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
         Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
     } else {
         None
@@ -285,9 +289,10 @@ pub fn validate_new_filename(name: &str) -> Result<(), String> {
     if name.contains(['\\', '/', '\0']) {
         return Err("文件名不能包含路径分隔符（\\ 或 /）".into());
     }
-    if name.chars().any(|c| {
-        matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 0x20
-    }) {
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+    {
         return Err("文件名包含 Windows 非法字符 (< > : \" | ? *) 或控制字符".into());
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -509,6 +514,8 @@ const ID_REN_PREVIEW: usize = 3104;
 struct RenameModalState {
     paths: Vec<String>,
     single_mode: bool,
+    async_backend: Option<GuiBackend>,
+    notify_hwnd_raw: usize,
     find_edit: HWND,
     repl_edit: HWND,
     regex_chk: HWND,
@@ -545,18 +552,26 @@ impl RenameModalState {
         let find = read_hwnd_text(self.find_edit);
         let repl = read_hwnd_text(self.repl_edit);
         let use_re = unsafe { SendMessageW(self.regex_chk, BM_GETCHECK, None, None).0 != 0 };
-        let preview_txt = match compute_batch_renames(&self.paths, &find, &repl, use_re) {
-            Ok(pairs) => {
-                let mut buf = String::new();
-                for (old_p, new_p) in pairs.iter().take(200) {
-                    let o = old_p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    let n = new_p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    buf.push_str(&format!("{o}   →   {n}\r\n"));
+        let sample_len = self.paths.len().min(200);
+        let preview_txt =
+            match compute_batch_renames(&self.paths[..sample_len], &find, &repl, use_re) {
+                Ok(pairs) => {
+                    let mut buf = String::new();
+                    for (old_p, new_p) in &pairs {
+                        let o = old_p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        let n = new_p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        buf.push_str(&format!("{o}   →   {n}\r\n"));
+                    }
+                    if self.paths.len() > sample_len {
+                        buf.push_str(&format!(
+                            "...（仅预览前 {sample_len} 项，共 {} 项）",
+                            self.paths.len()
+                        ));
+                    }
+                    buf
                 }
-                buf
-            }
-            Err(e) => e,
-        };
+                Err(e) => e,
+            };
         Some((self.preview_edit, preview_txt))
     }
 
@@ -626,7 +641,13 @@ fn centered_pos(owner: HWND, w: i32, h: i32) -> (i32, i32) {
 }
 
 /// Shows a sleek single-item rename modal (when 1 item selected) or Batch Regex Renamer (when 2+ selected).
-pub fn show_rename_dialog(hwnd: HWND, paths: &[String], palette: ThemePalette) -> usize {
+/// Batches larger than 500 items execute on a background thread and report completion via `WM_APP_OP_DONE`.
+pub fn show_rename_dialog(
+    hwnd: HWND,
+    paths: &[String],
+    palette: ThemePalette,
+    async_backend: Option<GuiBackend>,
+) -> usize {
     if paths.is_empty() {
         return 0;
     }
@@ -697,6 +718,8 @@ pub fn show_rename_dialog(hwnd: HWND, paths: &[String], palette: ThemePalette) -
         let state_rc = Rc::new(RefCell::new(RenameModalState {
             paths: paths.to_vec(),
             single_mode,
+            async_backend,
+            notify_hwnd_raw: hwnd.0 as usize,
             find_edit: HWND::default(),
             repl_edit: HWND::default(),
             regex_chk: HWND::default(),
@@ -725,7 +748,12 @@ pub fn show_rename_dialog(hwnd: HWND, paths: &[String], palette: ThemePalette) -
                 Some(hinst.into()),
                 None,
             ) {
-                SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                SendMessageW(
+                    c,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
             }
         };
 
@@ -1107,8 +1135,7 @@ unsafe extern "system" fn rename_wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if ((id == ID_REN_FIND || id == ID_REN_REPL) && code == EN_CHANGE)
-                || id == ID_REN_REGEX
+            if ((id == ID_REN_FIND || id == ID_REN_REPL) && code == EN_CHANGE) || id == ID_REN_REGEX
             {
                 let preview = state_rc
                     .try_borrow()
@@ -1121,6 +1148,63 @@ unsafe extern "system" fn rename_wnd_proc(
                     }
                 }
             } else if id == ID_REN_OK {
+                let async_spec = state_rc.try_borrow().ok().and_then(|st| {
+                    if !st.single_mode && st.paths.len() > 500 && st.async_backend.is_some() {
+                        let find = read_hwnd_text(st.find_edit);
+                        let repl = read_hwnd_text(st.repl_edit);
+                        let use_re =
+                            unsafe { SendMessageW(st.regex_chk, BM_GETCHECK, None, None).0 != 0 };
+                        Some((
+                            st.paths.clone(),
+                            find,
+                            repl,
+                            use_re,
+                            st.async_backend.clone().unwrap(),
+                            st.notify_hwnd_raw,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((all_paths, find, repl, use_re, backend, notify_raw)) = async_spec {
+                    match compute_batch_renames(&all_paths, &find, &repl, use_re) {
+                        Ok(pairs) => {
+                            let _ = std::thread::Builder::new()
+                                .name("gui-batch-rename".into())
+                                .spawn(move || {
+                                    let outcome = execute_batch_renames(&pairs);
+                                    if let Some(err) = outcome.format_error_message() {
+                                        backend
+                                            .push_op_notification("批量重命名部分失败".into(), err);
+                                    } else {
+                                        backend.push_op_notification(
+                                            "批量重命名完成".into(),
+                                            format!("已成功重命名 {} 项。", outcome.succeeded),
+                                        );
+                                    }
+                                    crate::backend::post_ui(
+                                        notify_raw,
+                                        crate::backend::WM_APP_INDEX_READY,
+                                    );
+                                });
+                            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                                st.done = true;
+                            }
+                        }
+                        Err(err) => {
+                            let e = to_wide_null(&err);
+                            unsafe {
+                                MessageBoxW(
+                                    Some(hwnd),
+                                    PCWSTR(e.as_ptr()),
+                                    w!("重命名规则无效"),
+                                    MB_OK | MB_ICONWARNING,
+                                );
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 let outcome_opt = state_rc.try_borrow().ok().map(|st| st.execute_rename());
                 if let Some(outcome) = outcome_opt {
                     let err_msg = outcome.format_error_message();
@@ -1195,8 +1279,8 @@ mod tests {
             r"C:\photos\IMG_001.jpg".to_string(),
             r"C:\photos\IMG_002.jpg".to_string(),
         ];
-        let pairs = compute_batch_renames(&paths, r"^IMG_(\d+)\.jpg$", "trip_${n}_$1.jpg", true)
-            .unwrap();
+        let pairs =
+            compute_batch_renames(&paths, r"^IMG_(\d+)\.jpg$", "trip_${n}_$1.jpg", true).unwrap();
         assert_eq!(pairs[0].1, PathBuf::from(r"C:\photos\trip_1_001.jpg"));
         assert_eq!(pairs[1].1, PathBuf::from(r"C:\photos\trip_2_002.jpg"));
 
@@ -1227,7 +1311,10 @@ mod tests {
     #[test]
     fn test_batch_rename_extensionless_and_dollar_in_regex() {
         // Default template on extensionless file/folder must not leave a trailing '.'
-        let paths = vec![r"C:\docs\README".to_string(), r"C:\docs\Makefile".to_string()];
+        let paths = vec![
+            r"C:\docs\README".to_string(),
+            r"C:\docs\Makefile".to_string(),
+        ];
         let pairs = compute_batch_renames(&paths, "", "${stem}_${n}.${ext}", false).unwrap();
         assert_eq!(pairs[0].1, PathBuf::from(r"C:\docs\README_1"));
         assert_eq!(pairs[1].1, PathBuf::from(r"C:\docs\Makefile_2"));
@@ -1265,10 +1352,8 @@ mod tests {
         let missing = tmp.join("does_not_exist.txt");
         let target = tmp.join("target.txt");
         std::fs::write(&ok_src, b"data").unwrap();
-        let partial = execute_batch_renames(&[
-            (ok_src.clone(), ok_dst.clone()),
-            (missing.clone(), target),
-        ]);
+        let partial =
+            execute_batch_renames(&[(ok_src.clone(), ok_dst.clone()), (missing.clone(), target)]);
         assert_eq!(partial.succeeded, 1);
         assert_eq!(partial.errors.len(), 1);
         assert_eq!(

@@ -1,20 +1,111 @@
-use index_engine::{ExclusionRules, MultiVolumeEngine};
+use index_engine::MultiVolumeEngine;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
+#[cfg(not(windows))]
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Constant-time byte-slice comparison resistant to early-exit timing leaks.
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Dependency-free FIPS 180-4 SHA-256 digest used for fixed-length constant-time secret comparison.
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let compress = |h: &mut [u32; 8], block: &[u8]| {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            let off = i * 4;
+            *slot =
+                u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    };
+
+    let (chunks, rem) = data.as_chunks::<64>();
+    for blk in chunks {
+        compress(&mut h, blk);
+    }
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_bits = (data.len() as u64).wrapping_mul(8);
+    let pad_len = if rem.len() < 56 { 64 } else { 128 };
+    tail[pad_len - 8..pad_len].copy_from_slice(&total_bits.to_be_bytes());
+    compress(&mut h, &tail[..64]);
+    if pad_len == 128 {
+        compress(&mut h, &tail[64..128]);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Constant-time secret comparison over fixed 32-byte SHA-256 digests so neither byte content
+/// nor expected secret length creates an early-exit or length-threshold timing oracle.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff: u8 = u8::from(a.len() != b.len());
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
+    let da = sha256_digest(a);
+    let db = sha256_digest(b);
+    let mut diff: u8 = 0;
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
     }
     std::hint::black_box(diff) == 0
 }
@@ -31,52 +122,173 @@ pub fn verify_credentials(
     u_ok & p_ok
 }
 
-/// Bounded concurrency guard for TCP/IPC worker threads.
+type WorkerJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolState {
+    queue: VecDeque<WorkerJob>,
+    spawned: usize,
+    active: usize,
+    closed: bool,
+}
+
+/// Bounded reusable worker thread pool with immediate non-blocking admission control.
 #[derive(Clone)]
-pub struct ConnectionLimiter {
-    active: Arc<AtomicUsize>,
-    max: usize,
+pub struct WorkerPool {
+    inner: Arc<(Mutex<PoolState>, Condvar)>,
+    max_workers: usize,
+    name_prefix: &'static str,
 }
 
-pub struct ConnectionPermit {
-    active: Arc<AtomicUsize>,
-}
-
-impl Drop for ConnectionPermit {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-impl ConnectionLimiter {
-    pub fn new(max: usize) -> Self {
+impl WorkerPool {
+    pub fn new(name_prefix: &'static str, max_workers: usize) -> Self {
         Self {
-            active: Arc::new(AtomicUsize::new(0)),
-            max: max.max(1),
+            inner: Arc::new((
+                Mutex::new(PoolState {
+                    queue: VecDeque::new(),
+                    spawned: 0,
+                    active: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            max_workers: max_workers.max(1),
+            name_prefix,
         }
     }
 
-    pub fn try_acquire(&self) -> Option<ConnectionPermit> {
-        let mut cur = self.active.load(Ordering::Acquire);
-        loop {
-            if cur >= self.max {
-                return None;
-            }
-            match self.active.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(ConnectionPermit {
-                        active: Arc::clone(&self.active),
-                    });
-                }
-                Err(next) => cur = next,
+    /// Submits `job(arg)` if `active + queued < max_workers`; otherwise returns `Err(arg)` immediately
+    /// so callers can respond with `503` / `421` on the rejected socket without cloning handles.
+    pub fn try_execute_with<T: Send + 'static, F: FnOnce(T) + Send + 'static>(
+        &self,
+        arg: T,
+        job: F,
+    ) -> Result<(), T> {
+        let (lock, cv) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed || st.active + st.queue.len() >= self.max_workers {
+            return Err(arg);
+        }
+        st.queue.push_back(Box::new(move || job(arg)));
+        let should_spawn =
+            st.spawned < self.max_workers && (st.active + st.queue.len() > st.spawned);
+        if should_spawn {
+            st.spawned += 1;
+        }
+        drop(st);
+
+        if should_spawn {
+            let shared = Arc::clone(&self.inner);
+            let name = self.name_prefix;
+            if std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || worker_loop(shared))
+                .is_err()
+            {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.spawned = st.spawned.saturating_sub(1);
+                tracing::warn!(pool = name, "failed to spawn reusable worker thread");
             }
         }
+        cv.notify_one();
+        Ok(())
     }
+
+    /// Signals idle workers to exit without blocking on in-flight socket reads.
+    pub fn shutdown(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.queue.clear();
+        cv.notify_all();
+    }
+}
+
+fn worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>) {
+    let (lock, cv) = &*shared;
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+    loop {
+        let job = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(j) = st.queue.pop_front() {
+                    st.active += 1;
+                    break Some(j);
+                }
+                if st.closed {
+                    st.spawned = st.spawned.saturating_sub(1);
+                    break None;
+                }
+                let (next_st, timeout) = cv
+                    .wait_timeout(st, IDLE_TIMEOUT)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next_st;
+                if timeout.timed_out() && st.queue.is_empty() {
+                    st.spawned = st.spawned.saturating_sub(1);
+                    break None;
+                }
+            }
+        };
+        let Some(job) = job else {
+            return;
+        };
+        job();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.active = st.active.saturating_sub(1);
+    }
+}
+
+#[cfg(windows)]
+mod wsa_poll {
+    use std::net::{TcpListener, TcpStream};
+    use std::os::windows::io::AsRawSocket;
+
+    const POLLIN: i16 = 0x0300; // POLLRDNORM (0x0100) | POLLRDBAND (0x0200)
+
+    #[repr(C)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fdarray: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+    }
+
+    fn poll_raw_socket(raw: usize, timeout_ms: i32) -> bool {
+        let mut pfd = WsaPollFd {
+            fd: raw,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid socket descriptor for the duration of `WSAPoll`.
+        let rc = unsafe { WSAPoll(&mut pfd, 1, timeout_ms) };
+        rc > 0 && pfd.revents != 0
+    }
+
+    pub fn poll_listener_readable(listener: &TcpListener, timeout_ms: i32) -> bool {
+        poll_raw_socket(listener.as_raw_socket() as usize, timeout_ms)
+    }
+
+    pub fn poll_stream_readable(stream: &TcpStream, timeout_ms: i32) -> bool {
+        poll_raw_socket(stream.as_raw_socket() as usize, timeout_ms)
+    }
+}
+
+#[cfg(windows)]
+pub use wsa_poll::{poll_listener_readable, poll_stream_readable};
+
+#[cfg(not(windows))]
+pub fn poll_listener_readable(_listener: &TcpListener, timeout_ms: i32) -> bool {
+    std::thread::sleep(Duration::from_millis(timeout_ms.clamp(1, 50) as u64));
+    true
+}
+
+#[cfg(not(windows))]
+pub fn poll_stream_readable(_stream: &TcpStream, timeout_ms: i32) -> bool {
+    std::thread::sleep(Duration::from_millis(timeout_ms.clamp(1, 50) as u64));
+    true
 }
 
 /// Outcome of reading a single LF-delimited line with a strict upper bound on bytes.
@@ -164,7 +376,39 @@ pub fn validate_raw_local_path(raw: &str) -> Result<String, &'static str> {
     {
         return Err("parent directory '..' segments are forbidden");
     }
+    // Reject reserved Win32 DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
+    for seg in norm.split('\\').skip(1) {
+        if seg.is_empty() {
+            continue;
+        }
+        let stem = seg
+            .split('.')
+            .next()
+            .unwrap_or(seg)
+            .trim_end_matches([' ', '.']);
+        if is_reserved_dos_device_name(stem) {
+            return Err("reserved Windows device name is forbidden");
+        }
+    }
     Ok(norm)
+}
+
+#[inline]
+fn is_reserved_dos_device_name(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    if bytes.len() == 3 {
+        return stem.eq_ignore_ascii_case("CON")
+            || stem.eq_ignore_ascii_case("PRN")
+            || stem.eq_ignore_ascii_case("AUX")
+            || stem.eq_ignore_ascii_case("NUL");
+    }
+    if bytes.len() == 4 {
+        let prefix = &stem[..3];
+        let digit = bytes[3];
+        return (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && (b'1'..=b'9').contains(&digit);
+    }
+    false
 }
 
 /// Strips `\\?\` verbatim prefix from a canonicalized Windows path, rejecting `\\?\UNC\` or device paths.
@@ -180,10 +424,7 @@ pub fn strip_verbatim_local_prefix(s: &str) -> Option<String> {
         s
     };
     let b = cleaned.as_bytes();
-    if b.len() >= 2
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b.len() == 2 || b[2] == b'\\')
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\')
     {
         return Some(cleaned.to_string());
     }
@@ -212,7 +453,8 @@ pub fn path_is_within_root(candidate: &str, root: &str) -> bool {
 
 /// Checks whether a normalized local path is excluded by `ExclusionRules`,
 /// normalizing `/` -> `\`, ignoring empty fragments, and checking path boundaries.
-pub fn is_path_excluded(full_path: &str, rules: &ExclusionRules) -> bool {
+#[cfg(test)]
+pub fn is_path_excluded(full_path: &str, rules: &index_engine::ExclusionRules) -> bool {
     if rules.excluded_path_fragments.is_empty() {
         return false;
     }
@@ -269,13 +511,8 @@ pub fn resolve_and_open_indexed_file(
 ) -> Result<(File, std::fs::Metadata, PathBuf), FileAccessError> {
     let pre_norm = validate_raw_local_path(raw_path).map_err(FileAccessError::InvalidPath)?;
 
-    // Collect live indexed local volume roots (exclude offline `efu:` lists).
-    let live_roots: Vec<String> = engine
-        .statuses()
-        .into_iter()
-        .filter(|v| !v.volume_guid.starts_with("efu:"))
-        .map(|v| v.mount_point)
-        .collect();
+    // Reuse cached live local NTFS/folder volume roots (excludes offline `efu:` lists).
+    let live_roots = engine.cached_live_local_roots();
 
     if live_roots.is_empty() {
         return Err(FileAccessError::Forbidden("no indexed volumes available"));
@@ -287,7 +524,7 @@ pub fn resolve_and_open_indexed_file(
     // non-existence outside known roots to Forbidden to avoid an existence oracle.
     let mut pre_drive_match = false;
     let mut pre_within_root = false;
-    for r in &live_roots {
+    for r in live_roots.iter() {
         let r_bytes = r.as_bytes();
         let p_bytes = pre_norm.as_bytes();
         if r_bytes.len() >= 2
@@ -349,12 +586,7 @@ pub fn resolve_and_open_indexed_file(
     }
 
     // Enforce ExclusionRules on the canonicalized real path (and pre-normalized path).
-    let exclusions = engine.exclusions();
-    if engine.is_excluded(&canon_clean)
-        || engine.is_excluded(&pre_norm)
-        || is_path_excluded(&canon_clean, &exclusions)
-        || is_path_excluded(&pre_norm, &exclusions)
-    {
+    if engine.is_excluded(&canon_clean) || engine.is_excluded(&pre_norm) {
         return Err(FileAccessError::Forbidden("path is excluded by policy"));
     }
 
@@ -413,17 +645,7 @@ fn percent_encode_rfc5987(s: &str) -> String {
         let is_attr_char = b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'!' | b'#'
-                    | b'$'
-                    | b'&'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
             );
         if is_attr_char {
             out.push(b as char);
@@ -576,7 +798,10 @@ pub fn atomic_write_protected_file(path: &Path, content: &[u8]) -> io::Result<()
             None,
         )
     };
-    let create_err = create_res.as_ref().err().map(|e| io::Error::other(e.to_string()));
+    let create_err = create_res
+        .as_ref()
+        .err()
+        .map(|e| io::Error::other(e.to_string()));
 
     if !sd.0.is_null() {
         // SAFETY: Frees security descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
@@ -637,7 +862,9 @@ pub fn atomic_write_protected_file(path: &Path, content: &[u8]) -> io::Result<()
         (*info).Anonymous.ReplaceIfExists = 1;
         (*info).RootDirectory = HANDLE::default();
         (*info).FileNameLength = name_bytes as u32;
-        let dst_ptr = (rename_buf.as_mut_ptr().cast::<u8>()).add(header_off).cast::<u16>();
+        let dst_ptr = (rename_buf.as_mut_ptr().cast::<u8>())
+            .add(header_off)
+            .cast::<u16>();
         std::ptr::copy_nonoverlapping(dst_u16.as_ptr(), dst_ptr, dst_u16.len());
         *dst_ptr.add(dst_u16.len()) = 0;
 
@@ -660,14 +887,38 @@ pub fn atomic_write_protected_file(path: &Path, content: &[u8]) -> io::Result<()
     atomic_write_file(path, content)
 }
 
+/// Writes `s` to `w`, replacing `\r`, `\n`, and `\0` with spaces without allocating.
+pub fn write_sanitized_single_line<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\r' || b == b'\n' || b == 0 {
+            if idx > start {
+                w.write_all(&bytes[start..idx])?;
+            }
+            w.write_all(b" ")?;
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        w.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
 /// Strips `\r`, `\n`, and `\0` to prevent CRLF protocol/header injection.
 pub fn sanitize_single_line(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\r' | '\n' | '\0' => ' ',
-            other => other,
-        })
-        .collect()
+    if !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -677,6 +928,15 @@ mod tests {
 
     #[test]
     fn test_constant_time_eq_and_verify() {
+        let to_hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            to_hex(sha256_digest(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(sha256_digest(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"sec"));
@@ -706,7 +966,10 @@ mod tests {
 
         // Endless line without LF must return TooLong without allocating more than max_bytes + 1.
         let mut huge = Cursor::new(vec![b'A'; 4096]);
-        assert_eq!(read_bounded_line(&mut huge, 128).unwrap(), BoundedLine::TooLong);
+        assert_eq!(
+            read_bounded_line(&mut huge, 128).unwrap(),
+            BoundedLine::TooLong
+        );
     }
 
     #[test]
@@ -723,7 +986,19 @@ mod tests {
         assert!(validate_raw_local_path(r"C:\test.txt:ads").is_err());
         assert!(validate_raw_local_path(r"C:\allowed\..\outside\secret.txt").is_err());
         assert!(validate_raw_local_path("C:/allowed/../outside/secret.txt").is_err());
+        assert!(validate_raw_local_path(r"C:\dir\CON").is_err());
+        assert!(validate_raw_local_path(r"C:\dir\nul.txt").is_err());
+        assert!(validate_raw_local_path(r"C:\COM1.log").is_err());
+        assert!(validate_raw_local_path(r"C:\dir\LPT9 .txt").is_err());
 
+        assert_eq!(
+            validate_raw_local_path(r"C:\dir\console.txt").unwrap(),
+            r"C:\dir\console.txt"
+        );
+        assert_eq!(
+            validate_raw_local_path(r"C:\dir\compile.rs").unwrap(),
+            r"C:\dir\compile.rs"
+        );
         assert_eq!(
             validate_raw_local_path(r"C:\Users\Alice\doc.txt").unwrap(),
             r"C:\Users\Alice\doc.txt"
@@ -738,15 +1013,14 @@ mod tests {
     fn test_path_boundary_and_exclusion_matching() {
         assert!(path_is_within_root(r"C:\Windows\win.ini", "C:"));
         assert!(path_is_within_root(r"D:\Shared\doc.txt", r"D:\Shared"));
-        assert!(!path_is_within_root(r"D:\SharedSecret\doc.txt", r"D:\Shared"));
+        assert!(!path_is_within_root(
+            r"D:\SharedSecret\doc.txt",
+            r"D:\Shared"
+        ));
         assert!(!path_is_within_root(r"E:\doc.txt", "C:"));
 
-        let rules = ExclusionRules {
-            excluded_path_fragments: vec![
-                "".into(),
-                r"\secret\".into(),
-                r"C:\Private".into(),
-            ],
+        let rules = index_engine::ExclusionRules {
+            excluded_path_fragments: vec!["".into(), r"\secret\".into(), r"C:\Private".into()],
         };
         assert!(is_path_excluded(r"C:\work\secret\keys.txt", &rules));
         assert!(is_path_excluded(r"C:\Private\a.txt", &rules));

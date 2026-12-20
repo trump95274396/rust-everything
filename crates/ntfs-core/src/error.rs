@@ -6,7 +6,9 @@ pub enum NtfsError {
     #[error("invalid MFT record header: {0}")]
     InvalidMftRecord(&'static str),
 
-    #[error("USA multi-sector fixup mismatch at sector {sector}: expected {expected:#06x}, found {actual:#06x}")]
+    #[error(
+        "USA multi-sector fixup mismatch at sector {sector}: expected {expected:#06x}, found {actual:#06x}"
+    )]
     FixupMismatch {
         sector: usize,
         expected: u16,
@@ -22,13 +24,17 @@ pub enum NtfsError {
     #[error("volume '{volume}' is not NTFS (filesystem: {fs_name})")]
     NotNtfs { volume: String, fs_name: String },
 
-    #[error("access denied opening volume '{volume}'; run from an elevated (Administrator) terminal or Windows Service")]
+    #[error(
+        "access denied opening volume '{volume}'; run from an elevated (Administrator) terminal or Windows Service"
+    )]
     AccessDenied { volume: String },
 
     #[error("USN journal is not active on volume '{volume}'")]
     JournalNotActive { volume: String },
 
-    #[error("USN journal was wrapped, deleted, or reset on volume '{volume}' (full $MFT rescan required)")]
+    #[error(
+        "USN journal was wrapped, deleted, or reset on volume '{volume}' (full $MFT rescan required)"
+    )]
     JournalReset { volume: String },
 
     #[error("Win32 API '{op}' failed with error code {code} ({code:#010x}): {message}")]

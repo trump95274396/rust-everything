@@ -1,31 +1,36 @@
 use crate::etp_server::{EtpServerConfig, spawn_etp_server};
 use crate::http_server::{HttpServerConfig, spawn_http_server};
 use crate::security::{
-    ConnectionLimiter, atomic_write_file, atomic_write_protected_file,
-    strip_verbatim_local_prefix, validate_raw_local_path,
-};
-use index_engine::{
-    ExclusionRules, MultiVolumeEngine, SearchOptions, SortColumn, SortOrder, VolumeIndex,
-    import_efu, load_snapshot, save_snapshot, scan_directory_tree,
+    WorkerPool, atomic_write_file, atomic_write_protected_file, strip_verbatim_local_prefix,
+    validate_raw_local_path,
 };
 #[cfg(windows)]
 use index_engine::watch_directory_changes;
+use index_engine::{
+    ExclusionRules, GlobalEntryId, MultiVolumeEngine, QueryCoordinator, SearchOptions, SortColumn,
+    SortOrder, VolumeIndex, folder_volume_guid, import_efu, load_snapshot, prepare_snapshot,
+    save_snapshot, scan_directory_tree, write_prepared_snapshot,
+};
 use ipc_protocol::{
     DEFAULT_PIPE_NAME, IpcRequest, IpcResponse, IpcRow, IpcVolumeStat, MAX_EXCLUSION_RULES,
     PipeCancelToken, PipeClientContext, PipeServerInstance,
 };
 use ntfs_core::{
-    MftAssembleOptions, NtfsError, NtfsVolume, UsnCancelHandle, VolumeIdentity,
+    FileRef, MftAssembleOptions, MftEntry, NtfsError, NtfsVolume, UsnCancelHandle, VolumeIdentity,
     enumerate_ntfs_volumes, normalize_usn_records,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const MAX_IPC_CONNECTIONS: usize = 64;
+const PIPE_ACCEPT_INSTANCES: usize = 4;
+const IPC_CACHE_MAX_IDS: usize = 2_000_000;
+const CHECKPOINT_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const CHECKPOINT_DIRTY_AGE: Duration = Duration::from_secs(300);
 const NON_ELEVATED_RESCAN_COOLDOWN: Duration = Duration::from_secs(5);
 const STATE_FILE_NAME: &str = "service-state.ini";
 pub const AUTH_FILE_NAME: &str = "service-auth.conf";
@@ -156,8 +161,12 @@ pub fn save_auth_file(
     etp_auth: Option<&(String, String)>,
 ) -> Result<(), String> {
     let out = format_auth_file_contents(http_auth, etp_auth);
-    atomic_write_protected_file(path, out.as_bytes())
-        .map_err(|e| format!("failed to write protected auth file {}: {e}", path.display()))
+    atomic_write_protected_file(path, out.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write protected auth file {}: {e}",
+            path.display()
+        )
+    })
 }
 
 pub type AuthPair = (String, String);
@@ -256,6 +265,12 @@ fn contains_path_ci(list: &[PathBuf], target: &Path) -> bool {
         .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&t))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DirtyVolumeEntry {
+    pub first_dirty_at: Instant,
+    pub generation: u64,
+}
+
 pub(crate) struct RuntimeContext {
     pub engine: MultiVolumeEngine,
     pub cache_dir: PathBuf,
@@ -263,10 +278,29 @@ pub(crate) struct RuntimeContext {
     pub rescan_lock: Mutex<()>,
     pub last_rescan: Mutex<Option<Instant>>,
     pub snapshot_lock: Mutex<()>,
+    pub dirty_seq: AtomicU64,
+    pub dirty_volumes: Mutex<HashMap<String, DirtyVolumeEntry>>,
     pub persisted_state: Mutex<PersistedServiceState>,
     pub watched_ntfs_guids: Mutex<HashSet<String>>,
     pub watched_folders: Mutex<HashSet<String>>,
     pub watcher_handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct IpcSessionState {
+    coordinator: QueryCoordinator,
+    cached_search: Option<CachedIpcSearch>,
+}
+
+struct CachedIpcSearch {
+    query: String,
+    sort_col: u8,
+    sort_desc: bool,
+    pinyin_enabled: bool,
+    index_version: u64,
+    volume_epochs: Arc<[u64]>,
+    total_matches: usize,
+    hits: Vec<GlobalEntryId>,
 }
 
 /// RAII guard removing a watcher key from its registry set whenever the watcher thread exits
@@ -296,15 +330,57 @@ impl Drop for WatcherRegistryGuard {
 }
 
 impl RuntimeContext {
+    fn mark_volume_dirty(&self, guid: &str) -> u64 {
+        let generation = self.dirty_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut dirty = self.dirty_volumes.lock().unwrap_or_else(|e| e.into_inner());
+        dirty
+            .entry(guid.to_string())
+            .and_modify(|e| e.generation = generation)
+            .or_insert_with(|| DirtyVolumeEntry {
+                first_dirty_at: Instant::now(),
+                generation,
+            });
+        generation
+    }
+
+    fn current_volume_dirty_gen(&self, guid: &str) -> Option<u64> {
+        self.dirty_volumes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(guid)
+            .map(|e| e.generation)
+    }
+
+    fn clear_volume_dirty_if_gen(&self, guid: &str, expected_gen: u64) -> bool {
+        let mut dirty = self.dirty_volumes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = dirty.get_mut(guid) {
+            if entry.generation == expected_gen {
+                dirty.remove(guid);
+                true
+            } else {
+                entry.first_dirty_at = Instant::now();
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    fn clear_volume_dirty(&self, guid: &str) {
+        let mut dirty = self.dirty_volumes.lock().unwrap_or_else(|e| e.into_inner());
+        dirty.remove(guid);
+    }
+
     fn state_path(&self) -> PathBuf {
         self.cache_dir.join(STATE_FILE_NAME)
     }
 
-    fn save_snapshot_serialized(&self, vol: &mut VolumeIndex, db_path: &Path) -> index_engine::Result<index_engine::SnapshotIoStats> {
-        let _guard = self
-            .snapshot_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    fn save_snapshot_serialized(
+        &self,
+        vol: &mut VolumeIndex,
+        db_path: &Path,
+    ) -> index_engine::Result<index_engine::SnapshotIoStats> {
+        let _guard = self.snapshot_lock.lock().unwrap_or_else(|e| e.into_inner());
         save_snapshot(vol, db_path)
     }
 
@@ -329,17 +405,19 @@ impl RuntimeContext {
         let ctx = Arc::clone(self);
         let guid_on_err = volume_guid.clone();
         let thread_name = format!("usn-watch-{drive}");
-        match std::thread::Builder::new().name(thread_name).spawn(move || {
-            watch_ntfs_loop(
-                volume_guid,
-                drive,
-                volume_idx,
-                journal_id,
-                start_usn,
-                record_size,
-                ctx,
-            );
-        }) {
+        match std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                watch_ntfs_loop(
+                    volume_guid,
+                    drive,
+                    volume_idx,
+                    journal_id,
+                    start_usn,
+                    record_size,
+                    ctx,
+                );
+            }) {
             Ok(jh) => {
                 self.watcher_handles
                     .lock()
@@ -424,7 +502,8 @@ pub fn run_service_runtime_with_hooks(
 
     // Bind initial Named Pipe FIRST (`FILE_FLAG_FIRST_PIPE_INSTANCE`, fail closed if squatted)
     // before spawning any NTFS/folder watchers or HTTP/ETP threads so early failure leaks nothing.
-    let pipe_cancel = PipeCancelToken::new().map_err(|e| format!("create pipe cancel token: {e}"))?;
+    let pipe_cancel =
+        PipeCancelToken::new().map_err(|e| format!("create pipe cancel token: {e}"))?;
     let initial_pipe = PipeServerInstance::create_first(&config.pipe_name).map_err(|e| {
         format!(
             "failed to create initial Named Pipe {} (another instance or squat active?): {e}",
@@ -465,6 +544,8 @@ pub fn run_service_runtime_with_hooks(
         rescan_lock: Mutex::new(()),
         last_rescan: Mutex::new(None),
         snapshot_lock: Mutex::new(()),
+        dirty_seq: AtomicU64::new(0),
+        dirty_volumes: Mutex::new(HashMap::new()),
         persisted_state: Mutex::new(persisted),
         watched_ntfs_guids: Mutex::new(HashSet::new()),
         watched_folders: Mutex::new(HashSet::new()),
@@ -475,12 +556,13 @@ pub fn run_service_runtime_with_hooks(
     if !cancel.is_cancelled() {
         match enumerate_ntfs_volumes() {
             Ok(vols) => {
-                for (v_idx, vol_id) in vols.into_iter().enumerate() {
+                for vol_id in vols {
                     if cancel.is_cancelled() {
                         tracing::info!("shutdown requested during initial NTFS scan");
                         break;
                     }
-                    match load_or_scan_ntfs(&vol_id, v_idx as u8, &ctx) {
+                    let v_id = engine.allocate_volume_id_for_guid(&vol_id.volume_guid);
+                    match load_or_scan_ntfs(&vol_id, v_id, &ctx) {
                         Ok((index, record_size)) => {
                             let journal_id = index.usn_journal_id();
                             let start_usn = index.last_usn();
@@ -494,7 +576,7 @@ pub fn run_service_runtime_with_hooks(
                                 ctx.spawn_ntfs_watcher_if_needed(
                                     guid,
                                     mount,
-                                    v_idx as u8,
+                                    v_id,
                                     jid,
                                     usn,
                                     record_size,
@@ -516,7 +598,8 @@ pub fn run_service_runtime_with_hooks(
         if cancel.is_cancelled() {
             break;
         }
-        let vol_idx = engine.volume_count() as u8;
+        let folder_guid = folder_volume_guid(folder);
+        let vol_idx = engine.allocate_volume_id_for_guid(&folder_guid);
         match scan_directory_tree(folder, vol_idx, None) {
             Ok(idx) => {
                 tracing::info!(folder = %folder.display(), entries = idx.live_len(), "folder indexed");
@@ -532,7 +615,9 @@ pub fn run_service_runtime_with_hooks(
         if cancel.is_cancelled() {
             break;
         }
-        match import_efu(efu_path, engine.volume_count() as u8) {
+        let efu_guid = format!("efu:{}", efu_path.display());
+        let vol_idx = engine.allocate_volume_id_for_guid(&efu_guid);
+        match import_efu(efu_path, vol_idx) {
             Ok(idx) => {
                 tracing::info!(efu = %efu_path.display(), entries = idx.live_len(), "EFU file list loaded");
                 engine.upsert_volume(idx);
@@ -586,106 +671,147 @@ pub fn run_service_runtime_with_hooks(
         None
     };
 
-    // 5. Run cancellable overlapped Named Pipe accept loop with bounded worker concurrency.
-    let pipe_name = config.pipe_name.clone();
-    let pipe_ctx = Arc::clone(&ctx);
-    let pipe_cancel_loop = pipe_cancel.clone();
-    let pipe_limiter = ConnectionLimiter::new(MAX_IPC_CONNECTIONS);
-    let pipe_thread = match std::thread::Builder::new()
-        .name("ipc-pipe-accept".into())
-        .spawn(move || {
-            let mut next_server: Option<PipeServerInstance> = Some(initial_pipe);
-            while !pipe_cancel_loop.is_cancelled() {
-                let server = match next_server.take() {
-                    Some(s) => s,
-                    None => match PipeServerInstance::create(&pipe_name) {
-                        Ok(s) => s,
+    // 5. Run 4 pre-created cancellable overlapped Named Pipe accept loops sharing a bounded reusable WorkerPool.
+    let pipe_pool = WorkerPool::new("ipc-pipe-worker", MAX_IPC_CONNECTIONS);
+    let mut initial_pipes: Vec<PipeServerInstance> = Vec::with_capacity(PIPE_ACCEPT_INSTANCES);
+    initial_pipes.push(initial_pipe);
+    for _ in 1..PIPE_ACCEPT_INSTANCES {
+        if let Ok(extra) = PipeServerInstance::create(&config.pipe_name) {
+            initial_pipes.push(extra);
+        }
+    }
+
+    let mut pipe_threads: Vec<JoinHandle<()>> = Vec::with_capacity(initial_pipes.len());
+    let mut spawn_err: Option<String> = None;
+    for (slot_idx, first_server) in initial_pipes.into_iter().enumerate() {
+        let pipe_name = config.pipe_name.clone();
+        let pipe_ctx = Arc::clone(&ctx);
+        let pipe_cancel_loop = pipe_cancel.clone();
+        let pool_clone = pipe_pool.clone();
+        match std::thread::Builder::new()
+            .name(format!("ipc-pipe-accept-{slot_idx}"))
+            .spawn(move || {
+                let mut next_server: Option<PipeServerInstance> = Some(first_server);
+                while !pipe_cancel_loop.is_cancelled() {
+                    let server = match next_server.take() {
+                        Some(s) => s,
+                        None => match PipeServerInstance::create(&pipe_name) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!(error = %e, "failed to create Named Pipe instance");
+                                if cancel_aware_sleep(&pipe_ctx.cancel, Duration::from_millis(250))
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        },
+                    };
+
+                    match server.accept_cancellable(&pipe_cancel_loop) {
+                        Ok(true) => {}
+                        Ok(false) => break,
                         Err(e) => {
-                            tracing::error!(error = %e, "failed to create Named Pipe instance");
-                            if cancel_aware_sleep(&pipe_ctx.cancel, Duration::from_millis(250)) {
+                            if pipe_cancel_loop.is_cancelled() {
                                 break;
                             }
+                            tracing::debug!(error = %e, "Named Pipe accept returned error");
                             continue;
                         }
-                    },
-                };
+                    }
 
-                match server.accept_cancellable(&pipe_cancel_loop) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        if pipe_cancel_loop.is_cancelled() {
-                            break;
-                        }
-                        tracing::debug!(error = %e, "Named Pipe accept returned error");
-                        continue;
+                    if pipe_cancel_loop.is_cancelled() {
+                        break;
+                    }
+
+                    // Pre-create replacement instance before handing off `server`.
+                    if let Ok(replacement) = PipeServerInstance::create(&pipe_name) {
+                        next_server = Some(replacement);
+                    }
+
+                    let worker_ctx = Arc::clone(&pipe_ctx);
+                    let worker_cancel = pipe_cancel_loop.clone();
+                    if let Err(dropped_server) =
+                        pool_clone.try_execute_with(server, move |server| {
+                            let mut session = IpcSessionState::default();
+                            server.serve_loop_with_client_ctx(
+                                Some(&worker_cancel),
+                                |req, client_ctx| {
+                                    handle_ipc_request_with_session(
+                                        req,
+                                        client_ctx,
+                                        &worker_ctx,
+                                        &mut session,
+                                    )
+                                },
+                            );
+                        })
+                    {
+                        tracing::warn!(
+                            "IPC connection limit ({MAX_IPC_CONNECTIONS}) reached; dropping client"
+                        );
+                        drop(dropped_server);
                     }
                 }
-
-                if pipe_cancel_loop.is_cancelled() {
-                    break;
-                }
-
-                // Pre-create the replacement pipe instance BEFORE handing off `server`,
-                // ensuring instance count never drops to zero (blocks mid-run pipe squatting).
-                if let Ok(replacement) = PipeServerInstance::create(&pipe_name) {
-                    next_server = Some(replacement);
-                }
-
-                let Some(permit) = pipe_limiter.try_acquire() else {
-                    tracing::warn!("IPC connection limit ({MAX_IPC_CONNECTIONS}) reached; dropping client");
-                    drop(server);
-                    continue;
-                };
-
-                let worker_ctx = Arc::clone(&pipe_ctx);
-                let worker_cancel = pipe_cancel_loop.clone();
-                if std::thread::Builder::new()
-                    .name("ipc-pipe-worker".into())
-                    .spawn(move || {
-                        let _permit = permit;
-                        server.serve_loop_with_client_ctx(Some(&worker_cancel), |req, client_ctx| {
-                            handle_ipc_request(req, client_ctx, &worker_ctx)
-                        });
-                    })
-                    .is_err()
-                {
-                    tracing::warn!("failed to spawn IPC worker thread");
-                }
+            }) {
+            Ok(h) => pipe_threads.push(h),
+            Err(e) => {
+                spawn_err = Some(e.to_string());
+                break;
             }
-        }) {
-        Ok(h) => h,
-        Err(e) => {
-            // Cancel and join all already-started servers/watchers before propagating error.
-            stop_flag.store(true, Ordering::SeqCst);
-            cancel.cancel();
-            pipe_cancel.cancel();
-            if let Some(h) = http_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = etp_handle {
-                let _ = h.join();
-            }
-            join_all_watchers(&ctx);
-            return Err(e.to_string());
         }
-    };
+    }
+
+    if let Some(err) = spawn_err {
+        stop_flag.store(true, Ordering::SeqCst);
+        cancel.cancel();
+        pipe_cancel.cancel();
+        pipe_pool.shutdown();
+        for h in pipe_threads {
+            let _ = h.join();
+        }
+        if let Some(h) = http_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = etp_handle {
+            let _ = h.join();
+        }
+        join_all_watchers(&ctx);
+        return Err(err);
+    }
+
+    // 5b. Background 60s checkpoint task flushing volumes dirty for >= 5 minutes using two-phase snapshots.
+    let ckpt_ctx = Arc::clone(&ctx);
+    let ckpt_thread = std::thread::Builder::new()
+        .name("snapshot-checkpoint".into())
+        .spawn(move || {
+            while !ckpt_ctx.cancel.wait_timeout(CHECKPOINT_POLL_INTERVAL) {
+                checkpoint_dirty_snapshots(&ckpt_ctx);
+            }
+        })
+        .ok();
 
     // Signal SCM that initialization is complete and the service is ready.
     if let Some(cb) = on_ready {
         cb();
     }
 
-    // 6. Block until `cancel` is triggered (SCM STOP or Ctrl+C).
+    // 6. Block cleanly on Win32 event handle until `cancel` is triggered (SCM STOP or Ctrl+C).
     while !cancel.is_cancelled() {
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = cancel.wait_timeout(Duration::from_secs(1));
     }
 
     tracing::info!("shutting down service runtime...");
     stop_flag.store(true, Ordering::SeqCst);
     pipe_cancel.cancel();
+    pipe_pool.shutdown();
 
-    let _ = pipe_thread.join();
+    for h in pipe_threads {
+        let _ = h.join();
+    }
+    if let Some(h) = ckpt_thread {
+        let _ = h.join();
+    }
     if let Some(h) = http_handle {
         let _ = h.join();
     }
@@ -741,17 +867,70 @@ fn cache_path_for(cache_dir: &Path, id: &VolumeIdentity) -> PathBuf {
     cache_dir.join(format!("vol_{drive_tag}_{:08x}.db", id.serial_number))
 }
 
-/// Sleeps up to `duration`, waking within 100 ms if `cancel` is triggered. Returns `true` if cancelled.
-fn cancel_aware_sleep(cancel: &UsnCancelHandle, duration: Duration) -> bool {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if cancel.is_cancelled() {
-            return true;
+fn checkpoint_dirty_snapshots(ctx: &RuntimeContext) {
+    let due_guids: Vec<String> = {
+        let now = Instant::now();
+        let dirty = ctx.dirty_volumes.lock().unwrap_or_else(|e| e.into_inner());
+        dirty
+            .iter()
+            .filter(|(_, entry)| {
+                now.saturating_duration_since(entry.first_dirty_at) >= CHECKPOINT_DIRTY_AGE
+            })
+            .map(|(g, _)| g.clone())
+            .collect()
+    };
+
+    for guid in due_guids {
+        if ctx.cancel.is_cancelled() {
+            break;
         }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(rem.min(Duration::from_millis(100)));
+        if guid.starts_with("folder:") || guid.starts_with("efu:") {
+            ctx.clear_volume_dirty(&guid);
+            continue;
+        }
+        let prep = ctx.engine.with_volume_by_guid_mut_no_bump(&guid, |vol| {
+            let snap_gen = ctx.current_volume_dirty_gen(&guid);
+            let db_path = cache_path_for(&ctx.cache_dir, vol.identity());
+            let mount = vol.identity().mount_point.clone();
+            (prepare_snapshot(vol), snap_gen, db_path, mount)
+        });
+        let Some((snap_res, snap_gen, db_path, mount)) = prep else {
+            ctx.clear_volume_dirty(&guid);
+            continue;
+        };
+        match snap_res {
+            Ok(snap) => {
+                let write_res = {
+                    let _guard = ctx.snapshot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    write_prepared_snapshot(snap, &db_path)
+                };
+                match write_res {
+                    Ok(s) => {
+                        if let Some(g) = snap_gen {
+                            let _ = ctx.clear_volume_dirty_if_gen(&guid, g);
+                        }
+                        tracing::info!(
+                            volume = %mount,
+                            entries = s.entries,
+                            ms = s.elapsed_ms,
+                            "checkpointed dirty volume snapshot"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(volume = %mount, error = %e, "checkpoint snapshot write failed");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(volume = %mount, error = %e, "checkpoint snapshot prepare failed");
+            }
+        }
     }
-    cancel.is_cancelled()
+}
+
+/// Sleeps up to `duration`, waking immediately if `cancel` is triggered. Returns `true` if cancelled.
+fn cancel_aware_sleep(cancel: &UsnCancelHandle, duration: Duration) -> bool {
+    cancel.wait_timeout(duration)
 }
 
 /// Replays USN delta since `index`'s cursor AND refreshes any hardlink-changed FRNs.
@@ -795,6 +974,7 @@ fn load_or_scan_ntfs(
         && loaded.identity().volume_guid == vol_id.volume_guid
         && let Ok(replayed) = replay_usn_catchup(&vol, &mut loaded, rec_size)
     {
+        loaded.set_volume_id(volume_idx);
         tracing::info!(
             volume = %vol_id.mount_point,
             entries = stats.entries,
@@ -838,12 +1018,7 @@ fn watch_ntfs_loop(
 
     while !ctx.cancel.is_cancelled() {
         // Synchronize cursor from the live engine in case `RescanAll` updated this volume.
-        if let Some(status) = ctx
-            .engine
-            .statuses()
-            .into_iter()
-            .find(|s| s.volume_guid == volume_guid)
-            && let (Some(j), Some(u)) = (status.usn_journal_id, status.last_usn)
+        if let Some((Some(j), Some(u))) = ctx.engine.volume_usn_cursor(&drive)
             && (j != journal_id || u > start_usn)
         {
             journal_id = j;
@@ -868,7 +1043,7 @@ fn watch_ntfs_loop(
                 latest_usn.store(next_usn, Ordering::Relaxed);
                 let changes = normalize_usn_records(&recs);
                 if changes.is_empty() {
-                    ctx.engine.with_volume_by_guid_mut(guid_ref, |v| {
+                    ctx.engine.with_volume_by_guid_mut_no_bump(guid_ref, |v| {
                         if v.usn_journal_id() == Some(journal_id)
                             && next_usn > v.last_usn().unwrap_or(i64::MIN)
                         {
@@ -886,20 +1061,37 @@ fn watch_ntfs_loop(
                         {
                             return Vec::new();
                         }
-                        v.apply_usn_changes(&changes, Some(next_usn))
-                            .map(|(_, h)| h)
-                            .unwrap_or_default()
+                        match v.apply_usn_changes(&changes, Some(next_usn)) {
+                            Ok((_, h)) => {
+                                // Mark dirty under the volume lock so Phase 1 snapshots cannot share a generation.
+                                ctx.mark_volume_dirty(guid_ref);
+                                h
+                            }
+                            Err(_) => Vec::new(),
+                        }
                     })
                     .unwrap_or_default();
 
-                for frn in hardlinks {
-                    if let Ok(fresh) = vol.sync_single_file_entries(
-                        frn.record_index(),
-                        record_size,
-                        MftAssembleOptions::default(),
-                    ) {
+                if !hardlinks.is_empty() {
+                    // Fetch fresh MFT entries outside the volume lock to minimize writer hold time.
+                    let fetched: Vec<(FileRef, Vec<MftEntry>)> = hardlinks
+                        .into_iter()
+                        .filter_map(|frn| {
+                            vol.sync_single_file_entries(
+                                frn.record_index(),
+                                record_size,
+                                MftAssembleOptions::default(),
+                            )
+                            .ok()
+                            .map(|fresh| (frn, fresh))
+                        })
+                        .collect();
+                    if !fetched.is_empty() {
                         ctx.engine.with_volume_by_guid_mut(guid_ref, |v| {
-                            let _ = v.sync_frn_entries(frn, &fresh);
+                            for (frn, fresh) in &fetched {
+                                let _ = v.sync_frn_entries(*frn, fresh);
+                            }
+                            ctx.mark_volume_dirty(guid_ref);
                         });
                     }
                 }
@@ -917,17 +1109,19 @@ fn watch_ntfs_loop(
             }
             Err(NtfsError::JournalReset { .. }) => {
                 tracing::warn!(volume = %drive, "USN journal reset detected; rescanning $MFT");
-                let rescan_res = vol.scan_mft_raw(MftAssembleOptions::default()).and_then(|scan| {
-                    let mut fresh = VolumeIndex::from_mft_entries(
-                        scan.identity,
-                        scan.usn_anchor,
-                        scan.entries,
-                        volume_idx,
-                    )
-                    .map_err(|e| NtfsError::Io(std::io::Error::other(e.to_string())))?;
-                    let _ = replay_usn_catchup(&vol, &mut fresh, record_size);
-                    Ok(fresh)
-                });
+                let rescan_res = vol
+                    .scan_mft_raw(MftAssembleOptions::default())
+                    .and_then(|scan| {
+                        let mut fresh = VolumeIndex::from_mft_entries(
+                            scan.identity,
+                            scan.usn_anchor,
+                            scan.entries,
+                            volume_idx,
+                        )
+                        .map_err(|e| NtfsError::Io(std::io::Error::other(e.to_string())))?;
+                        let _ = replay_usn_catchup(&vol, &mut fresh, record_size);
+                        Ok(fresh)
+                    });
 
                 match rescan_res {
                     Ok(fresh) => {
@@ -979,37 +1173,97 @@ fn watch_ntfs_loop(
 }
 
 #[cfg(windows)]
-fn watch_folder_loop(root: PathBuf, registry_key: String, volume_idx: u8, ctx: Arc<RuntimeContext>) {
+#[derive(Default)]
+struct FolderDirtyState {
+    dirty: bool,
+    first_dirty: Option<Instant>,
+    last_event: Option<Instant>,
+    stop: bool,
+}
+
+#[cfg(windows)]
+fn watch_folder_loop(
+    root: PathBuf,
+    registry_key: String,
+    volume_idx: u8,
+    ctx: Arc<RuntimeContext>,
+) {
     // Clean up registry key on exit so subsequent `AddFolder` calls can respawn a watcher.
     let _reg_guard = WatcherRegistryGuard {
         ctx: Arc::clone(&ctx),
         key: registry_key,
         is_ntfs: false,
     };
-    let mut backoff_secs = 2u64;
-    // Use `Option<Instant>` (never `Instant::now() - Duration`) so boot-time QPC < 10s never panics!
-    let mut last_rescan: Option<Instant> = None;
+    const QUIET_WINDOW: Duration = Duration::from_millis(300);
+    const MAX_DELAY: Duration = Duration::from_millis(1500);
 
+    let debounce = Arc::new((Mutex::new(FolderDirtyState::default()), Condvar::new()));
+    let deb_worker = Arc::clone(&debounce);
+    let root_worker = root.clone();
+    let ctx_worker = Arc::clone(&ctx);
+    let worker_handle = std::thread::Builder::new()
+        .name("folder-debounce".into())
+        .spawn(move || {
+            let (lock, cv) = &*deb_worker;
+            loop {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !st.dirty && !st.stop {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.stop {
+                    break;
+                }
+                loop {
+                    if st.stop || ctx_worker.cancel.is_cancelled() {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let quiet_due = st.last_event.map(|t| t + QUIET_WINDOW).unwrap_or(now);
+                    let max_due = st.first_dirty.map(|t| t + MAX_DELAY).unwrap_or(now);
+                    let wake_at = quiet_due.min(max_due);
+                    if now >= wake_at {
+                        st.dirty = false;
+                        st.first_dirty = None;
+                        st.last_event = None;
+                        break;
+                    }
+                    let (next_st, _) = cv
+                        .wait_timeout(st, wake_at.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next_st;
+                }
+                drop(st);
+
+                if ctx_worker.cancel.is_cancelled() {
+                    break;
+                }
+                match scan_directory_tree(&root_worker, volume_idx, None) {
+                    Ok(idx) => {
+                        ctx_worker.engine.upsert_volume(idx);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            folder = %root_worker.display(),
+                            error = %e,
+                            "folder incremental rescan failed"
+                        );
+                    }
+                }
+            }
+        })
+        .ok();
+
+    let mut backoff_secs = 2u64;
     while !ctx.cancel.is_cancelled() {
-        let res = watch_directory_changes(&root, ctx.cancel.clone(), |_batch| {
-            if ctx.cancel.is_cancelled() {
-                return;
-            }
-            // Debounce rapid bursts to avoid thrashing disk on bulk writes.
-            if last_rescan.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
-                && cancel_aware_sleep(&ctx.cancel, Duration::from_millis(300))
-            {
-                return;
-            }
-            match scan_directory_tree(&root, volume_idx, None) {
-                Ok(idx) => {
-                    ctx.engine.upsert_volume(idx);
-                    last_rescan = Some(Instant::now());
-                }
-                Err(e) => {
-                    tracing::warn!(folder = %root.display(), error = %e, "folder incremental rescan failed");
-                }
-            }
+        let deb_cb = Arc::clone(&debounce);
+        let res = watch_directory_changes(&root, ctx.cancel.clone(), move |_batch| {
+            let now = Instant::now();
+            let (lock, cv) = &*deb_cb;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.dirty = true;
+            st.first_dirty.get_or_insert(now);
+            st.last_event = Some(now);
+            cv.notify_one();
         });
 
         match res {
@@ -1032,12 +1286,33 @@ fn watch_folder_loop(root: PathBuf, registry_key: String, volume_idx: u8, ctx: A
             }
         }
     }
+
+    {
+        let (lock, cv) = &*debounce;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.stop = true;
+        cv.notify_all();
+    }
+    if let Some(h) = worker_handle {
+        let _ = h.join();
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn handle_ipc_request(
     req: IpcRequest,
     client_ctx: &PipeClientContext,
     ctx: &Arc<RuntimeContext>,
+) -> IpcResponse {
+    let mut session = IpcSessionState::default();
+    handle_ipc_request_with_session(req, client_ctx, ctx, &mut session)
+}
+
+pub(crate) fn handle_ipc_request_with_session(
+    req: IpcRequest,
+    client_ctx: &PipeClientContext,
+    ctx: &Arc<RuntimeContext>,
+    session: &mut IpcSessionState,
 ) -> IpcResponse {
     let engine = &ctx.engine;
     match req {
@@ -1078,35 +1353,114 @@ pub(crate) fn handle_ipc_request(
             limit,
             pinyin_enabled,
         } => {
+            let clamped_limit = (limit as usize).min(50_000);
+            let off = offset as usize;
+            let cur_ver = engine.index_version();
+            let cur_epochs = engine.volume_epochs();
+
+            if let Some(ref cached) = session.cached_search
+                && cached.query == query
+                && cached.sort_col == sort_col
+                && cached.sort_desc == sort_desc
+                && cached.pinyin_enabled == pinyin_enabled
+                && cached.index_version == cur_ver
+                && cached.volume_epochs.as_ref() == cur_epochs.as_ref()
+            {
+                let start = off.min(cached.total_matches);
+                let end = start.saturating_add(clamped_limit).min(cached.hits.len());
+                let mut rows = Vec::with_capacity(end.saturating_sub(start));
+                let mut ok = true;
+                for &gid in &cached.hits[start..end] {
+                    if let Some(r) = engine.materialize_row_checked(gid, &cached.volume_epochs) {
+                        rows.push(search_row_to_ipc(r));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return IpcResponse::SearchResult {
+                        total_matches: cached.total_matches as u64,
+                        elapsed_us: 0,
+                        index_version: cached.index_version,
+                        rows,
+                    };
+                }
+            }
+
+            let sort_order = if sort_desc {
+                SortOrder::Desc
+            } else {
+                SortOrder::Asc
+            };
+            let sort = SortColumn::from_u8(sort_col);
+
+            if off > 0 || clamped_limit > 1024 {
+                let tok = session.coordinator.next_token();
+                let ids = engine.search_ids(
+                    &query,
+                    SearchOptions {
+                        offset: 0,
+                        limit: None,
+                        sort_col: sort,
+                        sort_order,
+                        pinyin_enabled,
+                    },
+                    &tok,
+                );
+                if !ids.cancelled {
+                    let start = off.min(ids.hits.len());
+                    let end = start.saturating_add(clamped_limit).min(ids.hits.len());
+                    let mut rows = Vec::with_capacity(end.saturating_sub(start));
+                    let mut all_valid = true;
+                    for &gid in &ids.hits[start..end] {
+                        if let Some(r) = engine.materialize_row_checked(gid, &ids.volume_epochs) {
+                            rows.push(search_row_to_ipc(r));
+                        } else {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    if all_valid {
+                        let resp_total = ids.total_matches as u64;
+                        let resp_elapsed = ids.elapsed_us;
+                        let resp_ver = ids.index_version;
+                        if ids.hits.len() <= IPC_CACHE_MAX_IDS {
+                            session.cached_search = Some(CachedIpcSearch {
+                                query,
+                                sort_col,
+                                sort_desc,
+                                pinyin_enabled,
+                                index_version: ids.index_version,
+                                volume_epochs: ids.volume_epochs,
+                                total_matches: ids.total_matches,
+                                hits: ids.hits,
+                            });
+                        } else {
+                            session.cached_search = None;
+                        }
+                        return IpcResponse::SearchResult {
+                            total_matches: resp_total,
+                            elapsed_us: resp_elapsed,
+                            index_version: resp_ver,
+                            rows,
+                        };
+                    }
+                }
+            }
+
+            session.cached_search = None;
             let res = engine.search_rows(
                 &query,
                 SearchOptions {
-                    offset: offset as usize,
-                    limit: Some((limit as usize).min(50_000)),
-                    sort_col: SortColumn::from_u8(sort_col),
-                    sort_order: if sort_desc {
-                        SortOrder::Desc
-                    } else {
-                        SortOrder::Asc
-                    },
+                    offset: off,
+                    limit: Some(clamped_limit),
+                    sort_col: sort,
+                    sort_order,
                     pinyin_enabled,
                 },
             );
-            let rows = res
-                .rows
-                .into_iter()
-                .map(|r| IpcRow {
-                    name: r.name,
-                    parent_path: r.parent_path,
-                    full_path: r.full_path,
-                    extension: r.extension,
-                    size: r.size,
-                    mtime: r.mtime,
-                    ctime: r.ctime,
-                    is_dir: r.is_dir,
-                    file_attributes: r.file_attributes,
-                })
-                .collect();
+            let rows = res.rows.into_iter().map(search_row_to_ipc).collect();
             IpcResponse::SearchResult {
                 total_matches: res.total_matches as u64,
                 elapsed_us: res.elapsed_us,
@@ -1115,6 +1469,7 @@ pub(crate) fn handle_ipc_request(
             }
         }
         IpcRequest::RescanAll => {
+            session.cached_search = None;
             if !client_ctx.is_authorized_local_user() {
                 return IpcResponse::Error {
                     message: "access denied: local interactive or administrator client required for RescanAll".into(),
@@ -1122,7 +1477,8 @@ pub(crate) fn handle_ipc_request(
             }
             let _guard = ctx.rescan_lock.lock().unwrap_or_else(|e| e.into_inner());
             // Rate-limit non-elevated rescan requests to prevent repeated full-disk scan DoS.
-            if !client_ctx.is_elevated && !(client_ctx.is_same_user && !client_ctx.server_is_elevated)
+            if !client_ctx.is_elevated
+                && !(client_ctx.is_same_user && !client_ctx.server_is_elevated)
             {
                 let last = ctx.last_rescan.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ts) = *last
@@ -1135,10 +1491,11 @@ pub(crate) fn handle_ipc_request(
             }
             let mut count = 0usize;
             if let Ok(vols) = enumerate_ntfs_volumes() {
-                for (i, v) in vols.into_iter().enumerate() {
+                for v in vols {
                     if ctx.cancel.is_cancelled() {
                         break;
                     }
+                    let v_id = engine.allocate_volume_id_for_guid(&v.volume_guid);
                     if let Ok(ntfs) = NtfsVolume::open(&v.mount_point)
                         && let Ok(vdata) = ntfs.volume_data()
                         && let Ok(scan) = ntfs.scan_mft_raw(MftAssembleOptions::default())
@@ -1146,23 +1503,27 @@ pub(crate) fn handle_ipc_request(
                             scan.identity,
                             scan.usn_anchor,
                             scan.entries,
-                            i as u8,
+                            v_id,
                         )
                     {
                         let rec_size = vdata.bytes_per_file_record_segment as usize;
                         // Replay scan-window USN events + hardlinks before swapping index!
                         let _ = replay_usn_catchup(&ntfs, &mut idx, rec_size);
-                        let _ = ctx.save_snapshot_serialized(&mut idx, &cache_path_for(&ctx.cache_dir, &v));
+                        let _ = ctx.save_snapshot_serialized(
+                            &mut idx,
+                            &cache_path_for(&ctx.cache_dir, &v),
+                        );
 
                         let jid = idx.usn_journal_id();
                         let usn = idx.last_usn();
                         let guid = idx.identity().volume_guid.clone();
                         let mount = idx.identity().mount_point.clone();
                         engine.upsert_volume(idx);
+                        ctx.clear_volume_dirty(&guid);
 
                         // Spawn watcher for newly attached NTFS volumes discovered during RescanAll.
                         if let (Some(j), Some(u)) = (jid, usn) {
-                            ctx.spawn_ntfs_watcher_if_needed(guid, mount, i as u8, j, u, rec_size);
+                            ctx.spawn_ntfs_watcher_if_needed(guid, mount, v_id, j, u, rec_size);
                         }
                         count += 1;
                     }
@@ -1174,6 +1535,7 @@ pub(crate) fn handle_ipc_request(
             }
         }
         IpcRequest::AddFolder { path } => {
+            session.cached_search = None;
             if !client_ctx.is_authorized_local_user() {
                 return IpcResponse::Error {
                     message: "access denied: local interactive or administrator client required for AddFolder".into(),
@@ -1187,30 +1549,34 @@ pub(crate) fn handle_ipc_request(
                     };
                 }
             };
-            let vol_idx = engine.volume_count() as u8;
             // Enforce the client's own NTFS read permissions (impersonating non-elevated interactive
             // clients when running as LocalSystem) so zero-UAC GUI/CLI works without privilege escalation!
-            let scan_outcome = client_ctx.run_as_client(|| -> Result<(PathBuf, String, VolumeIndex), String> {
-                let canonical = std::fs::canonicalize(Path::new(&pre_norm))
-                    .map_err(|e| format!("invalid folder path '{path}': {e}"))?;
-                let clean_str = strip_verbatim_local_prefix(&canonical.to_string_lossy())
-                    .ok_or_else(|| {
-                        "rejected folder path: UNC and non-local targets are forbidden".to_string()
-                    })?;
-                let clean_path = PathBuf::from(&clean_str);
-                if !clean_path.is_dir() {
-                    return Err(format!("path is not a directory: {clean_str}"));
-                }
-                // Explicitly verify the client token has directory enumeration permission.
-                std::fs::read_dir(&clean_path)
-                    .map_err(|e| format!("access denied reading folder '{clean_str}': {e}"))?;
-                let idx = scan_directory_tree(&clean_path, vol_idx, None)
-                    .map_err(|e| e.to_string())?;
-                Ok((clean_path, clean_str, idx))
-            });
+            let scan_outcome = client_ctx.run_as_client(
+                || -> Result<(PathBuf, String, u8, VolumeIndex), String> {
+                    let canonical = std::fs::canonicalize(Path::new(&pre_norm))
+                        .map_err(|e| format!("invalid folder path '{path}': {e}"))?;
+                    let clean_str = strip_verbatim_local_prefix(&canonical.to_string_lossy())
+                        .ok_or_else(|| {
+                            "rejected folder path: UNC and non-local targets are forbidden"
+                                .to_string()
+                        })?;
+                    let clean_path = PathBuf::from(&clean_str);
+                    if !clean_path.is_dir() {
+                        return Err(format!("path is not a directory: {clean_str}"));
+                    }
+                    // Explicitly verify the client token has directory enumeration permission.
+                    std::fs::read_dir(&clean_path)
+                        .map_err(|e| format!("access denied reading folder '{clean_str}': {e}"))?;
+                    let guid = folder_volume_guid(&clean_path);
+                    let vol_idx = engine.allocate_volume_id_for_guid(&guid);
+                    let idx = scan_directory_tree(&clean_path, vol_idx, None)
+                        .map_err(|e| e.to_string())?;
+                    Ok((clean_path, clean_str, vol_idx, idx))
+                },
+            );
 
             match scan_outcome {
-                Ok(Ok((clean_path, clean_str, idx))) => {
+                Ok(Ok((clean_path, clean_str, vol_idx, idx))) => {
                     let n = idx.live_len();
                     engine.upsert_volume(idx);
                     {
@@ -1235,6 +1601,7 @@ pub(crate) fn handle_ipc_request(
             }
         }
         IpcRequest::SetExclusions { fragments } => {
+            session.cached_search = None;
             if !client_ctx.is_authorized_local_user() {
                 return IpcResponse::Error {
                     message: "access denied: local interactive or administrator client required for SetExclusions".into(),
@@ -1262,6 +1629,7 @@ pub(crate) fn handle_ipc_request(
             }
         }
         IpcRequest::LoadEfu { path } => {
+            session.cached_search = None;
             if !client_ctx.is_authorized_local_user() {
                 return IpcResponse::Error {
                     message: "access denied: local interactive or administrator client required for LoadEfu".into(),
@@ -1275,22 +1643,24 @@ pub(crate) fn handle_ipc_request(
                     };
                 }
             };
-            let vol_idx = engine.volume_count() as u8;
             // Enforce the client's own NTFS read permissions when opening and importing the `.efu` file.
-            let load_outcome = client_ctx.run_as_client(|| -> Result<(PathBuf, String, VolumeIndex), String> {
-                let canonical = std::fs::canonicalize(Path::new(&pre_norm))
-                    .map_err(|e| format!("cannot open EFU '{path}': {e}"))?;
-                let clean_str = strip_verbatim_local_prefix(&canonical.to_string_lossy())
-                    .ok_or_else(|| {
-                        "rejected EFU path: UNC and non-local targets are forbidden".to_string()
-                    })?;
-                let clean_path = PathBuf::from(&clean_str);
-                if !clean_path.is_file() {
-                    return Err(format!("EFU path is not a regular file: {clean_str}"));
-                }
-                let idx = import_efu(&clean_path, vol_idx).map_err(|e| e.to_string())?;
-                Ok((clean_path, clean_str, idx))
-            });
+            let load_outcome =
+                client_ctx.run_as_client(|| -> Result<(PathBuf, String, VolumeIndex), String> {
+                    let canonical = std::fs::canonicalize(Path::new(&pre_norm))
+                        .map_err(|e| format!("cannot open EFU '{path}': {e}"))?;
+                    let clean_str = strip_verbatim_local_prefix(&canonical.to_string_lossy())
+                        .ok_or_else(|| {
+                            "rejected EFU path: UNC and non-local targets are forbidden".to_string()
+                        })?;
+                    let clean_path = PathBuf::from(&clean_str);
+                    if !clean_path.is_file() {
+                        return Err(format!("EFU path is not a regular file: {clean_str}"));
+                    }
+                    let guid = format!("efu:{}", clean_path.display());
+                    let vol_idx = engine.allocate_volume_id_for_guid(&guid);
+                    let idx = import_efu(&clean_path, vol_idx).map_err(|e| e.to_string())?;
+                    Ok((clean_path, clean_str, idx))
+                });
 
             match load_outcome {
                 Ok(Ok((clean_path, clean_str, idx))) => {
@@ -1319,6 +1689,21 @@ pub(crate) fn handle_ipc_request(
     }
 }
 
+#[inline]
+fn search_row_to_ipc(r: index_engine::SearchRow) -> IpcRow {
+    IpcRow {
+        name: r.name,
+        parent_path: r.parent_path,
+        full_path: r.full_path,
+        extension: r.extension,
+        size: r.size,
+        mtime: r.mtime,
+        ctime: r.ctime,
+        is_dir: r.is_dir,
+        file_attributes: r.file_attributes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,6 +1718,8 @@ mod tests {
             rescan_lock: Mutex::new(()),
             last_rescan: Mutex::new(None),
             snapshot_lock: Mutex::new(()),
+            dirty_seq: AtomicU64::new(0),
+            dirty_volumes: Mutex::new(HashMap::new()),
             persisted_state: Mutex::new(PersistedServiceState::default()),
             watched_ntfs_guids: Mutex::new(HashSet::new()),
             watched_folders: Mutex::new(HashSet::new()),
@@ -1384,7 +1771,10 @@ mod tests {
             &same_user_ctx,
             &ctx,
         );
-        assert!(matches!(resp, IpcResponse::Ack { .. }), "same_user SetExclusions failed: {resp:?}");
+        assert!(
+            matches!(resp, IpcResponse::Ack { .. }),
+            "same_user SetExclusions failed: {resp:?}"
+        );
         let reloaded = PersistedServiceState::load(&dir.join(STATE_FILE_NAME));
         assert_eq!(
             reloaded.excluded_fragments,
@@ -1416,7 +1806,10 @@ mod tests {
                 &elevated_ctx,
                 &ctx,
             );
-            assert!(matches!(resp, IpcResponse::Error { .. }), "bad={bad} -> {resp:?}");
+            assert!(
+                matches!(resp, IpcResponse::Error { .. }),
+                "bad={bad} -> {resp:?}"
+            );
         }
 
         // Verify WatcherRegistryGuard cleans up watcher set on exit so respawn is possible.
@@ -1522,6 +1915,163 @@ mod tests {
     }
 
     #[test]
+    fn test_ipc_session_cache_hit_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("re-rt-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = make_test_ctx(dir.clone());
+        let same_user = PipeClientContext::synthetic(false, true, true);
+
+        let mut entries = vec![MftEntry {
+            file_ref: FileRef::new(5, 5),
+            parent_ref: FileRef::new(5, 5),
+            name: ".".into(),
+            is_dir: true,
+            file_attributes: FILE_ATTR_DIRECTORY,
+            size: 0,
+            mtime: 100,
+            ctime: 100,
+        }];
+        for i in 0..10u64 {
+            entries.push(MftEntry {
+                file_ref: FileRef::new(20 + i, 1),
+                parent_ref: FileRef::new(5, 5),
+                name: format!("item_{i:02}.txt"),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                size: 100 + i,
+                mtime: 100,
+                ctime: 100,
+            });
+        }
+        let vol = VolumeIndex::from_mft_entries(
+            VolumeIdentity {
+                mount_point: "C:".into(),
+                device_path: "C:".into(),
+                volume_guid: "cache-test-guid".into(),
+                label: "OS".into(),
+                serial_number: 1,
+            },
+            None,
+            entries,
+            0,
+        )
+        .unwrap();
+        ctx.engine.upsert_volume(vol);
+
+        let mut session = IpcSessionState::default();
+        // First paged query (offset > 0) populates session cache.
+        let r1 = handle_ipc_request_with_session(
+            IpcRequest::Search {
+                query: "ext:txt".into(),
+                sort_col: 0,
+                sort_desc: false,
+                offset: 2,
+                limit: 3,
+                pinyin_enabled: true,
+            },
+            &same_user,
+            &ctx,
+            &mut session,
+        );
+        assert!(session.cached_search.is_some());
+        match r1 {
+            IpcResponse::SearchResult {
+                total_matches,
+                rows,
+                ..
+            } => {
+                assert_eq!(total_matches, 10);
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0].name, "item_02.txt");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Second page hits cache (`elapsed_us == 0`).
+        let r2 = handle_ipc_request_with_session(
+            IpcRequest::Search {
+                query: "ext:txt".into(),
+                sort_col: 0,
+                sort_desc: false,
+                offset: 5,
+                limit: 3,
+                pinyin_enabled: true,
+            },
+            &same_user,
+            &ctx,
+            &mut session,
+        );
+        match r2 {
+            IpcResponse::SearchResult {
+                elapsed_us, rows, ..
+            } => {
+                assert_eq!(elapsed_us, 0);
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0].name, "item_05.txt");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // `bump_version` invalidates the cache on next request; `SetExclusions` clears it immediately.
+        ctx.engine.bump_version();
+        let r3 = handle_ipc_request_with_session(
+            IpcRequest::Search {
+                query: "ext:txt".into(),
+                sort_col: 0,
+                sort_desc: false,
+                offset: 1,
+                limit: 2,
+                pinyin_enabled: true,
+            },
+            &same_user,
+            &ctx,
+            &mut session,
+        );
+        assert!(matches!(
+            r3,
+            IpcResponse::SearchResult {
+                total_matches: 10,
+                ..
+            }
+        ));
+
+        let _ = handle_ipc_request_with_session(
+            IpcRequest::SetExclusions {
+                fragments: vec!["item_00.txt".into()],
+            },
+            &same_user,
+            &ctx,
+            &mut session,
+        );
+        assert!(session.cached_search.is_none());
+        let r4 = handle_ipc_request_with_session(
+            IpcRequest::Search {
+                query: "ext:txt".into(),
+                sort_col: 0,
+                sort_desc: false,
+                offset: 1,
+                limit: 2,
+                pinyin_enabled: true,
+            },
+            &same_user,
+            &ctx,
+            &mut session,
+        );
+        assert!(matches!(
+            r4,
+            IpcResponse::SearchResult {
+                total_matches: 9,
+                ..
+            }
+        ));
+
+        ctx.cancel.cancel();
+        join_all_watchers(&ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_auth_file_roundtrip_and_creation_time_dacl() {
         let dir = std::env::temp_dir().join(format!("re-rt-auth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1553,16 +2103,12 @@ mod tests {
                 SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
             };
             use windows::Win32::Security::{
-                DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, UNPROTECTED_DACL_SECURITY_INFORMATION,
+                DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+                UNPROTECTED_DACL_SECURITY_INFORMATION,
             };
             use windows::core::{PCWSTR, PWSTR};
 
-            save_auth_file(
-                &auth_path,
-                Some(&("admin".into(), "secret".into())),
-                None,
-            )
-            .unwrap();
+            save_auth_file(&auth_path, Some(&("admin".into(), "secret".into())), None).unwrap();
 
             let mut wpath: Vec<u16> = auth_path.as_os_str().encode_wide().chain(Some(0)).collect();
             let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -1608,9 +2154,124 @@ mod tests {
             }
             assert!(sddl_str.contains("SY)"), "expected SY ACE: {sddl_str}");
             assert!(sddl_str.contains("BA)"), "expected BA ACE: {sddl_str}");
-            assert!(!sddl_str.contains("AU)"), "AU must not have access: {sddl_str}");
+            assert!(
+                !sddl_str.contains("AU)"),
+                "AU must not have access: {sddl_str}"
+            );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_checkpoint_dirty_snapshots_preserves_concurrent_mutations() {
+        let dir = std::env::temp_dir().join(format!("re-rt-dirty-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = make_test_ctx(dir.clone());
+        let guid = r"\\?\Volume{DIRTY-GEN-TEST}\".to_string();
+
+        let vol = VolumeIndex::from_mft_entries(
+            VolumeIdentity {
+                mount_point: "Z:".into(),
+                device_path: r"\\.\Z:".into(),
+                volume_guid: guid.clone(),
+                label: "Test".into(),
+                serial_number: 0x1234_5678,
+            },
+            None,
+            vec![
+                MftEntry {
+                    file_ref: FileRef::new(5, 5),
+                    parent_ref: FileRef::new(5, 5),
+                    name: ".".into(),
+                    is_dir: true,
+                    file_attributes: FILE_ATTR_DIRECTORY,
+                    size: 0,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(20, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "initial.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 10,
+                    mtime: 100,
+                    ctime: 100,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        ctx.engine.upsert_volume(vol);
+
+        // 1. Clean checkpoint flushes and removes entry when no concurrent mutation arrives.
+        let gen1 = ctx.mark_volume_dirty(&guid);
+        ctx.dirty_volumes
+            .lock()
+            .unwrap()
+            .get_mut(&guid)
+            .unwrap()
+            .first_dirty_at = Instant::now() - CHECKPOINT_DIRTY_AGE - Duration::from_secs(1);
+        checkpoint_dirty_snapshots(&ctx);
+        assert!(ctx.current_volume_dirty_gen(&guid).is_none());
+        let db_path = dir.join("vol_Z_12345678.db");
+        assert!(db_path.exists());
+
+        // 2. Concurrent mutation arriving between Phase 1 prepare and Phase 2 clear must stay dirty.
+        let gen2 = ctx.mark_volume_dirty(&guid);
+        assert!(gen2 > gen1);
+        let (snap_res, snap_gen) = ctx
+            .engine
+            .with_volume_by_guid_mut_no_bump(&guid, |v| {
+                let g = ctx.current_volume_dirty_gen(&guid);
+                (prepare_snapshot(v), g)
+            })
+            .unwrap();
+        let snap = snap_res.unwrap();
+        let snap_gen = snap_gen.unwrap();
+        assert_eq!(snap_gen, gen2);
+
+        let gen3 = ctx
+            .engine
+            .with_volume_by_guid_mut(&guid, |v| {
+                v.apply_usn_changes(
+                    &[ntfs_core::UsnChange::Create {
+                        file_ref: FileRef::new(21, 1),
+                        parent_ref: FileRef::new(5, 5),
+                        name: "concurrent.txt".into(),
+                        is_dir: false,
+                        file_attributes: FILE_ATTR_ARCHIVE,
+                        timestamp: 200,
+                    }],
+                    None,
+                )
+                .unwrap();
+                ctx.mark_volume_dirty(&guid)
+            })
+            .unwrap();
+        assert!(gen3 > gen2);
+
+        write_prepared_snapshot(snap, &db_path).unwrap();
+        assert!(!ctx.clear_volume_dirty_if_gen(&guid, snap_gen));
+        assert_eq!(ctx.current_volume_dirty_gen(&guid), Some(gen3));
+
+        // 3. Backdating and checkpointing again flushes `concurrent.txt` and clears dirty state.
+        ctx.dirty_volumes
+            .lock()
+            .unwrap()
+            .get_mut(&guid)
+            .unwrap()
+            .first_dirty_at = Instant::now() - CHECKPOINT_DIRTY_AGE - Duration::from_secs(1);
+        checkpoint_dirty_snapshots(&ctx);
+        assert!(ctx.current_volume_dirty_gen(&guid).is_none());
+        let (reloaded, _) = load_snapshot(&db_path).unwrap();
+        assert_eq!(reloaded.live_len(), 3);
+
+        ctx.cancel.cancel();
+        join_all_watchers(&ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

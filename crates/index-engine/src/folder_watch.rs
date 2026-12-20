@@ -14,7 +14,10 @@ pub enum FolderChange {
     Added(PathBuf),
     Removed(PathBuf),
     Modified(PathBuf),
-    Renamed { old: PathBuf, new: PathBuf },
+    Renamed {
+        old: PathBuf,
+        new: PathBuf,
+    },
     /// Kernel change notification buffer overflowed; callers must rescan the watched tree.
     Overflow,
 }
@@ -58,6 +61,17 @@ fn extract_win32_file_attributes(_meta: &std::fs::Metadata, is_dir: bool, is_sym
     attrs
 }
 
+fn canonical_folder_mount_point(root: &Path) -> String {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root_str = strip_verbatim_prefix(&canonical.to_string_lossy());
+    root_str.trim_end_matches(['\\', '/']).to_string()
+}
+
+/// Computes the canonical `"folder:<mount_point>"` volume GUID matching [`scan_directory_tree`].
+pub fn folder_volume_guid(root: &Path) -> String {
+    format!("folder:{}", canonical_folder_mount_point(root))
+}
+
 /// Scans an arbitrary directory tree (non-NTFS volumes, network shares, or non-elevated user folders)
 /// and builds a standard [`VolumeIndex`] compatible with all search, sort, and snapshot APIs.
 pub fn scan_directory_tree(
@@ -65,9 +79,7 @@ pub fn scan_directory_tree(
     volume_id: u8,
     max_entries: Option<usize>,
 ) -> Result<VolumeIndex> {
-    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let root_str = strip_verbatim_prefix(&canonical.to_string_lossy());
-    let mount_point = root_str.trim_end_matches(['\\', '/']).to_string();
+    let mount_point = canonical_folder_mount_point(root);
 
     let mut entries = Vec::with_capacity(4096);
     entries.push(MftEntry {
@@ -237,7 +249,11 @@ where
     }
 
     let watch_root = normalize_watch_root(root);
-    let path_w: Vec<u16> = watch_root.as_os_str().encode_wide().chain(Some(0)).collect();
+    let path_w: Vec<u16> = watch_root
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     // SAFETY: Valid directory path opened with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED`.
     let dir_raw = unsafe {
         CreateFileW(
@@ -407,7 +423,8 @@ mod tests {
 
     #[test]
     fn test_scan_directory_tree_indexes_files_and_dirs() {
-        let dir = std::env::temp_dir().join(format!("rust-everything-dirscan-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rust-everything-dirscan-{}", std::process::id()));
         let sub = dir.join("sub_folder");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&sub).unwrap();

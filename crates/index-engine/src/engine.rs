@@ -1,12 +1,16 @@
 use crate::error::Result;
 use crate::query::{
     CompiledQuery, DupeMode, QueryCancelToken, QueryCoordinator, SearchOptions, SearchResult,
-    SortColumn, SortOrder, search_volume, search_volume_with_options,
+    SortColumn, SortOrder, lowercase_key_cow, search_volume,
+    search_volume_with_options_and_exclusions,
 };
-use crate::store::{ApplyUsnStats, NO_PARENT, VolumeIndex, cmp_name_ci, has_cased_unicode};
+use crate::store::{
+    ApplyUsnStats, ExclusionBitmap, NO_PARENT, VolumeIndex, cmp_name_ci, has_cased_unicode,
+};
 use ntfs_core::{FileRef, MftEntry, UsnChange};
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,6 +105,21 @@ pub struct MultiSearchResult {
     pub index_version: u64,
 }
 
+/// Borrowed zero-allocation view over an entry for hot render paths (`WM_DRAWITEM`).
+pub struct EntryRenderView<'a> {
+    pub name: &'a str,
+    pub parent_path: &'a str,
+    pub full_path: &'a str,
+    pub extension: &'a str,
+    pub size: u64,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub is_dir: bool,
+    pub file_attributes: u32,
+    pub depth: u16,
+    pub child_count: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct MultiSearchIds {
     pub hits: Vec<GlobalEntryId>,
@@ -109,6 +128,8 @@ pub struct MultiSearchIds {
     pub cancelled: bool,
     pub highlight_terms: Vec<String>,
     pub index_version: u64,
+    /// Snapshot of each volume's `compaction_epoch` when `hits` was produced.
+    pub volume_epochs: Arc<[u64]>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +151,8 @@ pub struct ExclusionRules {
 #[derive(Debug, Clone)]
 struct NormalizedExclusion {
     frag: String,
+    last_seg: String,
+    is_multi_seg: bool,
     anchored_unc: bool,
     anchored_drive: bool,
 }
@@ -145,8 +168,12 @@ impl NormalizedExclusion {
         let bytes = frag.as_bytes();
         let anchored_drive =
             !anchored_unc && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let is_multi_seg = frag.contains('\\');
+        let last_seg = frag.rsplit('\\').next().unwrap_or(frag).to_string();
         Some(Self {
             frag: frag.to_string(),
+            last_seg,
+            is_multi_seg,
             anchored_unc,
             anchored_drive,
         })
@@ -201,20 +228,35 @@ fn normalize_path_for_exclusion(full_path: &str) -> String {
     s
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct ExclusionState {
+    rules_gen: u64,
     raw: ExclusionRules,
     normalized: Vec<NormalizedExclusion>,
 }
 
+impl Default for ExclusionState {
+    fn default() -> Self {
+        Self {
+            rules_gen: 1,
+            raw: ExclusionRules::default(),
+            normalized: Vec::new(),
+        }
+    }
+}
+
 impl ExclusionState {
-    fn from_rules(raw: ExclusionRules) -> Self {
+    fn from_rules(raw: ExclusionRules, rules_gen: u64) -> Self {
         let normalized = raw
             .excluded_path_fragments
             .iter()
             .filter_map(|s| NormalizedExclusion::from_raw(s))
             .collect();
-        Self { raw, normalized }
+        Self {
+            rules_gen,
+            raw,
+            normalized,
+        }
     }
 
     #[inline]
@@ -229,6 +271,225 @@ impl ExclusionState {
         let norm = normalize_path_for_exclusion(full_path);
         self.normalized.iter().any(|r| r.matches_norm_path(&norm))
     }
+
+    fn matches_norm_path(&self, norm_path: &str) -> bool {
+        self.normalized
+            .iter()
+            .any(|r| r.matches_norm_path(norm_path))
+    }
+}
+
+fn get_or_build_exclusion_bitmap(
+    vol: &VolumeIndex,
+    excl: &ExclusionState,
+) -> Option<Arc<ExclusionBitmap>> {
+    if excl.is_empty() {
+        return None;
+    }
+    let n = vol.hot.len();
+    let mut cache = vol.exclusion_cache.0.lock();
+    let (start_idx, mut bits) = if let Some(prev) = cache.as_ref()
+        && prev.rules_gen == excl.rules_gen
+    {
+        if prev.evaluated_len == n {
+            return Some(Arc::clone(prev));
+        }
+        if prev.evaluated_len < n {
+            let mut b = prev.bits.clone();
+            b.resize(n.div_ceil(64), 0);
+            (prev.evaluated_len, b)
+        } else {
+            (0, vec![0u64; n.div_ceil(64)])
+        }
+    } else {
+        (0, vec![0u64; n.div_ceil(64)])
+    };
+
+    // 0 = unknown, 1 = allowed, 2 = excluded.
+    // Leave previously deleted slots with bit == 0 as `0` (unknown) because prior passes skip
+    // standalone deleted entries; if a live descendant later traverses through one, evaluate it on demand.
+    let mut state = vec![0u8; n];
+    if start_idx > 0 {
+        for (i, slot) in state.iter_mut().enumerate().take(start_idx) {
+            let excluded = (bits[i >> 6] & (1u64 << (i & 63))) != 0;
+            *slot = if excluded {
+                2
+            } else if vol.hot[i].is_deleted() {
+                0
+            } else {
+                1
+            };
+        }
+    }
+
+    let mount_is_empty = vol.identity.mount_point.is_empty();
+    let norm_mount = normalize_path_for_exclusion(&vol.identity.mount_point);
+    let root_id = vol.root_entry_id;
+    let mut path_scratch = String::new();
+    let mut stack_buf = [0u8; 256];
+    let mut chain: Vec<u32> = Vec::with_capacity(32);
+
+    let eval_full_path = |eid: u32, path_scratch: &mut String| -> bool {
+        vol.write_full_path(eid, path_scratch);
+        let norm = normalize_path_for_exclusion(path_scratch);
+        excl.matches_norm_path(&norm)
+    };
+
+    let eval_self_only = |eid: u32, path_scratch: &mut String, stack_buf: &mut [u8; 256]| -> bool {
+        if eid == root_id {
+            return !mount_is_empty && excl.matches_norm_path(&norm_mount);
+        }
+        let parent = vol.parents[eid as usize];
+        let name = vol.name_of(eid);
+        if parent == NO_PARENT
+            || (parent as usize) >= n
+            || (mount_is_empty && parent == root_id)
+            || name.contains(['\\', '/'])
+        {
+            return eval_full_path(eid, path_scratch);
+        }
+        let name_lower = lowercase_key_cow(name, stack_buf);
+        let name_l = name_lower.as_ref();
+        let mut need_full = false;
+        for rule in &excl.normalized {
+            if !rule.is_multi_seg && !rule.anchored_drive && !rule.anchored_unc {
+                if rule.frag == name_l {
+                    return true;
+                }
+            } else if rule.last_seg == name_l {
+                need_full = true;
+                break;
+            }
+        }
+        if !need_full {
+            return false;
+        }
+        eval_full_path(eid, path_scratch)
+    };
+
+    for i in start_idx..n {
+        if vol.hot[i].is_deleted() || state[i] != 0 {
+            continue;
+        }
+        chain.clear();
+        let mut cur = i as u32;
+        let mut ancestor_excluded = false;
+        let mut broken_chain = false;
+        loop {
+            if cur == NO_PARENT || (cur as usize) >= n {
+                break;
+            }
+            let st = state[cur as usize];
+            if st != 0 {
+                ancestor_excluded = st == 2;
+                break;
+            }
+            if chain.len() >= 512 || chain.contains(&cur) {
+                broken_chain = true;
+                break;
+            }
+            chain.push(cur);
+            if cur == root_id {
+                break;
+            }
+            let p = vol.parents[cur as usize];
+            if p == cur {
+                broken_chain = true;
+                break;
+            }
+            cur = p;
+        }
+
+        let mut excluded = ancestor_excluded;
+        for &node in chain.iter().rev() {
+            if !excluded {
+                excluded = if broken_chain {
+                    eval_full_path(node, &mut path_scratch)
+                } else {
+                    eval_self_only(node, &mut path_scratch, &mut stack_buf)
+                };
+            }
+            let ni = node as usize;
+            state[ni] = if excluded { 2 } else { 1 };
+            if excluded {
+                bits[ni >> 6] |= 1u64 << (ni & 63);
+            }
+        }
+    }
+
+    let bitmap = Arc::new(ExclusionBitmap {
+        rules_gen: excl.rules_gen,
+        evaluated_len: n,
+        bits,
+    });
+    *cache = Some(Arc::clone(&bitmap));
+    Some(bitmap)
+}
+
+#[inline]
+fn slice_parent_path<'a>(
+    vol: &VolumeIndex,
+    entry_id: u32,
+    name: &str,
+    full_path: &'a str,
+) -> &'a str {
+    let p = vol.parent_of(entry_id);
+    if p == NO_PARENT {
+        if entry_id == vol.root_entry_id() {
+            return "";
+        }
+        let suffix_len = name.len() + 1;
+        if full_path.len() >= suffix_len
+            && full_path.as_bytes()[full_path.len() - suffix_len] == b'\\'
+        {
+            return &full_path[..full_path.len() - suffix_len];
+        }
+        return if vol.identity().mount_point.is_empty() {
+            "<orphan>"
+        } else {
+            full_path
+        };
+    }
+    if entry_id == vol.root_entry_id()
+        || (vol.identity().mount_point.is_empty() && p == vol.root_entry_id())
+    {
+        return "";
+    }
+    let suffix_len = name.len() + 1;
+    if full_path.len() >= suffix_len && full_path.as_bytes()[full_path.len() - suffix_len] == b'\\'
+    {
+        &full_path[..full_path.len() - suffix_len]
+    } else {
+        ""
+    }
+}
+
+fn materialize_entry_from_volume(
+    vol: &VolumeIndex,
+    entry_id: u32,
+    path_scratch: &mut String,
+) -> Option<SearchRow> {
+    if (entry_id as usize) >= vol.len_slots() {
+        return None;
+    }
+    let hot = vol.hot_entry(entry_id);
+    if hot.is_deleted() {
+        return None;
+    }
+    let name = vol.name_of(entry_id);
+    vol.write_full_path(entry_id, path_scratch);
+    let parent_path = slice_parent_path(vol, entry_id, name, path_scratch.as_str()).to_string();
+    Some(SearchRow {
+        name: name.to_string(),
+        parent_path,
+        full_path: path_scratch.clone(),
+        extension: vol.extension_of(entry_id).to_string(),
+        size: vol.size_of(entry_id),
+        mtime: vol.mtime_of(entry_id),
+        ctime: vol.ctime_of(entry_id),
+        is_dir: hot.is_dir(),
+        file_attributes: vol.file_attrs_of(entry_id),
+    })
 }
 
 impl ExclusionRules {
@@ -254,14 +515,19 @@ fn is_virtual_volume_guid(guid: &str) -> bool {
     guid.starts_with("efu:") || guid.starts_with("folder:")
 }
 
+type LiveRootsCache = Arc<RwLock<Option<(u64, Arc<[String]>)>>>;
+type VolumeSlot = Arc<RwLock<VolumeIndex>>;
+
 /// Thread-safe multi-volume search engine coordinating all NTFS drives, watched folders, and EFU lists.
 #[derive(Clone, Default)]
 pub struct MultiVolumeEngine {
-    volumes: Arc<RwLock<Vec<VolumeIndex>>>,
+    volumes: Arc<RwLock<Vec<VolumeSlot>>>,
     exclusions: Arc<RwLock<ExclusionState>>,
     coordinator: QueryCoordinator,
     /// Monotonically increasing revision bumped on every index mutation (drives live GUI auto-refresh!).
     index_version: Arc<AtomicU64>,
+    /// Cached normalized local NTFS drive mount points keyed by `index_version`.
+    live_roots_cache: LiveRootsCache,
 }
 
 impl MultiVolumeEngine {
@@ -285,7 +551,9 @@ impl MultiVolumeEngine {
 
     pub fn set_exclusions(&self, rules: ExclusionRules) {
         let mut guard = self.exclusions.write();
-        *guard = ExclusionState::from_rules(rules);
+        let next_gen = guard.rules_gen.wrapping_add(1).max(1);
+        *guard = ExclusionState::from_rules(rules, next_gen);
+        drop(guard);
         self.bump_version();
     }
 
@@ -297,18 +565,73 @@ impl MultiVolumeEngine {
         self.exclusions.read().is_excluded(full_path)
     }
 
-    pub fn upsert_volume(&self, index: VolumeIndex) -> usize {
+    /// Returns a stable compact `volume_id` (`0..=255`) for `volume_guid`.
+    /// Existing volumes retain their current ID; new volumes claim the lowest free slot.
+    pub fn allocate_volume_id_for_guid(&self, volume_guid: &str) -> u8 {
+        let guard = self.volumes.read();
+        let mut used = [false; 256];
+        for v_arc in guard.iter() {
+            let v = v_arc.read();
+            if v.identity().volume_guid == volume_guid {
+                return v.volume_id();
+            }
+            used[v.volume_id() as usize] = true;
+        }
+        used.iter()
+            .position(|&taken| !taken)
+            .unwrap_or(guard.len() & 0xFF) as u8
+    }
+
+    /// Returns cached normalized local NTFS & watched-folder root paths (excludes offline `efu:` lists).
+    pub fn cached_live_local_roots(&self) -> Arc<[String]> {
+        let ver = self.index_version();
+        if let Some((cached_ver, ref roots)) = *self.live_roots_cache.read()
+            && cached_ver == ver
+        {
+            return Arc::clone(roots);
+        }
+        let guard = self.volumes.read();
+        let mut roots: Vec<String> = Vec::new();
+        for v_arc in guard.iter() {
+            let v = v_arc.read();
+            let id = v.identity();
+            if id.volume_guid.starts_with("efu:") {
+                continue;
+            }
+            let mp = id.mount_point.trim().trim_end_matches('\\');
+            if !mp.is_empty() && !roots.iter().any(|r| r.eq_ignore_ascii_case(mp)) {
+                roots.push(mp.to_string());
+            }
+        }
+        drop(guard);
+        let arc: Arc<[String]> = Arc::from(roots.into_boxed_slice());
+        *self.live_roots_cache.write() = Some((ver, Arc::clone(&arc)));
+        arc
+    }
+
+    pub fn volume_epochs(&self) -> Arc<[u64]> {
+        let guard = self.volumes.read();
+        let epochs: Vec<u64> = guard.iter().map(|v| v.read().compaction_epoch()).collect();
+        Arc::from(epochs.into_boxed_slice())
+    }
+
+    pub fn upsert_volume(&self, mut index: VolumeIndex) -> usize {
         let mut guard = self.volumes.write();
+        let guid = index.identity().volume_guid.clone();
         let pos = if let Some(pos) = guard
             .iter()
-            .position(|v| v.identity().volume_guid == index.identity().volume_guid)
+            .position(|v| v.read().identity().volume_guid == guid)
         {
-            guard[pos] = index;
+            let mut slot = guard[pos].write();
+            let prev_epoch = slot.compaction_epoch();
+            index.advance_compaction_epoch_past(prev_epoch);
+            *slot = index;
             pos
         } else {
-            guard.push(index);
+            guard.push(Arc::new(RwLock::new(index)));
             guard.len() - 1
         };
+        drop(guard);
         self.bump_version();
         pos
     }
@@ -318,23 +641,67 @@ impl MultiVolumeEngine {
     }
 
     pub fn total_live_entries(&self) -> usize {
-        self.volumes.read().iter().map(|v| v.live_len()).sum()
-    }
-
-    pub fn statuses(&self) -> Vec<VolumeStatus> {
         self.volumes
             .read()
             .iter()
-            .map(|v| VolumeStatus {
-                mount_point: v.identity().mount_point.clone(),
-                volume_guid: v.identity().volume_guid.clone(),
-                label: v.identity().label.clone(),
-                live_entries: v.live_len(),
-                memory_bytes: v.memory_stats().total_bytes(),
-                usn_journal_id: v.usn_journal_id(),
-                last_usn: v.last_usn(),
+            .map(|v| v.read().live_len())
+            .sum()
+    }
+
+    pub fn statuses(&self) -> Vec<VolumeStatus> {
+        let arcs: Vec<Arc<RwLock<VolumeIndex>>> = self.volumes.read().clone();
+        arcs.into_iter()
+            .map(|v_arc| {
+                let v = v_arc.read();
+                VolumeStatus {
+                    mount_point: v.identity().mount_point.clone(),
+                    volume_guid: v.identity().volume_guid.clone(),
+                    label: v.identity().label.clone(),
+                    live_entries: v.live_len(),
+                    memory_bytes: v.memory_stats().total_bytes(),
+                    usn_journal_id: v.usn_journal_id(),
+                    last_usn: v.last_usn(),
+                }
             })
             .collect()
+    }
+
+    pub fn volume_usn_cursor(&self, mount_point: &str) -> Option<(Option<u64>, Option<i64>)> {
+        let arcs = self.volumes.read().clone();
+        for v_arc in arcs {
+            let v = v_arc.read();
+            if !is_virtual_volume_guid(&v.identity().volume_guid)
+                && v.identity().mount_point.eq_ignore_ascii_case(mount_point)
+            {
+                return Some((v.usn_journal_id(), v.last_usn()));
+            }
+        }
+        None
+    }
+
+    pub fn update_usn_cursor_only(
+        &self,
+        mount_point: &str,
+        journal_id: Option<u64>,
+        last_usn: Option<i64>,
+    ) -> bool {
+        let target = {
+            let guard = self.volumes.read();
+            guard
+                .iter()
+                .find(|v_arc| {
+                    let v = v_arc.read();
+                    !is_virtual_volume_guid(&v.identity().volume_guid)
+                        && v.identity().mount_point.eq_ignore_ascii_case(mount_point)
+                })
+                .cloned()
+        };
+        if let Some(v_arc) = target {
+            v_arc.write().set_usn_cursor(journal_id, last_usn);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn with_volume_mut<R>(
@@ -342,12 +709,18 @@ impl MultiVolumeEngine {
         mount_point: &str,
         f: impl FnOnce(&mut VolumeIndex) -> R,
     ) -> Option<R> {
-        let mut guard = self.volumes.write();
-        let vol = guard.iter_mut().find(|v| {
-            !is_virtual_volume_guid(&v.identity().volume_guid)
-                && v.identity().mount_point.eq_ignore_ascii_case(mount_point)
-        })?;
-        let r = f(vol);
+        let target = {
+            let guard = self.volumes.read();
+            guard
+                .iter()
+                .find(|v_arc| {
+                    let v = v_arc.read();
+                    !is_virtual_volume_guid(&v.identity().volume_guid)
+                        && v.identity().mount_point.eq_ignore_ascii_case(mount_point)
+                })
+                .cloned()?
+        };
+        let r = f(&mut target.write());
         self.bump_version();
         Some(r)
     }
@@ -357,44 +730,92 @@ impl MultiVolumeEngine {
         volume_guid: &str,
         f: impl FnOnce(&mut VolumeIndex) -> R,
     ) -> Option<R> {
-        let mut guard = self.volumes.write();
-        let vol = guard
-            .iter_mut()
-            .find(|v| v.identity().volume_guid == volume_guid)?;
-        let r = f(vol);
+        let r = self.with_volume_by_guid_mut_no_bump(volume_guid, f)?;
         self.bump_version();
         Some(r)
     }
 
+    pub fn with_volume_by_guid_mut_no_bump<R>(
+        &self,
+        volume_guid: &str,
+        f: impl FnOnce(&mut VolumeIndex) -> R,
+    ) -> Option<R> {
+        let target = {
+            let guard = self.volumes.read();
+            guard
+                .iter()
+                .find(|v_arc| v_arc.read().identity().volume_guid == volume_guid)
+                .cloned()?
+        };
+        let r = f(&mut target.write());
+        Some(r)
+    }
+
     pub fn with_all_volumes_mut(&self, mut f: impl FnMut(&mut VolumeIndex)) {
-        let mut guard = self.volumes.write();
-        for vol in guard.iter_mut() {
-            f(vol);
+        let arcs = self.volumes.read().clone();
+        for v_arc in arcs {
+            f(&mut v_arc.write());
         }
         self.bump_version();
     }
 
     pub fn materialize_row(&self, gid: GlobalEntryId) -> Option<SearchRow> {
-        let guard = self.volumes.read();
-        let vol = guard.get(gid.volume_idx as usize)?;
-        if (gid.entry_id as usize) >= vol.len_slots() {
+        let v_arc = self.volumes.read().get(gid.volume_idx as usize)?.clone();
+        let vol = v_arc.read();
+        let mut scratch = String::new();
+        materialize_entry_from_volume(&vol, gid.entry_id, &mut scratch)
+    }
+
+    pub fn materialize_row_checked(
+        &self,
+        gid: GlobalEntryId,
+        expected_epochs: &[u64],
+    ) -> Option<SearchRow> {
+        let expected = *expected_epochs.get(gid.volume_idx as usize)?;
+        let v_arc = self.volumes.read().get(gid.volume_idx as usize)?.clone();
+        let vol = v_arc.read();
+        if vol.compaction_epoch() != expected {
+            return None;
+        }
+        let mut scratch = String::new();
+        materialize_entry_from_volume(&vol, gid.entry_id, &mut scratch)
+    }
+
+    pub fn with_entry_render_view<R>(
+        &self,
+        gid: GlobalEntryId,
+        expected_epochs: &[u64],
+        path_scratch: &mut String,
+        f: impl FnOnce(EntryRenderView<'_>) -> R,
+    ) -> Option<R> {
+        let expected = *expected_epochs.get(gid.volume_idx as usize)?;
+        let v_arc = self.volumes.read().get(gid.volume_idx as usize)?.clone();
+        let vol = v_arc.read();
+        if vol.compaction_epoch() != expected || (gid.entry_id as usize) >= vol.len_slots() {
             return None;
         }
         let hot = vol.hot_entry(gid.entry_id);
         if hot.is_deleted() {
             return None;
         }
-        Some(SearchRow {
-            name: vol.name_of(gid.entry_id).to_string(),
-            parent_path: vol.parent_path(gid.entry_id),
-            full_path: vol.full_path(gid.entry_id),
-            extension: vol.extension_of(gid.entry_id).to_string(),
+        let name = vol.name_of(gid.entry_id);
+        vol.write_full_path(gid.entry_id, path_scratch);
+        let full_path = path_scratch.as_str();
+        let parent_path = slice_parent_path(&vol, gid.entry_id, name, full_path);
+        let view = EntryRenderView {
+            name,
+            parent_path,
+            full_path,
+            extension: vol.extension_of(gid.entry_id),
             size: vol.size_of(gid.entry_id),
             mtime: vol.mtime_of(gid.entry_id),
             ctime: vol.ctime_of(gid.entry_id),
             is_dir: hot.is_dir(),
             file_attributes: vol.file_attrs_of(gid.entry_id),
-        })
+            depth: vol.depth_of(gid.entry_id),
+            child_count: vol.child_count_of(gid.entry_id),
+        };
+        Some(f(view))
     }
 
     pub fn search_ids(
@@ -403,14 +824,16 @@ impl MultiVolumeEngine {
         options: SearchOptions,
         cancel: &QueryCancelToken,
     ) -> MultiSearchIds {
-        let guard = self.volumes.read();
+        let outer = self.volumes.read();
+        let guards: Vec<RwLockReadGuard<'_, VolumeIndex>> =
+            outer.iter().map(|v| v.read()).collect();
         let excl = self.exclusions.read();
         let ver = self.index_version();
-        Self::search_ids_locked(&guard, &excl, ver, raw_query, options, cancel)
+        Self::search_ids_locked(&guards, &excl, ver, raw_query, options, cancel)
     }
 
     fn search_ids_locked(
-        guard: &[VolumeIndex],
+        guards: &[RwLockReadGuard<'_, VolumeIndex>],
         excl: &ExclusionState,
         ver: u64,
         raw_query: &str,
@@ -419,8 +842,15 @@ impl MultiVolumeEngine {
     ) -> MultiSearchIds {
         let started = Instant::now();
         let compiled = CompiledQuery::parse(raw_query);
+        let volume_epochs: Arc<[u64]> = Arc::from(
+            guards
+                .iter()
+                .map(|g| g.compaction_epoch())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
 
-        if guard.is_empty() {
+        if guards.is_empty() {
             return MultiSearchIds {
                 hits: Vec::new(),
                 total_matches: 0,
@@ -428,11 +858,27 @@ impl MultiVolumeEngine {
                 cancelled: false,
                 highlight_terms: compiled.highlight_terms,
                 index_version: ver,
+                volume_epochs,
             };
         }
 
-        if guard.len() == 1 && excl.is_empty() {
-            let res = search_volume_with_options(&guard[0], &compiled, options, cancel);
+        let bitmaps: Vec<Option<Arc<ExclusionBitmap>>> = if excl.is_empty() {
+            vec![None; guards.len()]
+        } else {
+            guards
+                .par_iter()
+                .map(|vol| get_or_build_exclusion_bitmap(vol, excl))
+                .collect()
+        };
+
+        if guards.len() == 1 {
+            let res = search_volume_with_options_and_exclusions(
+                &guards[0],
+                &compiled,
+                options,
+                bitmaps[0].as_deref(),
+                cancel,
+            );
             let hits = res
                 .hits
                 .into_iter()
@@ -448,6 +894,7 @@ impl MultiVolumeEngine {
                 cancelled: res.cancelled,
                 highlight_terms: compiled.highlight_terms,
                 index_version: ver,
+                volume_epochs,
             };
         }
 
@@ -455,8 +902,8 @@ impl MultiVolumeEngine {
         let is_default_name_asc =
             options.sort_col == SortColumn::Name && options.sort_order == SortOrder::Asc;
 
-        // Ultra-fast K-way merge fast path for Name Asc without dupe/exclusions (< 0.1 ms across 2.7M items!).
-        if is_default_name_asc && dupe_mode == DupeMode::None && excl.is_empty() {
+        // Ultra-fast K-way merge fast path for Name Asc without dupe (works with exclusions via ExclusionBitmap!).
+        if is_default_name_asc && dupe_mode == DupeMode::None {
             let need_end = options.limit.map(|l| options.offset.saturating_add(l));
             let per_vol_opts = SearchOptions {
                 offset: 0,
@@ -466,33 +913,49 @@ impl MultiVolumeEngine {
                 pinyin_enabled: options.pinyin_enabled,
             };
 
-            let mut per_vol_hits: Vec<Vec<u32>> = Vec::with_capacity(guard.len());
-            let mut total_matches: usize = 0;
+            let results: Vec<SearchResult> = guards
+                .par_iter()
+                .zip(bitmaps.par_iter())
+                .map(|(vol, bm)| {
+                    search_volume_with_options_and_exclusions(
+                        vol,
+                        &per_vol_query,
+                        per_vol_opts,
+                        bm.as_deref(),
+                        cancel,
+                    )
+                })
+                .collect();
 
-            for vol in guard.iter() {
-                if cancel.is_cancelled() {
-                    return MultiSearchIds {
-                        hits: Vec::new(),
-                        total_matches: 0,
-                        elapsed_us: started.elapsed().as_micros() as u64,
-                        cancelled: true,
-                        highlight_terms,
-                        index_version: ver,
-                    };
-                }
-                let res = search_volume_with_options(vol, &per_vol_query, per_vol_opts, cancel);
-                if res.cancelled {
-                    return MultiSearchIds {
-                        hits: Vec::new(),
-                        total_matches: 0,
-                        elapsed_us: started.elapsed().as_micros() as u64,
-                        cancelled: true,
-                        highlight_terms,
-                        index_version: ver,
-                    };
-                }
-                total_matches += res.total_matches;
-                per_vol_hits.push(res.hits);
+            if cancel.is_cancelled() || results.iter().any(|r| r.cancelled) {
+                return MultiSearchIds {
+                    hits: Vec::new(),
+                    total_matches: 0,
+                    elapsed_us: started.elapsed().as_micros() as u64,
+                    cancelled: true,
+                    highlight_terms,
+                    index_version: ver,
+                    volume_epochs,
+                };
+            }
+
+            let mut total_matches: usize = 0;
+            let mut per_vol_hits: Vec<Vec<u32>> = Vec::with_capacity(results.len());
+            for r in results {
+                total_matches += r.total_matches;
+                per_vol_hits.push(r.hits);
+            }
+
+            if options.limit == Some(0) {
+                return MultiSearchIds {
+                    hits: Vec::new(),
+                    total_matches,
+                    elapsed_us: started.elapsed().as_micros() as u64,
+                    cancelled: false,
+                    highlight_terms,
+                    index_version: ver,
+                    volume_epochs,
+                };
             }
 
             let target_take = need_end.unwrap_or(total_matches).min(total_matches);
@@ -512,8 +975,8 @@ impl MultiVolumeEngine {
                         None => Some(v),
                         Some(bv) => {
                             let best_eid = per_vol_hits[bv][cursors[bv]];
-                            let va = &guard[v];
-                            let vb = &guard[bv];
+                            let va = &guards[v];
+                            let vb = &guards[bv];
                             let ha = va.hot_entry(cand_eid);
                             let hb = vb.hot_entry(best_eid);
                             let ord = match hb.is_dir().cmp(&ha.is_dir()) {
@@ -553,10 +1016,11 @@ impl MultiVolumeEngine {
                 cancelled: false,
                 highlight_terms,
                 index_version: ver,
+                volume_epochs,
             };
         }
 
-        // General multi-volume path.
+        // General multi-volume path (parallel scan across volumes with cached ExclusionBitmap).
         let per_vol_opts = SearchOptions {
             offset: 0,
             limit: None,
@@ -564,33 +1028,36 @@ impl MultiVolumeEngine {
             sort_order: SortOrder::Asc,
             pinyin_enabled: options.pinyin_enabled,
         };
-        let mut all_hits: Vec<GlobalEntryId> = Vec::new();
-        for (v_idx, vol) in guard.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return MultiSearchIds {
-                    hits: Vec::new(),
-                    total_matches: 0,
-                    elapsed_us: started.elapsed().as_micros() as u64,
-                    cancelled: true,
-                    highlight_terms,
-                    index_version: ver,
-                };
-            }
-            let vol_res = search_volume_with_options(vol, &per_vol_query, per_vol_opts, cancel);
-            if vol_res.cancelled {
-                return MultiSearchIds {
-                    hits: Vec::new(),
-                    total_matches: 0,
-                    elapsed_us: started.elapsed().as_micros() as u64,
-                    cancelled: true,
-                    highlight_terms,
-                    index_version: ver,
-                };
-            }
+        let results: Vec<SearchResult> = guards
+            .par_iter()
+            .zip(bitmaps.par_iter())
+            .map(|(vol, bm)| {
+                search_volume_with_options_and_exclusions(
+                    vol,
+                    &per_vol_query,
+                    per_vol_opts,
+                    bm.as_deref(),
+                    cancel,
+                )
+            })
+            .collect();
+
+        if cancel.is_cancelled() || results.iter().any(|r| r.cancelled) {
+            return MultiSearchIds {
+                hits: Vec::new(),
+                total_matches: 0,
+                elapsed_us: started.elapsed().as_micros() as u64,
+                cancelled: true,
+                highlight_terms,
+                index_version: ver,
+                volume_epochs,
+            };
+        }
+
+        let total_cap: usize = results.iter().map(|r| r.hits.len()).sum();
+        let mut all_hits: Vec<GlobalEntryId> = Vec::with_capacity(total_cap);
+        for (v_idx, vol_res) in results.into_iter().enumerate() {
             for eid in vol_res.hits {
-                if !excl.is_empty() && excl.is_excluded(&vol.full_path(eid)) {
-                    continue;
-                }
                 all_hits.push(GlobalEntryId {
                     volume_idx: v_idx as u16,
                     entry_id: eid,
@@ -602,31 +1069,40 @@ impl MultiVolumeEngine {
         match dupe_mode {
             DupeMode::None => {}
             DupeMode::Name => {
-                let mut counts: HashMap<String, u32> = HashMap::with_capacity(all_hits.len());
+                let mut counts: HashMap<Cow<'_, str>, u32> = HashMap::with_capacity(all_hits.len());
+                let mut stack_buf = [0u8; 256];
                 for &gid in &all_hits {
-                    let key = guard[gid.volume_idx as usize]
-                        .name_of(gid.entry_id)
-                        .to_lowercase();
-                    *counts.entry(key).or_insert(0) += 1;
+                    let name = guards[gid.volume_idx as usize].name_of(gid.entry_id);
+                    let key = lowercase_key_cow(name, &mut stack_buf);
+                    if let Some(cnt) = counts.get_mut(key.as_ref()) {
+                        *cnt += 1;
+                    } else {
+                        let owned_key: Cow<'_, str> =
+                            if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+                                Cow::Borrowed(name)
+                            } else {
+                                Cow::Owned(key.into_owned())
+                            };
+                        counts.insert(owned_key, 1);
+                    }
                 }
                 all_hits.retain(|&gid| {
-                    let key = guard[gid.volume_idx as usize]
-                        .name_of(gid.entry_id)
-                        .to_lowercase();
-                    counts.get(&key).copied().unwrap_or(0) > 1
+                    let name = guards[gid.volume_idx as usize].name_of(gid.entry_id);
+                    let key = lowercase_key_cow(name, &mut stack_buf);
+                    counts.get(key.as_ref()).copied().unwrap_or(0) > 1
                 });
             }
             DupeMode::Size => {
                 let mut counts: HashMap<u64, u32> = HashMap::with_capacity(all_hits.len());
                 for &gid in &all_hits {
-                    let vol = &guard[gid.volume_idx as usize];
+                    let vol = &guards[gid.volume_idx as usize];
                     let sz = vol.size_of(gid.entry_id);
                     if sz > 0 && !vol.hot_entry(gid.entry_id).is_dir() {
                         *counts.entry(sz).or_insert(0) += 1;
                     }
                 }
                 all_hits.retain(|&gid| {
-                    let vol = &guard[gid.volume_idx as usize];
+                    let vol = &guards[gid.volume_idx as usize];
                     !vol.hot_entry(gid.entry_id).is_dir()
                         && counts.get(&vol.size_of(gid.entry_id)).copied().unwrap_or(0) > 1
                 });
@@ -634,16 +1110,30 @@ impl MultiVolumeEngine {
             DupeMode::DateModified => {
                 let mut counts: HashMap<i64, u32> = HashMap::with_capacity(all_hits.len());
                 for &gid in &all_hits {
-                    let mt = guard[gid.volume_idx as usize].mtime_of(gid.entry_id);
+                    let mt = guards[gid.volume_idx as usize].mtime_of(gid.entry_id);
                     if mt > 0 {
                         *counts.entry(mt).or_insert(0) += 1;
                     }
                 }
                 all_hits.retain(|&gid| {
-                    let mt = guard[gid.volume_idx as usize].mtime_of(gid.entry_id);
+                    let mt = guards[gid.volume_idx as usize].mtime_of(gid.entry_id);
                     counts.get(&mt).copied().unwrap_or(0) > 1
                 });
             }
+        }
+
+        let total_matches = all_hits.len();
+        if options.limit == Some(0) {
+            all_hits.clear();
+            return MultiSearchIds {
+                hits: all_hits,
+                total_matches,
+                elapsed_us: started.elapsed().as_micros() as u64,
+                cancelled: false,
+                highlight_terms,
+                index_version: ver,
+                volume_epochs,
+            };
         }
 
         let desc = options.sort_order == SortOrder::Desc;
@@ -654,7 +1144,7 @@ impl MultiVolumeEngine {
             if options.sort_col == SortColumn::Path {
                 let mut cache: HashMap<(u16, u32), (String, bool)> = HashMap::new();
                 for &gid in &all_hits {
-                    let vol = &guard[gid.volume_idx as usize];
+                    let vol = &guards[gid.volume_idx as usize];
                     let pid = vol.parent_of(gid.entry_id);
                     let key = if pid == NO_PARENT && gid.entry_id == vol.root_entry_id() {
                         (gid.volume_idx, NO_PARENT)
@@ -674,51 +1164,53 @@ impl MultiVolumeEngine {
                 HashMap::new()
             };
 
-        all_hits.par_sort_unstable_by(|a, b| {
-            let va = &guard[a.volume_idx as usize];
-            let vb = &guard[b.volume_idx as usize];
+        let cmp = |a: &GlobalEntryId, b: &GlobalEntryId| {
+            let va = &guards[a.volume_idx as usize];
+            let vb = &guards[b.volume_idx as usize];
             let ha = va.hot_entry(a.entry_id);
             let hb = vb.hot_entry(b.entry_id);
 
-            let cmp = match options.sort_col {
+            let c = match options.sort_col {
                 SortColumn::Name => match hb.is_dir().cmp(&ha.is_dir()) {
                     std::cmp::Ordering::Equal => {
-                        let c = cmp_name_ci(
+                        let o = cmp_name_ci(
                             va.name_of(a.entry_id),
                             ha.has_cased_unicode(),
                             vb.name_of(b.entry_id),
                             hb.has_cased_unicode(),
                         );
-                        if desc { c.reverse() } else { c }
+                        if desc { o.reverse() } else { o }
                     }
                     other => other,
                 },
                 SortColumn::Size => {
-                    let c = va.size_of(a.entry_id).cmp(&vb.size_of(b.entry_id));
-                    if desc { c.reverse() } else { c }
+                    let o = va.size_of(a.entry_id).cmp(&vb.size_of(b.entry_id));
+                    if desc { o.reverse() } else { o }
                 }
                 SortColumn::DateModified => {
-                    let c = va.mtime_of(a.entry_id).cmp(&vb.mtime_of(b.entry_id));
-                    if desc { c.reverse() } else { c }
+                    let o = va.mtime_of(a.entry_id).cmp(&vb.mtime_of(b.entry_id));
+                    if desc { o.reverse() } else { o }
                 }
                 SortColumn::DateCreated => {
-                    let c = va.ctime_of(a.entry_id).cmp(&vb.ctime_of(b.entry_id));
-                    if desc { c.reverse() } else { c }
+                    let o = va.ctime_of(a.entry_id).cmp(&vb.ctime_of(b.entry_id));
+                    if desc { o.reverse() } else { o }
                 }
                 SortColumn::Extension => {
                     let ea = va.extension_of(a.entry_id);
                     let eb = vb.extension_of(b.entry_id);
-                    let c = cmp_name_ci(
+                    let o = cmp_name_ci(
                         ea,
                         ha.has_cased_unicode() && has_cased_unicode(ea),
                         eb,
                         hb.has_cased_unicode() && has_cased_unicode(eb),
                     );
-                    if desc { c.reverse() } else { c }
+                    if desc { o.reverse() } else { o }
                 }
                 SortColumn::Attributes => {
-                    let c = va.file_attrs_of(a.entry_id).cmp(&vb.file_attrs_of(b.entry_id));
-                    if desc { c.reverse() } else { c }
+                    let o = va
+                        .file_attrs_of(a.entry_id)
+                        .cmp(&vb.file_attrs_of(b.entry_id));
+                    if desc { o.reverse() } else { o }
                 }
                 SortColumn::Path => {
                     let ka = {
@@ -749,15 +1241,25 @@ impl MultiVolumeEngine {
                         .get(&kb)
                         .map(|(s, c)| (s.as_str(), *c))
                         .unwrap_or(("", false));
-                    let c = cmp_name_ci(pa, ca, pb, cb);
-                    if desc { c.reverse() } else { c }
+                    let o = cmp_name_ci(pa, ca, pb, cb);
+                    if desc { o.reverse() } else { o }
                 }
             };
-            cmp.then_with(|| a.volume_idx.cmp(&b.volume_idx))
+            c.then_with(|| a.volume_idx.cmp(&b.volume_idx))
                 .then_with(|| a.entry_id.cmp(&b.entry_id))
-        });
+        };
 
-        let total_matches = all_hits.len();
+        let top_k = options
+            .limit
+            .map(|l| options.offset.saturating_add(l))
+            .filter(|&k| k > 0 && k <= 32_768 && k.saturating_mul(4) < all_hits.len());
+        if let Some(k) = top_k {
+            all_hits.select_nth_unstable_by(k - 1, cmp);
+            all_hits[..k].sort_unstable_by(cmp);
+        } else {
+            all_hits.par_sort_unstable_by(cmp);
+        }
+
         if options.offset > 0 || options.limit.is_some() {
             let start = options.offset.min(total_matches);
             let end = options
@@ -774,40 +1276,27 @@ impl MultiVolumeEngine {
             cancelled: false,
             highlight_terms,
             index_version: ver,
+            volume_epochs,
         }
     }
 
     pub fn search_rows(&self, raw_query: &str, options: SearchOptions) -> MultiSearchResult {
         let token = QueryCancelToken::never();
-        // Hold a single read guard across both ID search and row materialization so concurrent
+        // Hold per-volume read guards across both ID search and row materialization so concurrent
         // `compact_and_resort()` or `upsert_volume()` cannot invalidate `GlobalEntryId` slots.
-        let guard = self.volumes.read();
+        let outer = self.volumes.read();
+        let guards: Vec<RwLockReadGuard<'_, VolumeIndex>> =
+            outer.iter().map(|v| v.read()).collect();
         let excl = self.exclusions.read();
         let ver = self.index_version();
-        let ids = Self::search_ids_locked(&guard, &excl, ver, raw_query, options, &token);
+        let ids = Self::search_ids_locked(&guards, &excl, ver, raw_query, options, &token);
+        let mut scratch = String::new();
         let rows = ids
             .hits
             .into_iter()
             .filter_map(|gid| {
-                let vol = guard.get(gid.volume_idx as usize)?;
-                if (gid.entry_id as usize) >= vol.len_slots() {
-                    return None;
-                }
-                let hot = vol.hot_entry(gid.entry_id);
-                if hot.is_deleted() {
-                    return None;
-                }
-                Some(SearchRow {
-                    name: vol.name_of(gid.entry_id).to_string(),
-                    parent_path: vol.parent_path(gid.entry_id),
-                    full_path: vol.full_path(gid.entry_id),
-                    extension: vol.extension_of(gid.entry_id).to_string(),
-                    size: vol.size_of(gid.entry_id),
-                    mtime: vol.mtime_of(gid.entry_id),
-                    ctime: vol.ctime_of(gid.entry_id),
-                    is_dir: hot.is_dir(),
-                    file_attributes: vol.file_attrs_of(gid.entry_id),
-                })
+                let vol = guards.get(gid.volume_idx as usize)?;
+                materialize_entry_from_volume(vol, gid.entry_id, &mut scratch)
             })
             .collect();
 
@@ -954,5 +1443,369 @@ mod tests {
             assert!(res.total_matches >= 1);
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn test_exclusion_bitmap_matches_full_rules_and_tail_append() {
+        let entries = vec![
+            MftEntry {
+                file_ref: FileRef::new(5, 5),
+                parent_ref: FileRef::new(5, 5),
+                name: ".".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(10, 1),
+                parent_ref: FileRef::new(5, 5),
+                name: "Windows".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(11, 1),
+                parent_ref: FileRef::new(10, 1),
+                name: "Temp".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(12, 1),
+                parent_ref: FileRef::new(11, 1),
+                name: "deep.log".into(),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                size: 10,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(20, 1),
+                parent_ref: FileRef::new(5, 5),
+                name: "Work".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(21, 1),
+                parent_ref: FileRef::new(20, 1),
+                name: "cache".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(22, 1),
+                parent_ref: FileRef::new(21, 1),
+                name: "item.bin".into(),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                size: 10,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(23, 1),
+                parent_ref: FileRef::new(20, 1),
+                name: "secret.key".into(),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                size: 10,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(24, 1),
+                parent_ref: FileRef::new(20, 1),
+                name: "keep.rs".into(),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                size: 10,
+                mtime: 100,
+                ctime: 100,
+            },
+        ];
+        let mut vol = VolumeIndex::from_mft_entries(
+            VolumeIdentity {
+                mount_point: "C:".into(),
+                device_path: "C:".into(),
+                volume_guid: "bm-guid".into(),
+                label: "OS".into(),
+                serial_number: 1,
+            },
+            None,
+            entries,
+            0,
+        )
+        .unwrap();
+
+        let excl = ExclusionState::from_rules(
+            ExclusionRules {
+                excluded_path_fragments: vec![
+                    r"C:\Windows".into(),
+                    r"work\cache".into(),
+                    "secret.key".into(),
+                    r"\\srv\blocked".into(),
+                ],
+            },
+            7,
+        );
+        let bm = get_or_build_exclusion_bitmap(&vol, &excl).unwrap();
+        for id in 0..vol.len_slots() as u32 {
+            assert_eq!(
+                bm.is_excluded(id),
+                excl.is_excluded(&vol.full_path(id)),
+                "mismatch for {}",
+                vol.full_path(id)
+            );
+        }
+
+        // Incremental tail append reuses existing bitmap entries and evaluates new tail slots.
+        vol.apply_usn_changes(
+            &[
+                UsnChange::Create {
+                    file_ref: FileRef::new(30, 1),
+                    parent_ref: FileRef::new(21, 1),
+                    name: "tail_blocked.tmp".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    timestamp: 200,
+                },
+                UsnChange::Create {
+                    file_ref: FileRef::new(31, 1),
+                    parent_ref: FileRef::new(20, 1),
+                    name: "tail_ok.rs".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    timestamp: 200,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        let bm2 = get_or_build_exclusion_bitmap(&vol, &excl).unwrap();
+        assert_eq!(bm2.evaluated_len, vol.len_slots());
+        for id in 0..vol.len_slots() as u32 {
+            assert_eq!(
+                bm2.is_excluded(id),
+                excl.is_excluded(&vol.full_path(id)),
+                "tail mismatch for {}",
+                vol.full_path(id)
+            );
+        }
+    }
+
+    #[test]
+    fn test_single_walk_materialize_matches_full_and_parent_path() {
+        let dir = std::env::temp_dir().join(format!("re-single-walk-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let multi_efu = dir.join("multi.efu");
+        std::fs::write(
+            &multi_efu,
+            "Filename,Size,Date Modified,Date Created,Attributes\n\
+\"C:\\Docs\\Sub\\a.txt\",12,100,100,32\n\
+\"\\\\server\\share\\Dir\\b.txt\",34,100,100,32\n",
+        )
+        .unwrap();
+
+        let multi_vol = crate::efu::import_efu(&multi_efu, 0).unwrap();
+        let mut scratch = String::new();
+        for id in 0..multi_vol.len_slots() as u32 {
+            let row = materialize_entry_from_volume(&multi_vol, id, &mut scratch).unwrap();
+            assert_eq!(row.full_path, multi_vol.full_path(id));
+            assert_eq!(row.parent_path, multi_vol.parent_path(id));
+        }
+
+        let single_vol = mk_test_vol("D:", "single-walk-d", &["top.txt"]);
+        for id in 0..single_vol.len_slots() as u32 {
+            let row = materialize_entry_from_volume(&single_vol, id, &mut scratch).unwrap();
+            assert_eq!(row.full_path, single_vol.full_path(id));
+            assert_eq!(row.parent_path, single_vol.parent_path(id));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_upsert_volume_advances_compaction_epoch_and_invalidates_stale_ids() {
+        let engine = MultiVolumeEngine::new();
+        let vol1 = mk_test_vol("C:", "replace-guid", &["alpha.txt", "beta.txt"]);
+        let init_epoch = vol1.compaction_epoch();
+        engine.upsert_volume(vol1);
+
+        let cancel = QueryCancelToken::never();
+        let ids1 = engine.search_ids("alpha.txt", SearchOptions::default(), &cancel);
+        assert_eq!(ids1.hits.len(), 1);
+        assert_eq!(ids1.volume_epochs[0], init_epoch);
+        let stale_gid = ids1.hits[0];
+        assert!(
+            engine
+                .materialize_row_checked(stale_gid, &ids1.volume_epochs)
+                .is_some()
+        );
+
+        let vol2 = mk_test_vol(
+            "C:",
+            "replace-guid",
+            &["000_first.txt", "alpha.txt", "beta.txt"],
+        );
+        assert_eq!(vol2.compaction_epoch(), init_epoch);
+        engine.upsert_volume(vol2);
+
+        let new_epochs = engine.volume_epochs();
+        assert!(
+            new_epochs[0] > ids1.volume_epochs[0],
+            "expected monotonic compaction_epoch > {}, got {}",
+            ids1.volume_epochs[0],
+            new_epochs[0]
+        );
+        assert!(
+            engine
+                .materialize_row_checked(stale_gid, &ids1.volume_epochs)
+                .is_none(),
+            "materialize_row_checked must reject stale volume_epochs after upsert_volume"
+        );
+        let mut scratch = String::new();
+        assert!(
+            engine
+                .with_entry_render_view(stale_gid, &ids1.volume_epochs, &mut scratch, |_| 1usize)
+                .is_none(),
+            "with_entry_render_view must reject stale volume_epochs after upsert_volume"
+        );
+    }
+
+    #[test]
+    fn test_exclusion_bitmap_walks_through_deleted_intermediate_directories() {
+        let entries = vec![
+            MftEntry {
+                file_ref: FileRef::new(5, 5),
+                parent_ref: FileRef::new(5, 5),
+                name: ".".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(10, 1),
+                parent_ref: FileRef::new(5, 5),
+                name: "Secret".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(11, 1),
+                parent_ref: FileRef::new(10, 1),
+                name: "DeletedSub".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(12, 1),
+                parent_ref: FileRef::new(11, 1),
+                name: "LiveLeaf".into(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 100,
+                ctime: 100,
+            },
+            MftEntry {
+                file_ref: FileRef::new(13, 1),
+                parent_ref: FileRef::new(11, 1),
+                name: "under_deleted.txt".into(),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                size: 42,
+                mtime: 100,
+                ctime: 100,
+            },
+        ];
+        let mut vol = VolumeIndex::from_mft_entries(
+            VolumeIdentity {
+                mount_point: "C:".into(),
+                device_path: "C:".into(),
+                volume_guid: "deleted-mid-guid".into(),
+                label: "OS".into(),
+                serial_number: 1,
+            },
+            None,
+            entries,
+            0,
+        )
+        .unwrap();
+
+        vol.apply_usn_changes(
+            &[UsnChange::Delete {
+                file_ref: FileRef::new(11, 1),
+                parent_ref: FileRef::new(10, 1),
+                name: "DeletedSub".into(),
+            }],
+            None,
+        )
+        .unwrap();
+
+        let excl = ExclusionState::from_rules(
+            ExclusionRules {
+                excluded_path_fragments: vec!["secret".into()],
+            },
+            1,
+        );
+        let bm = get_or_build_exclusion_bitmap(&vol, &excl).unwrap();
+        for id in 0..vol.len_slots() as u32 {
+            if !vol.hot_entry(id).is_deleted() {
+                assert_eq!(
+                    bm.is_excluded(id),
+                    excl.is_excluded(&vol.full_path(id)),
+                    "mismatch for live descendant under deleted intermediate dir: {}",
+                    vol.full_path(id)
+                );
+            }
+        }
+
+        vol.apply_usn_changes(
+            &[UsnChange::Create {
+                file_ref: FileRef::new(99, 1),
+                parent_ref: FileRef::new(12, 1),
+                name: "tail_under_deleted_ancestor.txt".into(),
+                is_dir: false,
+                file_attributes: FILE_ATTR_ARCHIVE,
+                timestamp: 300,
+            }],
+            None,
+        )
+        .unwrap();
+        let bm2 = get_or_build_exclusion_bitmap(&vol, &excl).unwrap();
+        for id in 0..vol.len_slots() as u32 {
+            if !vol.hot_entry(id).is_deleted() {
+                assert_eq!(
+                    bm2.is_excluded(id),
+                    excl.is_excluded(&vol.full_path(id)),
+                    "incremental tail mismatch for: {}",
+                    vol.full_path(id)
+                );
+            }
+        }
     }
 }

@@ -14,12 +14,13 @@ use windows::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_HANDLE,
     SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_INTERROGATE,
-    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING,
-    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-    StartServiceCtrlDispatcherW, StartServiceW,
+    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+    SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    StartServiceW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -459,9 +460,9 @@ pub fn run_as_windows_service(config: ServiceConfig) -> Result<(), String> {
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let name_w = to_wide_null(SERVICE_NAME);
-    let Ok(handle) =
-        (unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name_w.as_ptr()), Some(service_ctrl), None) })
-    else {
+    let Ok(handle) = (unsafe {
+        RegisterServiceCtrlHandlerExW(PCWSTR(name_w.as_ptr()), Some(service_ctrl), None)
+    }) else {
         return;
     };
     let handle_raw = handle.0 as usize;
@@ -486,11 +487,15 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     // only while still in START_PENDING or STOP_PENDING (cannot revert RUNNING/STOPPED!).
     let hb_stop = Arc::new(AtomicBool::new(false));
     let hb_flag = Arc::clone(&hb_stop);
+    let hb_cancel = UsnCancelHandle::new().unwrap_or_else(|_| cancel.clone());
+    let hb_wake = hb_cancel.clone();
     let hb_thread = std::thread::Builder::new()
         .name("scm-heartbeat".into())
         .spawn(move || {
             while !hb_flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(1500));
+                if hb_cancel.wait_timeout(Duration::from_millis(1500)) {
+                    break;
+                }
                 if hb_flag.load(Ordering::Relaxed) {
                     break;
                 }
@@ -506,6 +511,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let res = run_service_runtime_with_hooks(config, cancel, Some(on_ready));
 
     hb_stop.store(true, Ordering::SeqCst);
+    hb_wake.cancel();
     if let Some(t) = hb_thread {
         let _ = t.join();
     }
@@ -645,7 +651,10 @@ mod tests {
 
         // STOP_PENDING accepts heartbeat ticks; on_ready MUST NOT revert STOP_PENDING back to RUNNING!
         assert_eq!(st.try_enter_stop_pending(), Some(1));
-        assert!(!st.try_enter_running(), "on_ready must never overwrite STOP_PENDING");
+        assert!(
+            !st.try_enter_running(),
+            "on_ready must never overwrite STOP_PENDING"
+        );
         assert_eq!(st.state, SERVICE_STOP_PENDING.0);
         assert_eq!(st.try_tick_pending(), Some((SERVICE_STOP_PENDING, 2)));
 
@@ -672,9 +681,15 @@ mod tests {
             abs.auth_file,
             Some(PathBuf::from(r"D:\Workspace\App\secrets\auth.conf"))
         );
-        assert_eq!(abs.extra_folders[0], PathBuf::from(r"D:\Workspace\App\docs"));
+        assert_eq!(
+            abs.extra_folders[0],
+            PathBuf::from(r"D:\Workspace\App\docs")
+        );
         assert_eq!(abs.extra_folders[1], PathBuf::from(r"E:\AlreadyAbs"));
-        assert_eq!(abs.efu_files[0], PathBuf::from(r"D:\Workspace\App\list.efu"));
+        assert_eq!(
+            abs.efu_files[0],
+            PathBuf::from(r"D:\Workspace\App\list.efu")
+        );
     }
 
     #[test]
@@ -709,11 +724,21 @@ mod tests {
             Some(&auth_file),
         );
 
-        assert!(!cmd.contains("supersecret"), "plaintext http_auth leaked: {cmd}");
-        assert!(!cmd.contains("etpsecret"), "plaintext etp_auth leaked: {cmd}");
-        assert!(cmd.starts_with(r#""C:\Program Files\RustEverything\everything-svc.exe" --service"#));
         assert!(
-            cmd.contains(r#"--auth-file "C:\Program Data\rust everything\cache\service-auth.conf""#)
+            !cmd.contains("supersecret"),
+            "plaintext http_auth leaked: {cmd}"
+        );
+        assert!(
+            !cmd.contains("etpsecret"),
+            "plaintext etp_auth leaked: {cmd}"
+        );
+        assert!(
+            cmd.starts_with(r#""C:\Program Files\RustEverything\everything-svc.exe" --service"#)
+        );
+        assert!(
+            cmd.contains(
+                r#"--auth-file "C:\Program Data\rust everything\cache\service-auth.conf""#
+            )
         );
         assert!(cmd.contains(r#"--cache-dir "C:\Program Data\rust everything\cache""#));
         assert!(cmd.contains(r#"--folder "D:\My Docs\\""#));

@@ -1,12 +1,16 @@
 use crate::arena::{NameArena, NameLoc};
 use crate::error::Result;
+use crate::pinyin::compute_pinyin_mask;
 use ntfs_core::{
     FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FILE_ATTR_HIDDEN, FILE_ATTR_READONLY,
     FILE_ATTR_REPARSE_POINT, FILE_ATTR_SYSTEM, FileRef, MFT_RECORD_ROOT, MftEntry, UsnChange,
     UsnJournalInfo, VolumeIdentity,
 };
+use parking_lot::Mutex;
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 /// Sentinel `entry_id` indicating no parent (volume root or detached orphan).
 pub const NO_PARENT: u32 = u32::MAX;
@@ -376,6 +380,44 @@ pub struct ApplyUsnStats {
     pub compacted: bool,
 }
 
+/// Immutable bitset marking excluded entry slots for a single `VolumeIndex`.
+#[derive(Debug, Clone)]
+pub(crate) struct ExclusionBitmap {
+    pub(crate) rules_gen: u64,
+    pub(crate) evaluated_len: usize,
+    pub(crate) bits: Vec<u64>,
+}
+
+impl ExclusionBitmap {
+    #[inline]
+    pub(crate) fn is_excluded(&self, entry_id: u32) -> bool {
+        let idx = entry_id as usize;
+        if idx >= self.evaluated_len {
+            return false;
+        }
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        (self.bits[word] & bit) != 0
+    }
+}
+
+/// Per-volume memoized exclusion bitmap cache slot; resets to empty on `Clone`.
+#[derive(Debug, Default)]
+pub(crate) struct ExclusionCacheSlot(pub(crate) Mutex<Option<Arc<ExclusionBitmap>>>);
+
+impl Clone for ExclusionCacheSlot {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl ExclusionCacheSlot {
+    #[inline]
+    pub(crate) fn clear(&self) {
+        *self.0.lock() = None;
+    }
+}
+
 /// Compact SoA in-memory index for a single NTFS volume (with O(N) recursive folder sizes, ctimes, and depths).
 #[derive(Debug, Clone)]
 pub struct VolumeIndex {
@@ -405,12 +447,18 @@ pub struct VolumeIndex {
     pub(crate) child_counts: Vec<u32>,
     /// Nesting depth from drive root (`root` = 0, direct child of `C:\` = 1).
     pub(crate) depths: Vec<u16>,
+    /// Precomputed 64-bit Pinyin bloom masks (0 for pure ASCII filenames).
+    pub(crate) pinyin_masks: Vec<u64>,
 
     pub(crate) root_entry_id: u32,
     pub(crate) sorted_prefix_len: usize,
     pub(crate) dirty_sorted_ids: HashSet<u32>,
     pub(crate) deleted_count: usize,
     pub(crate) frn_lookup: FrnLookup,
+    /// Monotonic epoch bumped on every `compact_and_resort()` so external `entry_id` caches detect reordering.
+    pub(crate) compaction_epoch: u64,
+    /// Memoized exclusion bitmap (derived in-memory state, excluded from snapshots).
+    pub(crate) exclusion_cache: ExclusionCacheSlot,
 }
 
 impl VolumeIndex {
@@ -528,11 +576,14 @@ impl VolumeIndex {
             file_attrs,
             child_counts: vec![0; n],
             depths: vec![0; n],
+            pinyin_masks: Vec::new(),
             root_entry_id,
             sorted_prefix_len: 0,
             dirty_sorted_ids: HashSet::new(),
             deleted_count: 0,
             frn_lookup,
+            compaction_epoch: 1,
+            exclusion_cache: ExclusionCacheSlot::default(),
         };
 
         index.compact_and_resort()?;
@@ -541,6 +592,69 @@ impl VolumeIndex {
 
     pub fn identity(&self) -> &VolumeIdentity {
         &self.identity
+    }
+
+    #[inline]
+    pub fn volume_id(&self) -> u8 {
+        self.volume_id
+    }
+
+    pub fn set_volume_id(&mut self, id: u8) {
+        if self.volume_id == id {
+            return;
+        }
+        self.volume_id = id;
+        let packed = (id as u32) << VOLUME_ID_SHIFT;
+        for h in &mut self.hot {
+            h.meta_pack = (h.meta_pack & 0x00FF_FFFF) | packed;
+        }
+    }
+
+    #[inline]
+    pub fn compaction_epoch(&self) -> u64 {
+        self.compaction_epoch
+    }
+
+    /// Ensures `compaction_epoch` is strictly greater than `prev_epoch` when replacing a volume slot.
+    #[inline]
+    pub fn advance_compaction_epoch_past(&mut self, prev_epoch: u64) {
+        if self.compaction_epoch <= prev_epoch {
+            self.compaction_epoch = prev_epoch.wrapping_add(1).max(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pinyin_mask_of(&self, entry_id: u32) -> u64 {
+        self.pinyin_masks
+            .get(entry_id as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn rebuild_pinyin_masks(&mut self) {
+        let hot = &self.hot;
+        let arena = &self.arena;
+        self.pinyin_masks = if hot.len() >= 65_536 {
+            hot.par_iter()
+                .map(|h| {
+                    if h.is_deleted() || h.is_ascii() {
+                        0
+                    } else {
+                        compute_pinyin_mask(arena.get_str(h.name_loc, h.name_len()))
+                    }
+                })
+                .collect()
+        } else {
+            hot.iter()
+                .map(|h| {
+                    if h.is_deleted() || h.is_ascii() {
+                        0
+                    } else {
+                        compute_pinyin_mask(arena.get_str(h.name_loc, h.name_len()))
+                    }
+                })
+                .collect()
+        };
     }
 
     pub fn usn_journal_id(&self) -> Option<u64> {
@@ -670,7 +784,9 @@ impl VolumeIndex {
             return;
         }
 
-        let mut parts: Vec<&str> = Vec::with_capacity(12);
+        let mut stack_parts = [""; 32];
+        let mut stack_len = 0usize;
+        let mut heap_parts: Vec<&str> = Vec::new();
         let mut cur = entry_id;
         let mut reached_root = false;
 
@@ -682,13 +798,31 @@ impl VolumeIndex {
                 reached_root = true;
                 break;
             }
-            parts.push(self.name_of(cur));
+            let seg = self.name_of(cur);
+            if heap_parts.is_empty() {
+                if stack_len < stack_parts.len() {
+                    stack_parts[stack_len] = seg;
+                    stack_len += 1;
+                } else {
+                    heap_parts.reserve(48);
+                    heap_parts.extend_from_slice(&stack_parts[..stack_len]);
+                    heap_parts.push(seg);
+                }
+            } else {
+                heap_parts.push(seg);
+            }
             let next = self.parents[cur as usize];
             if next == cur {
                 break;
             }
             cur = next;
         }
+
+        let parts: &[&str] = if heap_parts.is_empty() {
+            &stack_parts[..stack_len]
+        } else {
+            heap_parts.as_slice()
+        };
 
         if !self.identity.mount_point.is_empty() {
             out.push_str(&self.identity.mount_point);
@@ -716,19 +850,26 @@ impl VolumeIndex {
         }
     }
 
-    pub fn parent_path(&self, entry_id: u32) -> String {
+    pub fn write_parent_path(&self, entry_id: u32, out: &mut String) {
+        out.clear();
         let p = self.parents[entry_id as usize];
         if p == NO_PARENT {
             if entry_id == self.root_entry_id {
-                String::new()
             } else if self.identity.mount_point.is_empty() {
-                "<orphan>".to_string()
+                out.push_str("<orphan>");
             } else {
-                format!(r"{}\<orphan>", self.identity.mount_point)
+                out.push_str(&self.identity.mount_point);
+                out.push_str(r"\<orphan>");
             }
         } else {
-            self.full_path(p)
+            self.write_full_path(p, out);
         }
+    }
+
+    pub fn parent_path(&self, entry_id: u32) -> String {
+        let mut out = String::new();
+        self.write_parent_path(entry_id, &mut out);
+        out
     }
 
     #[inline]
@@ -767,7 +908,11 @@ impl VolumeIndex {
                 continue;
             }
             let p = self.parents[i];
-            if p != NO_PARENT && (p as usize) < n && p != i as u32 && !self.hot[p as usize].is_deleted() {
+            if p != NO_PARENT
+                && (p as usize) < n
+                && p != i as u32
+                && !self.hot[p as usize].is_deleted()
+            {
                 self.child_counts[p as usize] = self.child_counts[p as usize].saturating_add(1);
                 if self.hot[i].is_dir() {
                     pending_subdirs[p as usize] = pending_subdirs[p as usize].saturating_add(1);
@@ -786,7 +931,11 @@ impl VolumeIndex {
         }
         while let Some(dir_id) = queue.pop_front() {
             let p = self.parents[dir_id as usize];
-            if p != NO_PARENT && (p as usize) < n && p != dir_id && !self.hot[p as usize].is_deleted() {
+            if p != NO_PARENT
+                && (p as usize) < n
+                && p != dir_id
+                && !self.hot[p as usize].is_deleted()
+            {
                 self.sizes[p as usize] =
                     self.sizes[p as usize].saturating_add(self.sizes[dir_id as usize]);
                 let rem = &mut pending_subdirs[p as usize];
@@ -895,7 +1044,7 @@ impl VolumeIndex {
             .filter(|&id| !self.hot[id as usize].is_deleted())
             .collect();
 
-        live_ids.sort_unstable_by(|&a, &b| self.cmp_entries(a, b));
+        live_ids.par_sort_unstable_by(|&a, &b| self.cmp_entries(a, b));
 
         let mut old_to_new = vec![NO_PARENT; old_len];
         for (new_idx, &old_id) in live_ids.iter().enumerate() {
@@ -903,7 +1052,10 @@ impl VolumeIndex {
         }
 
         let live_count = live_ids.len();
-        let est_bytes = self.arena.used_bytes().saturating_sub(self.arena.dead_bytes());
+        let est_bytes = self
+            .arena
+            .used_bytes()
+            .saturating_sub(self.arena.dead_bytes());
         let mut new_arena = NameArena::with_capacity_bytes(est_bytes);
         let mut new_hot = Vec::with_capacity(live_count);
         let mut new_parents = Vec::with_capacity(live_count);
@@ -913,6 +1065,8 @@ impl VolumeIndex {
         let mut new_mtimes = Vec::with_capacity(live_count);
         let mut new_ctimes = Vec::with_capacity(live_count);
         let mut new_file_attrs = Vec::with_capacity(live_count);
+        let has_masks = self.pinyin_masks.len() == old_len;
+        let mut new_pinyin_masks = Vec::with_capacity(if has_masks { live_count } else { 0 });
 
         let mut max_rec: u32 = MFT_RECORD_ROOT as u32;
         for &old_id in &live_ids {
@@ -931,7 +1085,8 @@ impl VolumeIndex {
 
             let mut new_h = old_h;
             new_h.name_loc = new_loc;
-            new_h.meta_pack = (old_h.meta_pack & !META_LEN_MASK) | ((new_len as u32) & META_LEN_MASK);
+            new_h.meta_pack =
+                (old_h.meta_pack & !META_LEN_MASK) | ((new_len as u32) & META_LEN_MASK);
             new_hot.push(new_h);
 
             let old_parent = self.parents[old_u];
@@ -950,6 +1105,9 @@ impl VolumeIndex {
             new_mtimes.push(self.mtimes[old_u]);
             new_ctimes.push(self.ctimes[old_u]);
             new_file_attrs.push(self.file_attrs[old_u]);
+            if has_masks {
+                new_pinyin_masks.push(self.pinyin_masks[old_u]);
+            }
             new_frn_lookup.insert(rec, new_idx as u32);
         }
 
@@ -970,11 +1128,17 @@ impl VolumeIndex {
         self.mtimes = new_mtimes;
         self.ctimes = new_ctimes;
         self.file_attrs = new_file_attrs;
+        self.pinyin_masks = new_pinyin_masks;
         self.root_entry_id = new_root;
         self.sorted_prefix_len = live_count;
         self.dirty_sorted_ids.clear();
         self.deleted_count = 0;
         self.frn_lookup = new_frn_lookup;
+        if !has_masks {
+            self.rebuild_pinyin_masks();
+        }
+        self.compaction_epoch = self.compaction_epoch.wrapping_add(1).max(1);
+        self.exclusion_cache.clear();
         self.recompute_dir_aggregates();
 
         Ok(())
@@ -995,9 +1159,7 @@ impl VolumeIndex {
         if seq != 0
             && let Some(exact) = candidates.iter().copied().find(|&id| {
                 let idx = id as usize;
-                !self.hot[idx].is_deleted()
-                    && self.hot[idx].is_dir()
-                    && self.frn_seqs[idx] == seq
+                !self.hot[idx].is_deleted() && self.hot[idx].is_dir() && self.frn_seqs[idx] == seq
             })
         {
             return exact;
@@ -1028,7 +1190,8 @@ impl VolumeIndex {
         let (loc, len) = self.arena.push(name)?;
         let entry_id = self.hot.len() as u32;
         let attrs = file_attributes | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
-        self.hot.push(HotEntry::new(loc, len, name, is_dir, attrs, self.volume_id));
+        self.hot
+            .push(HotEntry::new(loc, len, name, is_dir, attrs, self.volume_id));
         self.parents.push(parent_id);
         let rec_idx = file_ref.record_index() as u32;
         self.frn_records.push(rec_idx);
@@ -1048,6 +1211,9 @@ impl VolumeIndex {
             1
         };
         self.depths.push(depth);
+        if self.pinyin_masks.len() == entry_id as usize {
+            self.pinyin_masks.push(compute_pinyin_mask(name));
+        }
         self.frn_lookup.insert(rec_idx, entry_id);
 
         if parent_live {
@@ -1108,9 +1274,7 @@ impl VolumeIndex {
             .into_iter()
             .filter(|&id| {
                 let idx = id as usize;
-                !self.hot[idx].is_deleted()
-                    && self.frn_seqs[idx] != 0
-                    && self.frn_seqs[idx] != seq
+                !self.hot[idx].is_deleted() && self.frn_seqs[idx] != 0 && self.frn_seqs[idx] != seq
             })
             .collect();
         let count = stale_ids.len();
@@ -1325,9 +1489,20 @@ impl VolumeIndex {
                         let (new_loc, new_len) = self.arena.push(new_name)?;
                         self.arena.mark_dead(old_len);
                         let now_dir = *is_dir || self.hot[idx].is_dir();
-                        let attrs = *file_attributes | if now_dir { FILE_ATTR_DIRECTORY } else { 0 };
-                        self.hot[idx] =
-                            HotEntry::new(new_loc, new_len, new_name, now_dir, attrs, self.volume_id);
+                        let attrs =
+                            *file_attributes | if now_dir { FILE_ATTR_DIRECTORY } else { 0 };
+                        self.hot[idx] = HotEntry::new(
+                            new_loc,
+                            new_len,
+                            new_name,
+                            now_dir,
+                            attrs,
+                            self.volume_id,
+                        );
+                        if idx < self.pinyin_masks.len() {
+                            self.pinyin_masks[idx] = compute_pinyin_mask(new_name);
+                        }
+                        self.exclusion_cache.clear();
                         self.file_attrs[idx] = attrs;
                         self.mtimes[idx] = *timestamp;
 
@@ -1404,8 +1579,7 @@ impl VolumeIndex {
                             continue;
                         }
                         let is_dir = self.hot[idx].is_dir();
-                        let attrs =
-                            *file_attributes | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
+                        let attrs = *file_attributes | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
                         self.hot[idx].update_file_attributes(attrs);
                         self.file_attrs[idx] = attrs;
                         self.mtimes[idx] = *timestamp;
@@ -1454,7 +1628,11 @@ impl VolumeIndex {
         Ok((stats, hardlinks_to_sync))
     }
 
-    pub fn sync_frn_entries(&mut self, file_ref: FileRef, fresh_entries: &[MftEntry]) -> Result<()> {
+    pub fn sync_frn_entries(
+        &mut self,
+        file_ref: FileRef,
+        fresh_entries: &[MftEntry],
+    ) -> Result<()> {
         let rec_idx = file_ref.record_index() as u32;
         let existing: Vec<u32> = self
             .frn_lookup
@@ -1523,7 +1701,8 @@ impl VolumeIndex {
             + self.ctimes.capacity() * size_of::<i64>()
             + self.file_attrs.capacity() * size_of::<u32>()
             + self.child_counts.capacity() * size_of::<u32>()
-            + self.depths.capacity() * size_of::<u16>();
+            + self.depths.capacity() * size_of::<u16>()
+            + self.pinyin_masks.capacity() * size_of::<u64>();
         IndexMemoryStats {
             live_entries: self.live_len(),
             total_slots: self.hot.len(),
@@ -1701,9 +1880,8 @@ mod tests {
         // U+1FCC (ῌ) is Titlecase -> lowercase U+1FC3 (ῃ).
         assert!(has_cased_unicode("ῌ"));
         let mut names = vec!["ῌa", "ῃb", "ῌb", "ῃa", "Za", "zb", "Üb", "üa"];
-        names.sort_unstable_by(|a, b| {
-            cmp_name_ci(a, has_cased_unicode(a), b, has_cased_unicode(b))
-        });
+        names
+            .sort_unstable_by(|a, b| cmp_name_ci(a, has_cased_unicode(a), b, has_cased_unicode(b)));
         // Verify antisymmetry & transitivity over all triples.
         for &a in &names {
             for &b in &names {

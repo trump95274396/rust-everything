@@ -20,70 +20,186 @@ pub struct ExportRow {
     pub is_dir: bool,
 }
 
+/// Supported streaming export file formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Efu,
+    Csv,
+    Txt,
+}
+
+impl ExportFormat {
+    pub fn from_path(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("csv") => Self::Csv,
+            Some("txt") => Self::Txt,
+            _ => Self::Efu,
+        }
+    }
+}
+
+/// Streaming exporter writing `.efu`, `.csv` (UTF-8 BOM), or `.txt` rows directly to disk.
+pub struct StreamExporter {
+    writer: BufWriter<File>,
+    format: ExportFormat,
+    tz_offset: i64,
+    count: usize,
+    finished: bool,
+}
+
+impl StreamExporter {
+    pub fn create(path: &Path, format: ExportFormat) -> Result<Self> {
+        let file = File::create(path)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let tz_offset = if format == ExportFormat::Csv {
+            local_utc_offset_secs()
+        } else {
+            0
+        };
+        match format {
+            ExportFormat::Efu => {
+                writeln!(
+                    writer,
+                    "Filename,Size,Date Modified,Date Created,Attributes"
+                )?;
+            }
+            ExportFormat::Csv => {
+                writer.write_all(&[0xEF, 0xBB, 0xBF])?;
+                writeln!(writer, "Path,Size,Date Modified,Date Created,Type")?;
+            }
+            ExportFormat::Txt => {}
+        }
+        Ok(Self {
+            writer,
+            format,
+            tz_offset,
+            count: 0,
+            finished: false,
+        })
+    }
+
+    pub fn write_fields(
+        &mut self,
+        full_path: &str,
+        size: u64,
+        mtime: i64,
+        ctime: i64,
+        file_attributes: u32,
+        is_dir: bool,
+    ) -> Result<()> {
+        match self.format {
+            ExportFormat::Efu => {
+                write_csv_quoted(&mut self.writer, full_path)?;
+                self.writer.write_all(b",")?;
+                if !is_dir {
+                    write!(self.writer, "{size}")?;
+                }
+                self.writer.write_all(b",")?;
+                if mtime > 0 {
+                    write!(self.writer, "{mtime}")?;
+                }
+                self.writer.write_all(b",")?;
+                if ctime > 0 {
+                    write!(self.writer, "{ctime}")?;
+                }
+                writeln!(self.writer, ",{file_attributes}")?;
+            }
+            ExportFormat::Csv => {
+                write_csv_quoted(&mut self.writer, full_path)?;
+                writeln!(
+                    self.writer,
+                    ",{size},{},{},{}",
+                    format_filetime(mtime, self.tz_offset),
+                    format_filetime(ctime, self.tz_offset),
+                    if is_dir { "Folder" } else { "File" }
+                )?;
+            }
+            ExportFormat::Txt => {
+                writeln!(self.writer, "{full_path}")?;
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn write_row(&mut self, r: &ExportRow) -> Result<()> {
+        self.write_fields(
+            &r.full_path,
+            r.size,
+            r.mtime,
+            r.ctime,
+            r.file_attributes,
+            r.is_dir,
+        )
+    }
+
+    pub fn write_rows(&mut self, rows: &[ExportRow]) -> Result<()> {
+        for r in rows {
+            self.write_row(r)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<usize> {
+        self.writer.flush()?;
+        self.finished = true;
+        Ok(self.count)
+    }
+}
+
+impl Drop for StreamExporter {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.writer.flush();
+        }
+    }
+}
+
+fn write_csv_quoted<W: Write>(w: &mut W, s: &str) -> std::io::Result<()> {
+    w.write_all(b"\"")?;
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            if idx > start {
+                w.write_all(&bytes[start..idx])?;
+            }
+            w.write_all(b"\"\"")?;
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        w.write_all(&bytes[start..])?;
+    }
+    w.write_all(b"\"")
+}
+
 /// Exports search results in Voidtools Everything `.efu` format
 /// (`Filename,Size,Date Modified,Date Created,Attributes`).
 pub fn export_efu(rows: &[ExportRow], path: &Path) -> Result<usize> {
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
-    writeln!(w, "Filename,Size,Date Modified,Date Created,Attributes")?;
-    for r in rows {
-        let size_str = if r.is_dir {
-            String::new()
-        } else {
-            r.size.to_string()
-        };
-        let dm = if r.mtime > 0 {
-            r.mtime.to_string()
-        } else {
-            String::new()
-        };
-        let dc = if r.ctime > 0 {
-            r.ctime.to_string()
-        } else {
-            String::new()
-        };
-        writeln!(
-            w,
-            "{},{size_str},{dm},{dc},{}",
-            csv_quote(&r.full_path),
-            r.file_attributes
-        )?;
-    }
-    w.flush()?;
-    Ok(rows.len())
+    let mut exp = StreamExporter::create(path, ExportFormat::Efu)?;
+    exp.write_rows(rows)?;
+    exp.finish()
 }
 
 /// Exports search results as human-readable UTF-8 BOM CSV for Excel/WPS.
 pub fn export_csv(rows: &[ExportRow], path: &Path) -> Result<usize> {
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
-    let tz_offset = local_utc_offset_secs();
-    w.write_all(&[0xEF, 0xBB, 0xBF])?; // UTF-8 BOM for Excel Chinese support
-    writeln!(w, "Path,Size,Date Modified,Date Created,Type")?;
-    for r in rows {
-        writeln!(
-            w,
-            "{},{},{},{},{}",
-            csv_quote(&r.full_path),
-            r.size,
-            format_filetime(r.mtime, tz_offset),
-            format_filetime(r.ctime, tz_offset),
-            if r.is_dir { "Folder" } else { "File" }
-        )?;
-    }
-    w.flush()?;
-    Ok(rows.len())
+    let mut exp = StreamExporter::create(path, ExportFormat::Csv)?;
+    exp.write_rows(rows)?;
+    exp.finish()
 }
 
 /// Exports full paths one per line (`.txt`).
 pub fn export_txt(rows: &[ExportRow], path: &Path) -> Result<usize> {
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
-    for r in rows {
-        writeln!(w, "{}", r.full_path)?;
-    }
-    w.flush()?;
-    Ok(rows.len())
+    let mut exp = StreamExporter::create(path, ExportFormat::Txt)?;
+    exp.write_rows(rows)?;
+    exp.finish()
 }
 
 struct ParsedEfuRow {
@@ -335,14 +451,6 @@ pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
     VolumeIndex::from_mft_entries(identity, None, entries, volume_id)
 }
 
-fn csv_quote(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        format!("\"{s}\"")
-    }
-}
-
 /// RFC 4180 CSV record parser supporting quoted fields containing commas, escaped `""`, and embedded newlines.
 fn parse_csv_records(content: &str) -> Vec<Vec<String>> {
     let mut records: Vec<Vec<String>> = Vec::new();
@@ -487,12 +595,28 @@ mod tests {
 
         // Multi-root synthetic container root must NOT surface as a blank row in empty or `folder:` searches.
         let tok = crate::query::QueryCancelToken::never();
-        let all_res = crate::query::search_volume(&idx, &crate::query::CompiledQuery::parse(""), None, &tok);
+        let all_res =
+            crate::query::search_volume(&idx, &crate::query::CompiledQuery::parse(""), None, &tok);
         assert!(all_res.total_matches > 0);
-        assert!(all_res.hits.iter().all(|&id| !idx.full_path(id).is_empty() && !idx.name_of(id).is_empty()));
-        let dir_res = crate::query::search_volume(&idx, &crate::query::CompiledQuery::parse("folder:"), None, &tok);
+        assert!(
+            all_res
+                .hits
+                .iter()
+                .all(|&id| !idx.full_path(id).is_empty() && !idx.name_of(id).is_empty())
+        );
+        let dir_res = crate::query::search_volume(
+            &idx,
+            &crate::query::CompiledQuery::parse("folder:"),
+            None,
+            &tok,
+        );
         assert!(dir_res.total_matches > 0);
-        assert!(dir_res.hits.iter().all(|&id| !idx.full_path(id).is_empty() && !idx.name_of(id).is_empty()));
+        assert!(
+            dir_res
+                .hits
+                .iter()
+                .all(|&id| !idx.full_path(id).is_empty() && !idx.name_of(id).is_empty())
+        );
 
         // 2. Single-root UNC EFU preserves leading `\\server\share`.
         let unc_path = dir.join("unc_only.efu");

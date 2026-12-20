@@ -1,17 +1,20 @@
 use crate::security::{
-    BoundedLine, ConnectionLimiter, read_bounded_line, resolve_and_open_indexed_file,
-    sanitize_single_line, unix_secs_to_mdtm_utc, verify_credentials,
+    BoundedLine, WorkerPool, poll_listener_readable, read_bounded_line,
+    resolve_and_open_indexed_file, unix_secs_to_mdtm_utc, verify_credentials,
+    write_sanitized_single_line,
 };
 use index_engine::{MultiVolumeEngine, SearchOptions, SortColumn, SortOrder};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_ETP_CONNECTIONS: usize = 64;
 const MAX_ETP_LINE_BYTES: usize = 8 * 1024;
 const MAX_FAILED_AUTH_ATTEMPTS: u32 = 5;
+const MAX_PRE_AUTH_COMMANDS: u32 = 16;
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct EtpServerConfig {
@@ -27,6 +30,15 @@ pub fn spawn_etp_server(
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let listener = TcpListener::bind(&config.bind_addr)?;
     listener.set_nonblocking(true)?;
+    if config.auth.is_none()
+        && let Ok(local) = listener.local_addr()
+        && !local.ip().is_loopback()
+    {
+        tracing::warn!(
+            addr = %local,
+            "ETP server bound to non-loopback address without authentication"
+        );
+    }
     tracing::info!(
         addr = %config.bind_addr,
         auth = config.auth.is_some(),
@@ -34,45 +46,45 @@ pub fn spawn_etp_server(
     );
 
     let cfg = Arc::new(config);
-    let limiter = ConnectionLimiter::new(MAX_ETP_CONNECTIONS);
+    let pool = WorkerPool::new("etp-worker", MAX_ETP_CONNECTIONS);
     let handle = std::thread::Builder::new()
         .name("etp-server".into())
         .spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let Some(permit) = limiter.try_acquire() else {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            let _ = send_line(&mut stream, "421 Too many concurrent connections");
-                            let _ = stream.shutdown(Shutdown::Both);
-                            continue;
-                        };
-                        let eng = engine.clone();
-                        let c = Arc::clone(&cfg);
-                        if std::thread::Builder::new()
-                            .name("etp-worker".into())
-                            .spawn(move || {
-                                let _permit = permit;
+                if !poll_listener_readable(&listener, 100) {
+                    continue;
+                }
+                loop {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let eng = engine.clone();
+                            let c = Arc::clone(&cfg);
+                            if let Err(stream) = pool.try_execute_with(stream, move |stream| {
                                 let _ = handle_etp_session(stream, &eng, &c);
-                            })
-                            .is_err()
-                        {
-                            tracing::warn!("failed to spawn ETP worker thread");
+                            }) {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                let mut w = BufWriter::new(&stream);
+                                let _ = send_line(&mut w, "421 Too many concurrent connections");
+                                let _ = stream.shutdown(Shutdown::Both);
+                            }
                         }
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(e) => {
-                        if stop_flag.load(Ordering::Relaxed) {
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            tracing::warn!(error = %e, "transient ETP accept error; continuing");
+                            std::thread::sleep(Duration::from_millis(50));
                             break;
                         }
-                        tracing::warn!(error = %e, "transient ETP accept error; continuing");
-                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
+            pool.shutdown();
         })?;
 
     Ok(handle)
@@ -203,25 +215,44 @@ fn attach_modifiers_to_terms(raw: &str, mod_prefix: &str) -> String {
 }
 
 fn handle_etp_session(
-    mut stream: TcpStream,
+    stream: TcpStream,
     engine: &MultiVolumeEngine,
     cfg: &EtpServerConfig,
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(&stream);
+    let mut writer = BufWriter::with_capacity(64 * 1024, &stream);
     let auth = cfg.auth.as_ref();
     let mut session = EtpSession::new(auth.is_some());
+    let pre_auth_deadline = Instant::now() + PRE_AUTH_TIMEOUT;
+    let mut pre_auth_cmds = 0u32;
 
-    send_line(&mut stream, "220 Welcome to Rust Everything ETP/FTP Server")?;
+    send_line(&mut writer, "220 Welcome to Rust Everything ETP/FTP Server")?;
 
     loop {
+        if !session.authed {
+            let now = Instant::now();
+            if now >= pre_auth_deadline {
+                let _ = send_line(&mut writer, "421 Login timeout");
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(
+                pre_auth_deadline
+                    .duration_since(now)
+                    .max(Duration::from_millis(1)),
+            ));
+        } else {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+        }
+
         let raw_line = match read_bounded_line(&mut reader, MAX_ETP_LINE_BYTES)? {
             BoundedLine::Eof => break,
             BoundedLine::TooLong => {
-                let _ = send_line(&mut stream, "500 Line too long");
+                let _ = send_line(&mut writer, "500 Line too long");
                 break;
             }
             BoundedLine::Line(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -232,39 +263,49 @@ fn handle_etp_session(
             continue;
         }
 
+        if !session.authed {
+            pre_auth_cmds = pre_auth_cmds.saturating_add(1);
+            if pre_auth_cmds > MAX_PRE_AUTH_COMMANDS {
+                let _ = send_line(&mut writer, "421 Too many pre-auth commands");
+                break;
+            }
+        }
+
         // Preserve exact argument whitespace for PASS, SIZE, and MDTM (strip only the single command separator).
         let (cmd_raw, raw_arg) = trimmed_eol.split_once(' ').unwrap_or((trimmed_eol, ""));
         let cmd = cmd_raw.trim().to_ascii_uppercase();
 
         match cmd.as_str() {
             "QUIT" => {
-                send_line(&mut stream, "221 Goodbye")?;
+                send_line(&mut writer, "221 Goodbye")?;
                 break;
             }
-            "NOOP" => send_line(&mut stream, "200 OK")?,
-            "SYST" => send_line(&mut stream, "215 UNIX Type: L8")?,
+            "NOOP" => send_line(&mut writer, "200 OK")?,
+            "SYST" => send_line(&mut writer, "215 UNIX Type: L8")?,
             "TYPE" => {
-                let safe_arg = sanitize_single_line(raw_arg.trim());
-                send_line(&mut stream, &format!("200 Type set to {safe_arg}"))?;
+                writer.write_all(b"200 Type set to ")?;
+                write_sanitized_single_line(&mut writer, raw_arg.trim())?;
+                writer.write_all(b"\r\n")?;
+                writer.flush()?;
             }
-            "OPTS" => send_line(&mut stream, "200 UTF8 mode enabled")?,
-            "PWD" | "XPWD" => send_line(&mut stream, "257 \"/\" is current directory")?,
+            "OPTS" => send_line(&mut writer, "200 UTF8 mode enabled")?,
+            "PWD" | "XPWD" => send_line(&mut writer, "257 \"/\" is current directory")?,
             "FEAT" => {
-                stream.write_all(
+                writer.write_all(
                     b"211-Features:\r\n UTF8\r\n SIZE\r\n MDTM\r\n EVERYTHING\r\n211 End\r\n",
                 )?;
-                stream.flush()?;
+                writer.flush()?;
             }
             "USER" => {
                 let user_arg = raw_arg.trim();
                 session.pending_user = Some(user_arg.to_string());
                 if auth.is_none() {
                     session.authed = true;
-                    send_line(&mut stream, "230 Logged on")?;
+                    send_line(&mut writer, "230 Logged on")?;
                 } else {
                     // Always reset authentication state on re-login attempt!
                     session.authed = false;
-                    send_line(&mut stream, "331 Password required")?;
+                    send_line(&mut writer, "331 Password required")?;
                 }
             }
             "PASS" => {
@@ -278,36 +319,38 @@ fn handle_etp_session(
                     if ok {
                         session.authed = true;
                         session.failed_auth_attempts = 0;
-                        send_line(&mut stream, "230 Logged on")?;
+                        send_line(&mut writer, "230 Logged on")?;
                     } else {
                         session.authed = false;
-                        session.failed_auth_attempts = session.failed_auth_attempts.saturating_add(1);
+                        session.failed_auth_attempts =
+                            session.failed_auth_attempts.saturating_add(1);
                         if session.failed_auth_attempts >= MAX_FAILED_AUTH_ATTEMPTS {
-                            send_line(&mut stream, "421 Too many failed login attempts")?;
+                            send_line(&mut writer, "421 Too many failed login attempts")?;
                             break;
                         }
-                        send_line(&mut stream, "530 Login or password incorrect")?;
+                        send_line(&mut writer, "530 Login or password incorrect")?;
                     }
                 } else {
                     session.authed = true;
-                    send_line(&mut stream, "230 Logged on")?;
+                    send_line(&mut writer, "230 Logged on")?;
                 }
             }
             "SIZE" => {
                 if !session.authed {
-                    send_line(&mut stream, "530 Please login with USER and PASS")?;
+                    send_line(&mut writer, "530 Please login with USER and PASS")?;
                     continue;
                 }
                 match resolve_and_open_indexed_file(raw_arg, engine) {
                     Ok((_file, meta, _canon)) => {
-                        send_line(&mut stream, &format!("213 {}", meta.len()))?;
+                        writeln!(writer, "213 {}\r", meta.len())?;
+                        writer.flush()?;
                     }
-                    Err(_) => send_line(&mut stream, "550 File not found")?,
+                    Err(_) => send_line(&mut writer, "550 File not found")?,
                 }
             }
             "MDTM" => {
                 if !session.authed {
-                    send_line(&mut stream, "530 Please login with USER and PASS")?;
+                    send_line(&mut writer, "530 Please login with USER and PASS")?;
                     continue;
                 }
                 match resolve_and_open_indexed_file(raw_arg, engine)
@@ -317,19 +360,20 @@ fn handle_etp_session(
                 {
                     Some(dur) => {
                         let mdtm = unix_secs_to_mdtm_utc(dur.as_secs() as i64);
-                        send_line(&mut stream, &format!("213 {mdtm}"))?;
+                        writeln!(writer, "213 {mdtm}\r")?;
+                        writer.flush()?;
                     }
-                    None => send_line(&mut stream, "550 File not found")?,
+                    None => send_line(&mut writer, "550 File not found")?,
                 }
             }
             "EVERYTHING" => {
                 if !session.authed {
-                    send_line(&mut stream, "530 Please login with USER and PASS")?;
+                    send_line(&mut writer, "530 Please login with USER and PASS")?;
                     continue;
                 }
-                handle_everything_cmd(&mut stream, engine, &mut session, raw_arg)?;
+                handle_everything_cmd(&mut writer, engine, &mut session, raw_arg)?;
             }
-            _ => send_line(&mut stream, "502 Command not implemented")?,
+            _ => send_line(&mut writer, "502 Command not implemented")?,
         }
     }
 
@@ -337,8 +381,8 @@ fn handle_etp_session(
     Ok(())
 }
 
-fn handle_everything_cmd(
-    stream: &mut TcpStream,
+fn handle_everything_cmd<W: Write>(
+    writer: &mut W,
     engine: &MultiVolumeEngine,
     session: &mut EtpSession,
     arg: &str,
@@ -351,51 +395,51 @@ fn handle_everything_cmd(
     match sub.as_str() {
         "SEARCH" => {
             session.query = rest_raw.to_string();
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "OFFSET" => {
             session.offset = rest.parse().unwrap_or(0);
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "COUNT" => {
             session.count = rest.parse::<usize>().unwrap_or(100).min(10_000);
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "CASE" => {
             session.match_case = rest == "1";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "PATH" => {
             session.match_path = rest == "1";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "WHOLE_WORD" => {
             session.match_whole_word = rest == "1";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "REGEX" => {
             session.match_regex = rest == "1";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "PATH_COLUMN" => {
             session.col_path = rest != "0";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "SIZE_COLUMN" => {
             session.col_size = rest != "0";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "DATE_MODIFIED_COLUMN" => {
             session.col_dm = rest != "0";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "DATE_CREATED_COLUMN" => {
             session.col_dc = rest != "0";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "ATTRIBUTES_COLUMN" => {
             session.col_attr = rest != "0";
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "SORT" => {
             let up = rest.to_ascii_uppercase();
@@ -417,7 +461,7 @@ fn handle_everything_cmd(
             };
             session.sort_col = col;
             session.sort_order = ord;
-            send_line(stream, "200 OK")
+            send_line(writer, "200 OK")
         }
         "QUERY" => {
             let eff_q = session.effective_query();
@@ -431,47 +475,50 @@ fn handle_everything_cmd(
                     pinyin_enabled: true,
                 },
             );
-            let mut out = String::with_capacity(res.rows.len() * 128 + 128);
-            out.push_str("200-Query results\r\n");
-            out.push_str(&format!(" TOTALRESULTS {}\r\n", res.total_matches));
-            out.push_str(&format!(" ITEMCOUNT {}\r\n", res.rows.len()));
+            writer.write_all(b"200-Query results\r\n")?;
+            write!(
+                writer,
+                " TOTALRESULTS {}\r\n ITEMCOUNT {}\r\n",
+                res.total_matches,
+                res.rows.len()
+            )?;
             for r in &res.rows {
-                let safe_name = sanitize_single_line(&r.name);
                 if r.is_dir {
-                    out.push_str(&format!(" FOLDER {safe_name}\r\n"));
+                    writer.write_all(b" FOLDER ")?;
                 } else {
-                    out.push_str(&format!(" FILE {safe_name}\r\n"));
+                    writer.write_all(b" FILE ")?;
                 }
+                write_sanitized_single_line(writer, &r.name)?;
+                writer.write_all(b"\r\n")?;
                 if session.col_path {
-                    let safe_path = sanitize_single_line(&r.parent_path);
-                    out.push_str(&format!(" PATH {safe_path}\r\n"));
+                    writer.write_all(b" PATH ")?;
+                    write_sanitized_single_line(writer, &r.parent_path)?;
+                    writer.write_all(b"\r\n")?;
                 }
                 if session.col_size {
-                    out.push_str(&format!(" SIZE {}\r\n", r.size));
+                    write!(writer, " SIZE {}\r\n", r.size)?;
                 }
                 if session.col_dm {
-                    out.push_str(&format!(" DATE_MODIFIED {}\r\n", r.mtime));
+                    write!(writer, " DATE_MODIFIED {}\r\n", r.mtime)?;
                 }
                 if session.col_dc {
-                    out.push_str(&format!(" DATE_CREATED {}\r\n", r.ctime));
+                    write!(writer, " DATE_CREATED {}\r\n", r.ctime)?;
                 }
                 if session.col_attr {
-                    out.push_str(&format!(" ATTRIBUTES {}\r\n", r.file_attributes));
+                    write!(writer, " ATTRIBUTES {}\r\n", r.file_attributes)?;
                 }
             }
-            out.push_str("200 End\r\n");
-            stream.write_all(out.as_bytes())?;
-            stream.flush()
+            writer.write_all(b"200 End\r\n")?;
+            writer.flush()
         }
-        _ => send_line(stream, "502 Unknown EVERYTHING subcommand"),
+        _ => send_line(writer, "502 Unknown EVERYTHING subcommand"),
     }
 }
 
-fn send_line(stream: &mut TcpStream, msg: &str) -> std::io::Result<()> {
-    let clean = sanitize_single_line(msg);
-    stream.write_all(clean.as_bytes())?;
-    stream.write_all(b"\r\n")?;
-    stream.flush()
+fn send_line<W: Write>(writer: &mut W, msg: &str) -> std::io::Result<()> {
+    write_sanitized_single_line(writer, msg)?;
+    writer.write_all(b"\r\n")?;
+    writer.flush()
 }
 
 #[cfg(test)]
@@ -704,7 +751,10 @@ mod tests {
         conn.write_all(b"EVERYTHING QUERY\r\n").unwrap();
         line.clear();
         reader.read_line(&mut line).unwrap();
-        assert!(line.starts_with("530 "), "USER did not reset authed: {line}");
+        assert!(
+            line.starts_with("530 "),
+            "USER did not reset authed: {line}"
+        );
 
         // Re-login properly.
         conn.write_all(b"USER admin\r\n").unwrap();
@@ -762,13 +812,18 @@ mod tests {
             }
         }
         assert!(lines.iter().any(|l| l.starts_with(" FILE evil")));
-        assert!(lines.iter().any(|l| l == " SIZE 42"), "premature 200 End injection occurred: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l == " SIZE 42"),
+            "premature 200 End injection occurred: {lines:?}"
+        );
 
         conn.write_all(b"QUIT\r\n").unwrap();
 
         // Separate connection: oversized pre-auth line must be rejected with 500 without OOM.
         let mut conn2 = TcpStream::connect(addr).unwrap();
-        conn2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn2
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut r2 = BufReader::new(conn2.try_clone().unwrap());
         line.clear();
         r2.read_line(&mut line).unwrap();
@@ -776,7 +831,10 @@ mod tests {
         conn2.write_all(huge.as_bytes()).unwrap();
         line.clear();
         r2.read_line(&mut line).unwrap();
-        assert!(line.starts_with("500 "), "expected 500 Line too long, got: {line}");
+        assert!(
+            line.starts_with("500 "),
+            "expected 500 Line too long, got: {line}"
+        );
 
         stop.store(true, Ordering::SeqCst);
         srv.join().unwrap();

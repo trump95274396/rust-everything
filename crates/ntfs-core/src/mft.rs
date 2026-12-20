@@ -105,17 +105,11 @@ pub struct AttributeListEntry {
     pub name_len: u8,
 }
 
-/// Parsed single MFT file record (either base record or extension record).
-#[derive(Debug, Clone)]
-pub struct ParsedMftRecord {
-    pub record_index: u64,
-    pub sequence_number: u16,
-    pub flags: u16,
+/// Cold Record-0 / extension fields allocated only when requested.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedRecordExtra {
+    /// Base record reference when this record is an extension record.
     pub base_file_record: Option<FileRef>,
-    pub standard_info: Option<StandardInfo>,
-    pub file_names: Vec<FileNameAttr>,
-    /// Logical size of the unnamed `$DATA` stream (from resident or non-resident `lowest_vcn == 0`).
-    pub unnamed_data_size: Option<u64>,
     /// Data runs of the first unnamed `$DATA` stream (only captured when requested, e.g. Record 0 `$MFT`).
     pub unnamed_data_runs: Vec<DataRun>,
     /// Lowest VCN of the first unnamed `$DATA` attribute (for sorting multi-extent Record 0 runs).
@@ -128,6 +122,133 @@ pub struct ParsedMftRecord {
     pub attr_list_runs: Vec<DataRun>,
     /// Logical byte size of a non-resident `$ATTRIBUTE_LIST` stream.
     pub attr_list_size: u64,
+}
+
+/// Compact inline container for 0, 1, or N `$FILE_NAME` attributes on an MFT record.
+#[derive(Debug, Clone, Default)]
+pub enum FileNameList {
+    #[default]
+    Empty,
+    One(Box<FileNameAttr>),
+    Many(Box<Vec<FileNameAttr>>),
+}
+
+impl FileNameList {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<&FileNameAttr> {
+        match self {
+            Self::Empty => None,
+            Self::One(f) => Some(f),
+            Self::Many(v) => v.first(),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[FileNameAttr] {
+        match self {
+            Self::Empty => &[],
+            Self::One(f) => std::slice::from_ref(f),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, FileNameAttr> {
+        self.as_slice().iter()
+    }
+
+    pub fn push(&mut self, item: FileNameAttr) {
+        match self {
+            Self::Empty => *self = Self::One(Box::new(item)),
+            Self::One(_) => {
+                let Self::One(prev) = std::mem::take(self) else {
+                    unreachable!();
+                };
+                *self = Self::Many(Box::new(vec![*prev, item]));
+            }
+            Self::Many(v) => v.push(item),
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        match other {
+            Self::Empty => {}
+            Self::One(item) => self.push(*item),
+            Self::Many(mut items) => match self {
+                Self::Empty => *self = Self::Many(items),
+                Self::One(_) => {
+                    let Self::One(prev) = std::mem::take(self) else {
+                        unreachable!();
+                    };
+                    let mut combined = Vec::with_capacity(1 + items.len());
+                    combined.push(*prev);
+                    combined.append(&mut items);
+                    *self = Self::Many(Box::new(combined));
+                }
+                Self::Many(v) => v.append(&mut items),
+            },
+        }
+    }
+}
+
+impl std::ops::Index<usize> for FileNameList {
+    type Output = FileNameAttr;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.as_slice()[index]
+    }
+}
+
+impl IntoIterator for FileNameList {
+    type Item = FileNameAttr;
+    type IntoIter = std::vec::IntoIter<FileNameAttr>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => Vec::new().into_iter(),
+            Self::One(f) => vec![*f].into_iter(),
+            Self::Many(v) => v.into_iter(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a FileNameList {
+    type Item = &'a FileNameAttr;
+    type IntoIter = std::slice::Iter<'a, FileNameAttr>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Parsed single MFT file record (either base record or extension record).
+#[derive(Debug, Clone)]
+pub struct ParsedMftRecord {
+    pub record_index: u64,
+    pub sequence_number: u16,
+    pub flags: u16,
+    has_unnamed_data_size: bool,
+    /// Logical size of the unnamed `$DATA` stream (valid when `has_unnamed_data_size` is true).
+    pub unnamed_data_size: u64,
+    pub standard_info: Option<StandardInfo>,
+    pub file_names: FileNameList,
+    /// Optional heavyweight Record-0 / extension / attribute-list fields.
+    pub extra: Option<Box<ParsedRecordExtra>>,
 }
 
 impl ParsedMftRecord {
@@ -144,6 +265,55 @@ impl ParsedMftRecord {
     #[inline]
     pub fn is_directory(&self) -> bool {
         (self.flags & MFT_FLAG_DIRECTORY) != 0
+    }
+
+    #[inline]
+    pub fn base_file_record(&self) -> Option<FileRef> {
+        self.extra.as_deref().and_then(|e| e.base_file_record)
+    }
+
+    #[inline]
+    pub fn unnamed_data_size(&self) -> Option<u64> {
+        self.has_unnamed_data_size.then_some(self.unnamed_data_size)
+    }
+
+    #[inline]
+    fn set_unnamed_data_size(&mut self, size: u64) {
+        self.has_unnamed_data_size = true;
+        self.unnamed_data_size = size;
+    }
+
+    #[inline]
+    pub fn unnamed_data_runs(&self) -> &[DataRun] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| e.unnamed_data_runs.as_slice())
+    }
+
+    #[inline]
+    pub fn unnamed_data_extents(&self) -> &[(u64, Vec<DataRun>)] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| e.unnamed_data_extents.as_slice())
+    }
+
+    #[inline]
+    pub fn attr_list(&self) -> &[AttributeListEntry] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| e.attr_list.as_slice())
+    }
+
+    #[inline]
+    pub fn attr_list_runs(&self) -> &[DataRun] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| e.attr_list_runs.as_slice())
+    }
+
+    #[inline]
+    pub fn attr_list_size(&self) -> u64 {
+        self.extra.as_deref().map_or(0, |e| e.attr_list_size)
     }
 }
 
@@ -166,6 +336,8 @@ pub struct MftEntry {
 pub struct ParseRecordOptions {
     pub capture_data_runs: bool,
     pub capture_attr_list: bool,
+    /// Defer decoding pure DOS 8.3 `$FILE_NAME` payloads, decoding one only if no non-DOS name exists.
+    pub skip_dos_names_when_win32_present: bool,
 }
 
 /// Controls filtering when assembling final `MftEntry` rows from parsed MFT records.
@@ -221,18 +393,26 @@ pub fn apply_usa_fixup(record: &mut [u8]) -> Result<()> {
     let usa_offset = read_u16_le(record, 0x04).unwrap() as usize;
     let usa_count = read_u16_le(record, 0x06).unwrap() as usize;
     if usa_offset < 42 {
-        return Err(NtfsError::InvalidMftRecord("usa_offset overlaps MFT header"));
+        return Err(NtfsError::InvalidMftRecord(
+            "usa_offset overlaps MFT header",
+        ));
     }
     let sector_count = record.len() / USA_STRIDE;
     if sector_count == 0 {
-        return Err(NtfsError::InvalidMftRecord("record shorter than one 512-byte sector"));
+        return Err(NtfsError::InvalidMftRecord(
+            "record shorter than one 512-byte sector",
+        ));
     }
     let min_usa_count = 1 + sector_count;
     if usa_count < min_usa_count {
-        return Err(NtfsError::InvalidMftRecord("usa_count too small for record sectors"));
+        return Err(NtfsError::InvalidMftRecord(
+            "usa_count too small for record sectors",
+        ));
     }
     if usa_count - 1 > sector_count {
-        return Err(NtfsError::InvalidMftRecord("usa_count exceeds record sector count"));
+        return Err(NtfsError::InvalidMftRecord(
+            "usa_count exceeds record sector count",
+        ));
     }
     let usa_end = usa_offset
         .checked_add(
@@ -283,7 +463,9 @@ pub fn parse_data_runs(bytes: &[u8]) -> Result<Vec<DataRun>> {
         let len_size = (header & 0x0F) as usize;
         let off_size = ((header >> 4) & 0x0F) as usize;
         if len_size == 0 || len_size > 8 || off_size > 8 {
-            return Err(NtfsError::InvalidDataRuns("run field byte length out of 1..=8 range"));
+            return Err(NtfsError::InvalidDataRuns(
+                "run field byte length out of 1..=8 range",
+            ));
         }
         if pos + len_size + off_size > bytes.len() {
             return Err(NtfsError::InvalidDataRuns("truncated run entry"));
@@ -306,7 +488,11 @@ pub fn parse_data_runs(bytes: &[u8]) -> Result<Vec<DataRun>> {
 
         // LCN offset delta is signed little-endian; sign-extend based on MSB of last byte.
         let is_negative = (bytes[pos + off_size - 1] & 0x80) != 0;
-        let mut off_buf = if is_negative { [0xFFu8; 8] } else { [0x00u8; 8] };
+        let mut off_buf = if is_negative {
+            [0xFFu8; 8]
+        } else {
+            [0x00u8; 8]
+        };
         off_buf[..off_size].copy_from_slice(&bytes[pos..pos + off_size]);
         let delta = i64::from_le_bytes(off_buf);
         pos += off_size;
@@ -374,17 +560,18 @@ pub fn parse_mft_record_in_place(
         record_index,
         sequence_number,
         flags,
-        base_file_record,
+        has_unnamed_data_size: false,
+        unnamed_data_size: 0,
         standard_info: None,
-        file_names: Vec::new(),
-        unnamed_data_size: None,
-        unnamed_data_runs: Vec::new(),
-        unnamed_data_lowest_vcn: 0,
-        unnamed_data_extents: Vec::new(),
-        attr_list: Vec::new(),
-        attr_list_runs: Vec::new(),
-        attr_list_size: 0,
+        file_names: FileNameList::Empty,
+        extra: base_file_record.map(|base_ref| {
+            Box::new(ParsedRecordExtra {
+                base_file_record: Some(base_ref),
+                ..Default::default()
+            })
+        }),
     };
+    let mut first_dos_payload_range: Option<(usize, usize)> = None;
 
     let mut pos = first_attr_offset;
     while pos + 4 <= limit {
@@ -419,22 +606,32 @@ pub fn parse_mft_record_in_place(
                 }
             }
             ATTR_FILE_NAME if !non_resident => {
-                if let Some(payload) = resident_payload(attr)
-                    && let Some(fn_attr) = parse_file_name_payload(payload)
-                {
-                    parsed.file_names.push(fn_attr);
+                if let Some((payload_start, payload_end)) = resident_payload_range(attr) {
+                    let abs_start = pos + payload_start;
+                    let abs_end = pos + payload_end;
+                    let payload = &record[abs_start..abs_end];
+                    if options.skip_dos_names_when_win32_present
+                        && payload.len() >= 66
+                        && payload[0x41] == NAMESPACE_DOS
+                    {
+                        if first_dos_payload_range.is_none() {
+                            first_dos_payload_range = Some((abs_start, abs_end));
+                        }
+                    } else if let Some(fn_attr) = parse_file_name_payload(payload) {
+                        parsed.file_names.push(fn_attr);
+                    }
                 }
             }
             ATTR_DATA if name_len == 0 => {
                 if !non_resident {
                     if let Some(value_len) = read_u32_le(attr, 0x10) {
-                        parsed.unnamed_data_size = Some(value_len as u64);
+                        parsed.set_unnamed_data_size(value_len as u64);
                     }
                 } else if attr.len() >= 64 {
                     let lowest_vcn = read_u64_le(attr, 0x10).unwrap_or(0);
                     if lowest_vcn == 0 {
                         let real_size = read_u64_le(attr, 0x30).unwrap_or(0);
-                        parsed.unnamed_data_size = Some(real_size);
+                        parsed.set_unnamed_data_size(real_size);
                     }
                     if options.capture_data_runs {
                         let runs_off = read_u16_le(attr, 0x20).unwrap_or(0) as usize;
@@ -444,23 +641,32 @@ pub fn parse_mft_record_in_place(
                             ));
                         }
                         let runs = parse_data_runs(&attr[runs_off..])?;
-                        if parsed.unnamed_data_extents.is_empty() {
-                            parsed.unnamed_data_lowest_vcn = lowest_vcn;
-                            parsed.unnamed_data_runs = runs.clone();
+                        let extra = parsed
+                            .extra
+                            .get_or_insert_with(|| Box::new(ParsedRecordExtra::default()));
+                        if extra.unnamed_data_extents.is_empty() {
+                            extra.unnamed_data_lowest_vcn = lowest_vcn;
+                            extra.unnamed_data_runs = runs.clone();
                         }
-                        parsed.unnamed_data_extents.push((lowest_vcn, runs));
+                        extra.unnamed_data_extents.push((lowest_vcn, runs));
                     }
                 }
             }
             ATTR_ATTRIBUTE_LIST if options.capture_attr_list => {
                 if !non_resident {
                     if let Some(payload) = resident_payload(attr) {
-                        parsed.attr_list.extend(parse_attribute_list(payload));
+                        let extra = parsed
+                            .extra
+                            .get_or_insert_with(|| Box::new(ParsedRecordExtra::default()));
+                        extra.attr_list.extend(parse_attribute_list(payload));
                     }
                 } else if attr.len() >= 64 {
                     let lowest_vcn = read_u64_le(attr, 0x10).unwrap_or(0);
+                    let extra = parsed
+                        .extra
+                        .get_or_insert_with(|| Box::new(ParsedRecordExtra::default()));
                     if lowest_vcn == 0 {
-                        parsed.attr_list_size = read_u64_le(attr, 0x30).unwrap_or(0);
+                        extra.attr_list_size = read_u64_le(attr, 0x30).unwrap_or(0);
                     }
                     let runs_off = read_u16_le(attr, 0x20).unwrap_or(0) as usize;
                     if runs_off < 64 || runs_off >= attr.len() {
@@ -469,7 +675,7 @@ pub fn parse_mft_record_in_place(
                         ));
                     }
                     let runs = parse_data_runs(&attr[runs_off..])?;
-                    parsed.attr_list_runs.extend(runs);
+                    extra.attr_list_runs.extend(runs);
                 }
             }
             _ => {}
@@ -478,18 +684,32 @@ pub fn parse_mft_record_in_place(
         pos += attr_len;
     }
 
+    if options.skip_dos_names_when_win32_present
+        && parsed.file_names.is_empty()
+        && let Some((s, e)) = first_dos_payload_range
+        && let Some(fn_attr) = parse_file_name_payload(&record[s..e])
+    {
+        parsed.file_names.push(fn_attr);
+    }
+
     Ok(Some(parsed))
 }
 
 #[inline]
-fn resident_payload(attr: &[u8]) -> Option<&[u8]> {
+fn resident_payload_range(attr: &[u8]) -> Option<(usize, usize)> {
     if attr.len() < 24 {
         return None;
     }
     let value_len = read_u32_le(attr, 0x10)? as usize;
     let value_off = read_u16_le(attr, 0x14)? as usize;
     let end = value_off.checked_add(value_len)?;
-    attr.get(value_off..end)
+    (end <= attr.len()).then_some((value_off, end))
+}
+
+#[inline]
+fn resident_payload(attr: &[u8]) -> Option<&[u8]> {
+    let (start, end) = resident_payload_range(attr)?;
+    attr.get(start..end)
 }
 
 fn parse_file_name_payload(payload: &[u8]) -> Option<FileNameAttr> {
@@ -568,125 +788,208 @@ pub fn assemble_single_file_entries(
     assemble_mft_entries_internal(records, options, false)
 }
 
+const DENSE_ASSEMBLE_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct DirTopology {
+    seq: u16,
+    is_dir: bool,
+    parent_ref: Option<FileRef>,
+}
+
+fn extract_dir_topology(rec: &ParsedMftRecord) -> DirTopology {
+    let parent_ref = rec
+        .file_names
+        .iter()
+        .find(|f| f.namespace != NAMESPACE_DOS)
+        .or_else(|| rec.file_names.first())
+        .map(|f| f.parent_ref);
+    DirTopology {
+        seq: rec.sequence_number,
+        is_dir: rec.is_directory(),
+        parent_ref,
+    }
+}
+
 fn assemble_mft_entries_internal(
     records: Vec<ParsedMftRecord>,
     options: MftAssembleOptions,
     validate_ancestors: bool,
 ) -> Vec<MftEntry> {
-    let mut base_records: HashMap<u64, ParsedMftRecord> = HashMap::with_capacity(records.len());
+    let approx_count = records.len();
+    let max_dense_idx = if validate_ancestors {
+        records
+            .iter()
+            .filter(|r| {
+                r.base_file_record().is_none() && (r.record_index as usize) < DENSE_ASSEMBLE_LIMIT
+            })
+            .map(|r| r.record_index as usize)
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut dense: Vec<Option<ParsedMftRecord>> = if max_dense_idx > 0 {
+        let mut v = Vec::with_capacity(max_dense_idx);
+        v.resize_with(max_dense_idx, || None);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut sparse: HashMap<u64, ParsedMftRecord> = HashMap::new();
     let mut extensions: Vec<ParsedMftRecord> = Vec::new();
 
     for rec in records {
-        if rec.base_file_record.is_some() {
+        if rec.base_file_record().is_some() {
             extensions.push(rec);
         } else {
-            base_records.insert(rec.record_index, rec);
+            let idx = rec.record_index as usize;
+            if idx < dense.len() {
+                dense[idx] = Some(rec);
+            } else {
+                sparse.insert(rec.record_index, rec);
+            }
         }
     }
 
     for ext in extensions {
-        let Some(base_ref) = ext.base_file_record else {
+        let Some(base_ref) = ext.base_file_record() else {
             continue;
         };
-        if let Some(base) = base_records.get_mut(&base_ref.record_index()) {
+        let base_idx = base_ref.record_index();
+        let base_opt = if (base_idx as usize) < dense.len() {
+            dense[base_idx as usize].as_mut()
+        } else {
+            sparse.get_mut(&base_idx)
+        };
+        if let Some(base) = base_opt {
             // Verify sequence number matches to guard against stale unlinked extension records.
-            if base_ref.sequence_number() != 0
-                && base.sequence_number != base_ref.sequence_number()
+            if base_ref.sequence_number() != 0 && base.sequence_number != base_ref.sequence_number()
             {
                 continue;
             }
             if base.standard_info.is_none() && ext.standard_info.is_some() {
                 base.standard_info = ext.standard_info;
             }
-            if base.unnamed_data_size.is_none() && ext.unnamed_data_size.is_some() {
-                base.unnamed_data_size = ext.unnamed_data_size;
+            if !base.has_unnamed_data_size && ext.has_unnamed_data_size {
+                base.set_unnamed_data_size(ext.unnamed_data_size);
             }
             base.file_names.extend(ext.file_names);
         }
     }
 
-    // When excluding internal NTFS metadata, identify `$Extend` (record 11) and all its descendants
-    // (such as `$RmMetadata`, `$Txf`, `$TxfLog`, `$Deleted`, `$UsnJrnl`) plus detached orphans
-    // whose parent directory no longer exists in the MFT.
-    let mut is_valid_user_dir: HashMap<u64, bool> = HashMap::new();
-    if validate_ancestors && !options.include_ntfs_metadata {
-        is_valid_user_dir.insert(MFT_RECORD_ROOT, true);
+    // Build compact ancestor-validation cache when excluding internal NTFS metadata (`$Extend` etc.)
+    // and detached orphans. Using `u8` dense cache (`0=unknown, 1=invalid, 2=valid`) avoids a giant HashMap.
+    let need_ancestor_check = validate_ancestors && !options.include_ntfs_metadata;
+    let mut dense_valid: Vec<u8> = if need_ancestor_check && !dense.is_empty() {
+        vec![0u8; dense.len()]
+    } else {
+        Vec::new()
+    };
+    let mut sparse_valid: HashMap<u64, bool> = HashMap::new();
+    let mut dir_topo_dense: Vec<Option<DirTopology>> = Vec::new();
+    let mut dir_topo_sparse: HashMap<u64, DirTopology> = HashMap::new();
+
+    if need_ancestor_check {
+        if (MFT_RECORD_ROOT as usize) < dense_valid.len() {
+            dense_valid[MFT_RECORD_ROOT as usize] = 2;
+        } else {
+            sparse_valid.insert(MFT_RECORD_ROOT, true);
+        }
+        dir_topo_dense = dense
+            .iter()
+            .map(|opt| opt.as_ref().map(extract_dir_topology))
+            .collect();
+        for (&k, rec) in &sparse {
+            dir_topo_sparse.insert(k, extract_dir_topology(rec));
+        }
     }
 
-    let check_ancestor_valid =
-        |start_parent: FileRef,
-         base_map: &HashMap<u64, ParsedMftRecord>,
-         cache: &mut HashMap<u64, bool>|
-         -> bool {
-            let mut chain: Vec<u64> = Vec::with_capacity(16);
-            let mut cur = start_parent;
-            let result = loop {
-                let cur_idx = cur.record_index();
-                if cur_idx == MFT_RECORD_ROOT {
-                    break true;
-                }
-                if cur_idx < MFT_RECORD_FIRST_USER {
-                    // Internal metadata directory such as `$Extend` (record 11).
-                    break false;
-                }
-                if chain.len() >= MAX_ANCESTOR_DEPTH || chain.contains(&cur_idx) {
-                    break false;
-                }
-                let Some(dir_rec) = base_map.get(&cur_idx) else {
-                    // Parent directory record is absent/deleted -> orphan entry.
-                    break false;
-                };
-                if cur.sequence_number() != 0 && dir_rec.sequence_number != cur.sequence_number() {
-                    // Parent MFT slot was reused with a different sequence number.
-                    break false;
-                }
-                if let Some(&cached) = cache.get(&cur_idx) {
-                    break cached;
-                }
-                if !dir_rec.is_directory() {
-                    break false;
-                }
-                let Some(next_p) = dir_rec
-                    .file_names
-                    .iter()
-                    .find(|f| f.namespace != NAMESPACE_DOS)
-                    .or_else(|| dir_rec.file_names.first())
-                    .map(|f| f.parent_ref)
-                else {
-                    break false;
-                };
-                chain.push(cur_idx);
-                cur = next_p;
-            };
-            for node in chain {
-                cache.insert(node, result);
+    let check_ancestor_valid = |start_parent: FileRef,
+                                dense_v: &mut [u8],
+                                sparse_v: &mut HashMap<u64, bool>,
+                                topo_d: &[Option<DirTopology>],
+                                topo_s: &HashMap<u64, DirTopology>|
+     -> bool {
+        let mut chain: Vec<u64> = Vec::with_capacity(16);
+        let mut cur = start_parent;
+        let result = loop {
+            let cur_idx = cur.record_index();
+            if cur_idx == MFT_RECORD_ROOT {
+                break true;
             }
-            result
+            if cur_idx < MFT_RECORD_FIRST_USER {
+                // Internal metadata directory such as `$Extend` (record 11).
+                break false;
+            }
+            if chain.len() >= MAX_ANCESTOR_DEPTH || chain.contains(&cur_idx) {
+                break false;
+            }
+            let dir_topo = if (cur_idx as usize) < topo_d.len() {
+                topo_d[cur_idx as usize]
+            } else {
+                topo_s.get(&cur_idx).copied()
+            };
+            let Some(dir_topo) = dir_topo else {
+                // Parent directory record is absent/deleted -> orphan entry.
+                break false;
+            };
+            if cur.sequence_number() != 0 && dir_topo.seq != cur.sequence_number() {
+                // Parent MFT slot was reused with a different sequence number.
+                break false;
+            }
+            if (cur_idx as usize) < dense_v.len() {
+                match dense_v[cur_idx as usize] {
+                    2 => break true,
+                    1 => break false,
+                    _ => {}
+                }
+            } else if let Some(&cached) = sparse_v.get(&cur_idx) {
+                break cached;
+            }
+            if !dir_topo.is_dir {
+                break false;
+            }
+            let Some(next_p) = dir_topo.parent_ref else {
+                break false;
+            };
+            chain.push(cur_idx);
+            cur = next_p;
         };
+        let tag = if result { 2u8 } else { 1u8 };
+        for node in chain {
+            if (node as usize) < dense_v.len() {
+                dense_v[node as usize] = tag;
+            } else {
+                sparse_v.insert(node, result);
+            }
+        }
+        result
+    };
 
-    let mut entries = Vec::with_capacity(base_records.len());
-    for (&rec_idx, rec) in &base_records {
+    let mut entries = Vec::with_capacity(approx_count);
+    let mut emit_record = |rec: ParsedMftRecord| {
+        let rec_idx = rec.record_index;
         if !options.include_ntfs_metadata
             && rec_idx < MFT_RECORD_FIRST_USER
             && rec_idx != MFT_RECORD_ROOT
         {
-            continue;
+            return;
         }
 
         let is_dir = rec.is_directory();
         let std_info = rec.standard_info;
-        let auth_size = if is_dir {
-            0
-        } else {
-            rec.unnamed_data_size.unwrap_or(0)
-        };
+        let unnamed_size = rec.unnamed_data_size();
+        let auth_size = if is_dir { 0 } else { unnamed_size.unwrap_or(0) };
         let file_ref = rec.file_ref();
 
         // Filter out pure DOS 8.3 short names unless explicitly requested,
         // unless a record ONLY has a DOS name (rare legacy case).
         let has_non_dos = rec.file_names.iter().any(|f| f.namespace != NAMESPACE_DOS);
 
-        for fn_attr in &rec.file_names {
+        for fn_attr in rec.file_names {
             if !options.include_dos_short_names && has_non_dos && fn_attr.namespace == NAMESPACE_DOS
             {
                 continue;
@@ -695,8 +998,10 @@ fn assemble_mft_entries_internal(
                 if validate_ancestors {
                     if !check_ancestor_valid(
                         fn_attr.parent_ref,
-                        &base_records,
-                        &mut is_valid_user_dir,
+                        &mut dense_valid,
+                        &mut sparse_valid,
+                        &dir_topo_dense,
+                        &dir_topo_sparse,
                     ) {
                         continue;
                     }
@@ -708,9 +1013,7 @@ fn assemble_mft_entries_internal(
                 }
             }
 
-            let file_attributes = std_info
-                .map(|s| s.file_attributes)
-                .unwrap_or(fn_attr.flags)
+            let file_attributes = std_info.map(|s| s.file_attributes).unwrap_or(fn_attr.flags)
                 | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
             let mtime = std_info
                 .map(|s| s.modified_time)
@@ -723,13 +1026,13 @@ fn assemble_mft_entries_internal(
             let size = if is_dir {
                 0
             } else {
-                rec.unnamed_data_size.unwrap_or(fn_attr.fallback_size.max(auth_size))
+                unnamed_size.unwrap_or(fn_attr.fallback_size.max(auth_size))
             };
 
             entries.push(MftEntry {
                 file_ref,
                 parent_ref: fn_attr.parent_ref,
-                name: fn_attr.name.clone(),
+                name: fn_attr.name,
                 is_dir,
                 file_attributes,
                 size,
@@ -737,6 +1040,13 @@ fn assemble_mft_entries_internal(
                 ctime,
             });
         }
+    };
+
+    for rec in dense.into_iter().flatten() {
+        emit_record(rec);
+    }
+    for (_, rec) in sparse {
+        emit_record(rec);
     }
 
     entries
@@ -761,7 +1071,8 @@ pub mod test_helpers {
             let usa_offset: u16 = 0x30;
             let sector_count = record_size / USA_STRIDE;
             let usa_count = (sector_count + 1) as u16;
-            let first_attr_offset = ((usa_offset as usize + (usa_count as usize) * 2 + 7) & !7) as u16;
+            let first_attr_offset =
+                ((usa_offset as usize + (usa_count as usize) * 2 + 7) & !7) as u16;
 
             buf[0x00..0x04].copy_from_slice(b"FILE");
             buf[0x04..0x06].copy_from_slice(&usa_offset.to_le_bytes());
@@ -845,8 +1156,7 @@ pub mod test_helpers {
             self.buf[start + 4..start + 8].copy_from_slice(&(attr_len as u32).to_le_bytes());
             self.buf[start + 8] = 1; // non-resident
             self.buf[start + 9] = 0; // unnamed
-            self.buf[start + 0x0E..start + 0x10]
-                .copy_from_slice(&self.next_attr_id.to_le_bytes());
+            self.buf[start + 0x0E..start + 0x10].copy_from_slice(&self.next_attr_id.to_le_bytes());
             self.next_attr_id += 1;
 
             self.buf[start + 0x10..start + 0x18].copy_from_slice(&lowest_vcn.to_le_bytes());
@@ -871,8 +1181,7 @@ pub mod test_helpers {
             self.buf[start + 4..start + 8].copy_from_slice(&(attr_len as u32).to_le_bytes());
             self.buf[start + 8] = 0; // resident
             self.buf[start + 9] = 0; // unnamed
-            self.buf[start + 0x0E..start + 0x10]
-                .copy_from_slice(&self.next_attr_id.to_le_bytes());
+            self.buf[start + 0x0E..start + 0x10].copy_from_slice(&self.next_attr_id.to_le_bytes());
             self.next_attr_id += 1;
             self.buf[start + 0x10..start + 0x14]
                 .copy_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -915,7 +1224,9 @@ mod tests {
         // Run 2: header=0x21 -> len_size=1 (count=0x08=8), off_size=2 (delta=-0x0100 = -256 -> LCN 786176)
         // Run 3: header=0x01 -> len_size=1 (count=0x04=4), off_size=0 (sparse)
         // Terminator: 0x00
-        let raw = [0x31, 0x10, 0x00, 0x00, 0x0C, 0x21, 0x08, 0x00, 0xFF, 0x01, 0x04, 0x00];
+        let raw = [
+            0x31, 0x10, 0x00, 0x00, 0x0C, 0x21, 0x08, 0x00, 0xFF, 0x01, 0x04, 0x00,
+        ];
         let runs = parse_data_runs(&raw).unwrap();
         assert_eq!(
             runs,
@@ -958,6 +1269,7 @@ mod tests {
             ParseRecordOptions {
                 capture_data_runs: true,
                 capture_attr_list: false,
+                skip_dos_names_when_win32_present: false,
             },
         )
         .unwrap()
@@ -965,13 +1277,13 @@ mod tests {
 
         assert_eq!(parsed.record_index, 42);
         assert_eq!(parsed.sequence_number, 7);
-        assert_eq!(parsed.unnamed_data_size, Some(987_654));
+        assert_eq!(parsed.unnamed_data_size(), Some(987_654));
         assert_eq!(parsed.standard_info.unwrap().modified_time, 200);
         assert_eq!(parsed.file_names.len(), 2);
         assert_eq!(parsed.file_names[1].name, crossing_name);
         assert_eq!(
-            parsed.unnamed_data_runs,
-            vec![DataRun {
+            parsed.unnamed_data_runs(),
+            &[DataRun {
                 lcn: Some(0x20),
                 cluster_count: 4
             }]
@@ -987,7 +1299,8 @@ mod tests {
 
         // Corrupt sector 1 fixup signature at byte 510..512.
         raw[510] ^= 0xFF;
-        let err = parse_mft_record_in_place(&mut raw, 20, ParseRecordOptions::default()).unwrap_err();
+        let err =
+            parse_mft_record_in_place(&mut raw, 20, ParseRecordOptions::default()).unwrap_err();
         assert!(matches!(err, NtfsError::FixupMismatch { sector: 1, .. }));
     }
 
@@ -1049,8 +1362,16 @@ mod tests {
         let files: Vec<_> = entries.iter().filter(|e| !e.is_dir).collect();
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|e| e.size == 4096 && e.mtime == 2_000));
-        assert!(files.iter().any(|e| e.name == "ProgramLongName.txt" && e.parent_ref == root));
-        assert!(files.iter().any(|e| e.name == "HardLinkAlias.txt" && e.parent_ref == dir_b));
+        assert!(
+            files
+                .iter()
+                .any(|e| e.name == "ProgramLongName.txt" && e.parent_ref == root)
+        );
+        assert!(
+            files
+                .iter()
+                .any(|e| e.name == "HardLinkAlias.txt" && e.parent_ref == dir_b)
+        );
         assert!(!entries.iter().any(|e| e.name == "PROGRA~1.TXT"));
         assert!(!entries.iter().any(|e| e.name == "$MFT"));
         assert!(!entries.iter().any(|e| e.name == "$RmMetadata"));
@@ -1074,7 +1395,13 @@ mod tests {
             .add_non_resident_data(8192, &[0x11, 0x02, 0x10])
             .build(0x0052);
         let mut meta_raw = MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE)
-            .add_file_name(FileRef::new(MFT_RECORD_ROOT, 5), NAMESPACE_WIN32, "$LogFile", 0, 0)
+            .add_file_name(
+                FileRef::new(MFT_RECORD_ROOT, 5),
+                NAMESPACE_WIN32,
+                "$LogFile",
+                0,
+                0,
+            )
             .build(0x0053);
 
         let r_base = parse_mft_record_in_place(&mut base_raw, 500, ParseRecordOptions::default())
@@ -1088,7 +1415,13 @@ mod tests {
             .unwrap();
 
         // Full assemble_mft_entries would drop record 500 because dir_a/dir_b are not in the slice.
-        assert!(assemble_mft_entries(vec![r_base.clone(), r_ext.clone()], MftAssembleOptions::default()).is_empty());
+        assert!(
+            assemble_mft_entries(
+                vec![r_base.clone(), r_ext.clone()],
+                MftAssembleOptions::default()
+            )
+            .is_empty()
+        );
 
         // Single-file assembly preserves both valid hardlinks while still filtering DOS, metadata (<16), and $Extend children.
         let entries = assemble_single_file_entries(
@@ -1097,8 +1430,16 @@ mod tests {
         );
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|e| e.size == 8192 && e.mtime == 200));
-        assert!(entries.iter().any(|e| e.name == "link_one.txt" && e.parent_ref == dir_a));
-        assert!(entries.iter().any(|e| e.name == "link_two.txt" && e.parent_ref == dir_b));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name == "link_one.txt" && e.parent_ref == dir_a)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name == "link_two.txt" && e.parent_ref == dir_b)
+        );
     }
 
     #[test]
@@ -1138,17 +1479,30 @@ mod tests {
             ParseRecordOptions {
                 capture_data_runs: true,
                 capture_attr_list: true,
+                skip_dos_names_when_win32_present: false,
             },
         )
         .unwrap()
         .unwrap();
 
-        assert_eq!(parsed.unnamed_data_extents.len(), 2);
-        assert_eq!(parsed.unnamed_data_extents[0].0, 0);
-        assert_eq!(parsed.unnamed_data_extents[1].0, 2);
-        assert_eq!(parsed.unnamed_data_extents[1].1, vec![DataRun { lcn: Some(0x20), cluster_count: 3 }]);
-        assert_eq!(parsed.attr_list_size, 128);
-        assert_eq!(parsed.attr_list_runs, vec![DataRun { lcn: Some(0x30), cluster_count: 1 }]);
+        assert_eq!(parsed.unnamed_data_extents().len(), 2);
+        assert_eq!(parsed.unnamed_data_extents()[0].0, 0);
+        assert_eq!(parsed.unnamed_data_extents()[1].0, 2);
+        assert_eq!(
+            parsed.unnamed_data_extents()[1].1,
+            vec![DataRun {
+                lcn: Some(0x20),
+                cluster_count: 3
+            }]
+        );
+        assert_eq!(parsed.attr_list_size(), 128);
+        assert_eq!(
+            parsed.attr_list_runs(),
+            &[DataRun {
+                lcn: Some(0x30),
+                cluster_count: 1
+            }]
+        );
 
         // Corrupt runs_off to 32 (< 64) on a non-resident $DATA attribute and verify rejection.
         let mut bad = MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE)
@@ -1164,6 +1518,7 @@ mod tests {
                 ParseRecordOptions {
                     capture_data_runs: true,
                     capture_attr_list: false,
+                    skip_dos_names_when_win32_present: false,
                 },
             )
             .is_err()
@@ -1214,5 +1569,38 @@ mod tests {
         let entries = assemble_mft_entries(records, MftAssembleOptions::default());
         assert!(entries.iter().any(|e| e.name == "deep_ok.txt"));
         assert!(!entries.iter().any(|e| e.name == "stale_orphan.txt"));
+    }
+
+    #[test]
+    fn test_lazy_dos_name_skip_and_fallback_and_record_size() {
+        assert!(size_of::<ParsedMftRecord>() <= 96);
+
+        let root = FileRef::new(MFT_RECORD_ROOT, 5);
+        let opts = ParseRecordOptions {
+            capture_data_runs: false,
+            capture_attr_list: false,
+            skip_dos_names_when_win32_present: true,
+        };
+
+        // Record with DOS + Win32: DOS short name is skipped without decoding.
+        let mut both_raw = MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE)
+            .add_file_name(root, NAMESPACE_DOS, "LONGFI~1.TXT", 0, 10)
+            .add_file_name(root, NAMESPACE_WIN32, "LongFileName.txt", 0, 10)
+            .build(0x6001);
+        let both = parse_mft_record_in_place(&mut both_raw, 40, opts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(both.file_names.len(), 1);
+        assert_eq!(both.file_names[0].name, "LongFileName.txt");
+
+        // Record with ONLY a DOS name: falls back to decoding it cleanly.
+        let mut dos_only_raw = MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE)
+            .add_file_name(root, NAMESPACE_DOS, "ONLYDO~1.TXT", 0, 10)
+            .build(0x6002);
+        let dos_only = parse_mft_record_in_place(&mut dos_only_raw, 41, opts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dos_only.file_names.len(), 1);
+        assert_eq!(dos_only.file_names[0].name, "ONLYDO~1.TXT");
     }
 }

@@ -29,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN,
-    GetClassNameW, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, GWLP_USERDATA,
+    GWLP_USERDATA, GetClassNameW, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     HMENU, IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW, LB_ADDSTRING, LB_DELETESTRING,
     LB_GETCURSEL, LoadCursorW, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostQuitMessage,
     RegisterClassExW, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
@@ -790,12 +790,7 @@ pub fn show_bookmarks_dialog(
                 Default::default(),
                 w!("LISTBOX"),
                 PCWSTR::null(),
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WS_BORDER
-                    | WS_VSCROLL
-                    | WS_TABSTOP
-                    | WINDOW_STYLE(0x0001), // LBS_NOTIFY
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(0x0001), // LBS_NOTIFY
                 sc(16),
                 sc(38),
                 sc(474),
@@ -849,7 +844,11 @@ pub fn show_bookmarks_dialog(
                 Default::default(),
                 w!("EDIT"),
                 PCWSTR(def_w.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_TABSTOP
+                    | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 sc(16),
                 sc(280),
                 sc(356),
@@ -1229,10 +1228,24 @@ pub fn show_advanced_search_dialog(parent: HWND, palette: ThemePalette) -> Optio
             let e_not = add_labeled_edit(dlg, hinst.into(), font, "排除以下关键词：", 16, 90, dpi)?;
             let e_ext =
                 add_labeled_edit(dlg, hinst.into(), font, "扩展名 (如 rs;md)：", 16, 126, dpi)?;
-            let e_size =
-                add_labeled_edit(dlg, hinst.into(), font, "文件大小 (如 >10mb)：", 16, 162, dpi)?;
-            let e_date =
-                add_labeled_edit(dlg, hinst.into(), font, "修改日期 (如 today)：", 16, 198, dpi)?;
+            let e_size = add_labeled_edit(
+                dlg,
+                hinst.into(),
+                font,
+                "文件大小 (如 >10mb)：",
+                16,
+                162,
+                dpi,
+            )?;
+            let e_date = add_labeled_edit(
+                dlg,
+                hinst.into(),
+                font,
+                "修改日期 (如 today)：",
+                16,
+                198,
+                dpi,
+            )?;
             let e_content =
                 add_labeled_edit(dlg, hinst.into(), font, "包含文件内容：", 16, 234, dpi)?;
 
@@ -1587,7 +1600,16 @@ unsafe fn add_labeled_edit(
 ) -> Option<HWND> {
     let sc = |px: i32| (px * dpi) / 96;
     unsafe {
-        add_lbl(parent, hinst, font, label, sc(x), sc(y + 3), sc(154), sc(22));
+        add_lbl(
+            parent,
+            hinst,
+            font,
+            label,
+            sc(x),
+            sc(y + 3),
+            sc(154),
+            sc(22),
+        );
         let e = CreateWindowExW(
             Default::default(),
             w!("EDIT"),

@@ -25,16 +25,16 @@ mod win_pipe {
     use super::*;
     use crate::wire::{
         IpcRequest, IpcResponse, MAX_FRAME_BYTES, MAX_REQUEST_FRAME_BYTES, decode_request,
-        decode_response, encode_request, encode_response,
+        decode_response, encode_request_framed, encode_response_framed,
     };
     use std::ffi::c_void;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
-        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -72,7 +72,11 @@ mod win_pipe {
     pub const PIPE_DACL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;AU)";
 
     /// Chunk size used when reading incoming frames so a 4-byte length prefix cannot trigger eager multi-MiB allocation.
-    const READ_CHUNK_BYTES: usize = 64 * 1024;
+    const READ_CHUNK_BYTES: usize = 256 * 1024;
+    /// Maximum single overlapped write chunk size (4 MiB).
+    const WRITE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    /// Kernel Named Pipe inbound/outbound buffer size (256 KiB).
+    const PIPE_BUFFER_BYTES: u32 = 256 * 1024;
     /// Server-side idle read timeout waiting for the start of a request frame.
     const SERVER_IDLE_READ_TIMEOUT_MS: u32 = 30_000;
     /// Server-side timeout while reading the remainder of an in-progress frame.
@@ -122,6 +126,7 @@ mod win_pipe {
         /// Used to prevent UAC split-token bypass when an elevated `console` server serves
         /// a non-elevated Medium-IL client sharing the same `TokenUser` SID.
         pub server_is_elevated: bool,
+        can_pipe_impersonate: bool,
         pipe_handle: HANDLE,
     }
 
@@ -133,6 +138,7 @@ mod win_pipe {
                 is_same_user,
                 is_interactive,
                 server_is_elevated: false,
+                can_pipe_impersonate: false,
                 pipe_handle: INVALID_HANDLE_VALUE,
             }
         }
@@ -167,9 +173,11 @@ mod win_pipe {
                 ));
             }
 
-            // Path 1: If the client allowed pipe impersonation (`>= SecurityImpersonation`), use it directly.
+            // Path 1: Only attempt pipe impersonation when initial handshake confirmed it works.
             // SAFETY: `RevertGuard` guarantees `RevertToSelf()` runs before returning.
-            if unsafe { ImpersonateNamedPipeClient(self.pipe_handle) }.is_ok() {
+            if self.can_pipe_impersonate
+                && unsafe { ImpersonateNamedPipeClient(self.pipe_handle) }.is_ok()
+            {
                 let guard = RevertGuard;
                 if current_thread_can_impersonate_fs() {
                     return Ok(f());
@@ -285,14 +293,15 @@ mod win_pipe {
             // SAFETY: `io_event` is signaled; query completed I/O status without blocking.
             match unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) } {
                 Ok(()) => Ok(transferred),
-                Err(e) if win_err_code(&e) == ERROR_BROKEN_PIPE.0 => {
-                    Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "broken pipe").into())
-                }
-                Err(e) if win_err_code(&e) == ERROR_OPERATION_ABORTED.0 => Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "IPC operation aborted",
+                Err(e) if win_err_code(&e) == ERROR_BROKEN_PIPE.0 => Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "broken pipe",
                 )
                 .into()),
+                Err(e) if win_err_code(&e) == ERROR_OPERATION_ABORTED.0 => Err(
+                    std::io::Error::new(std::io::ErrorKind::Interrupted, "IPC operation aborted")
+                        .into(),
+                ),
                 Err(e) => Err(std::io::Error::other(e.to_string()).into()),
             }
         } else if wait_res.0 == WAIT_OBJECT_0.0 + 1 {
@@ -315,6 +324,20 @@ mod win_pipe {
         }
     }
 
+    #[inline]
+    fn remaining_timeout_ms(deadline: Instant) -> Result<u32> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "IPC pipe operation timed out",
+            )
+            .into());
+        }
+        let rem = deadline.duration_since(now);
+        Ok(rem.as_millis().clamp(1, u32::MAX as u128) as u32)
+    }
+
     fn write_all_overlapped(
         handle: HANDLE,
         io_event: HANDLE,
@@ -322,14 +345,16 @@ mod win_pipe {
         timeout_ms: u32,
         cancel: Option<&PipeCancelToken>,
     ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         while !data.is_empty() {
+            let rem_ms = remaining_timeout_ms(deadline)?;
             // SAFETY: Resets manual-reset event before issuing next overlapped write.
             let _ = unsafe { ResetEvent(io_event) };
             let mut overlapped = OVERLAPPED {
                 hEvent: io_event,
                 ..Default::default()
             };
-            let chunk_len = data.len().min(READ_CHUNK_BYTES);
+            let chunk_len = data.len().min(WRITE_CHUNK_BYTES);
             let mut written: u32 = 0;
             // SAFETY: `data[..chunk_len]` and `overlapped` remain alive until completion or cancellation drain.
             let res = unsafe {
@@ -345,11 +370,11 @@ mod win_pipe {
                     if written > 0 {
                         written
                     } else {
-                        wait_overlapped_io(handle, io_event, &overlapped, timeout_ms, cancel)?
+                        wait_overlapped_io(handle, io_event, &overlapped, rem_ms, cancel)?
                     }
                 }
                 Err(e) if win_err_code(&e) == ERROR_IO_PENDING.0 => {
-                    wait_overlapped_io(handle, io_event, &overlapped, timeout_ms, cancel)?
+                    wait_overlapped_io(handle, io_event, &overlapped, rem_ms, cancel)?
                 }
                 Err(e) if win_err_code(&e) == ERROR_BROKEN_PIPE.0 => {
                     return Err(std::io::Error::new(
@@ -409,15 +434,16 @@ mod win_pipe {
         Ok(transferred as usize)
     }
 
-    fn read_exact_overlapped(
+    fn read_exact_overlapped_deadline(
         handle: HANDLE,
         io_event: HANDLE,
         mut buf: &mut [u8],
-        timeout_ms: u32,
+        deadline: Instant,
         cancel: Option<&PipeCancelToken>,
     ) -> Result<()> {
         while !buf.is_empty() {
-            let n = read_some_overlapped(handle, io_event, buf, timeout_ms, cancel)?;
+            let rem_ms = remaining_timeout_ms(deadline)?;
+            let n = read_some_overlapped(handle, io_event, buf, rem_ms, cancel)?;
             if n == 0 {
                 return Err(
                     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "pipe EOF").into(),
@@ -453,25 +479,22 @@ mod win_pipe {
         }
     }
 
-    fn write_frame_overlapped(
+    fn write_framed_overlapped(
         handle: HANDLE,
         io_event: HANDLE,
-        payload: &[u8],
+        framed: &[u8],
         max_bytes: usize,
         timeout_ms: u32,
         cancel: Option<&PipeCancelToken>,
     ) -> Result<()> {
-        if payload.len() > max_bytes {
+        if framed.len() < 4 || framed.len() - 4 > max_bytes {
             return Err(IpcError::FrameTooLarge);
         }
-        let len_prefix = (payload.len() as u32).to_le_bytes();
-        write_all_overlapped(handle, io_event, &len_prefix, timeout_ms, cancel)?;
-        write_all_overlapped(handle, io_event, payload, timeout_ms, cancel)?;
-        Ok(())
+        write_all_overlapped(handle, io_event, framed, timeout_ms, cancel)
     }
 
-    /// Reads a length-prefixed frame in bounded 64 KiB chunks so an untrusted length prefix
-    /// cannot cause eager allocation before bytes are actually received.
+    /// Reads a length-prefixed frame directly into `payload` in bounded 256 KiB steps
+    /// under a single whole-frame deadline (prevents eager multi-MiB alloc & slow-drip DoS).
     fn read_frame_overlapped(
         handle: HANDLE,
         io_event: HANDLE,
@@ -481,45 +504,67 @@ mod win_pipe {
         cancel: Option<&PipeCancelToken>,
     ) -> Result<Vec<u8>> {
         let mut len_buf = [0u8; 4];
-        read_exact_overlapped(handle, io_event, &mut len_buf, header_timeout_ms, cancel)?;
+        let hdr_deadline = Instant::now() + Duration::from_millis(header_timeout_ms as u64);
+        read_exact_overlapped_deadline(handle, io_event, &mut len_buf, hdr_deadline, cancel)?;
         let len = u32::from_le_bytes(len_buf) as usize;
         if len > max_bytes {
             return Err(IpcError::FrameTooLarge);
         }
+        let body_deadline = Instant::now() + Duration::from_millis(body_timeout_ms as u64);
         let mut payload = Vec::with_capacity(len.min(READ_CHUNK_BYTES));
-        let mut chunk = [0u8; READ_CHUNK_BYTES];
         let mut remaining = len;
         while remaining > 0 {
-            let take = remaining.min(chunk.len());
-            read_exact_overlapped(
+            let take = remaining.min(READ_CHUNK_BYTES);
+            let start = payload.len();
+            payload.resize(start + take, 0);
+            read_exact_overlapped_deadline(
                 handle,
                 io_event,
-                &mut chunk[..take],
-                body_timeout_ms,
+                &mut payload[start..start + take],
+                body_deadline,
                 cancel,
             )?;
-            payload.extend_from_slice(&chunk[..take]);
             remaining -= take;
         }
         Ok(payload)
     }
 
+    fn cached_well_known_sid(sid_type: WELL_KNOWN_SID_TYPE) -> Option<[u8; 68]> {
+        fn build(t: WELL_KNOWN_SID_TYPE) -> Option<[u8; 68]> {
+            let mut sid_buf = [0u8; 68]; // SECURITY_MAX_SID_SIZE
+            let mut sid_size = sid_buf.len() as u32;
+            // SAFETY: Writes a well-known SID into our stack buffer.
+            unsafe {
+                CreateWellKnownSid(
+                    t,
+                    None,
+                    Some(PSID(sid_buf.as_mut_ptr().cast())),
+                    &mut sid_size,
+                )
+            }
+            .ok()?;
+            Some(sid_buf)
+        }
+
+        static SID_BA: OnceLock<Option<[u8; 68]>> = OnceLock::new();
+        static SID_SY: OnceLock<Option<[u8; 68]>> = OnceLock::new();
+        static SID_IU: OnceLock<Option<[u8; 68]>> = OnceLock::new();
+
+        if sid_type == WinBuiltinAdministratorsSid {
+            *SID_BA.get_or_init(|| build(sid_type))
+        } else if sid_type == WinLocalSystemSid {
+            *SID_SY.get_or_init(|| build(sid_type))
+        } else if sid_type == WinInteractiveSid {
+            *SID_IU.get_or_init(|| build(sid_type))
+        } else {
+            build(sid_type)
+        }
+    }
+
     fn token_has_well_known_sid(imp_token: HANDLE, sid_type: WELL_KNOWN_SID_TYPE) -> bool {
-        let mut sid_buf = [0u8; 68]; // SECURITY_MAX_SID_SIZE
-        let mut sid_size = sid_buf.len() as u32;
-        // SAFETY: Writes a well-known SID into our stack buffer.
-        if unsafe {
-            CreateWellKnownSid(
-                sid_type,
-                None,
-                Some(PSID(sid_buf.as_mut_ptr().cast())),
-                &mut sid_size,
-            )
-        }
-        .is_err()
-        {
+        let Some(mut sid_buf) = cached_well_known_sid(sid_type) else {
             return false;
-        }
+        };
         let mut is_member = BOOL(0);
         // SAFETY: Checks enabled SID membership against the provided impersonation token.
         unsafe {
@@ -556,17 +601,27 @@ mod win_pipe {
         Some(buf)
     }
 
+    fn server_user_buf() -> Option<&'static [u64]> {
+        static SERVER_USER_BUF: OnceLock<Option<Vec<u64>>> = OnceLock::new();
+        SERVER_USER_BUF
+            .get_or_init(|| {
+                let mut self_tok = HANDLE::default();
+                // SAFETY: Queries current process token once to cache its immutable user SID.
+                if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut self_tok) }
+                    .is_err()
+                {
+                    return None;
+                }
+                let self_guard = OwnedHandle(self_tok);
+                read_token_user_buf(self_guard.0)
+            })
+            .as_deref()
+    }
+
     fn token_matches_server_user(client_token: HANDLE) -> bool {
-        let mut self_tok = HANDLE::default();
-        // SAFETY: Queries current process token to compare user SIDs.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut self_tok) }.is_err() {
-            return false;
-        }
-        let self_guard = OwnedHandle(self_tok);
-        let (Some(client_buf), Some(self_buf)) = (
-            read_token_user_buf(client_token),
-            read_token_user_buf(self_guard.0),
-        ) else {
+        let (Some(client_buf), Some(self_buf)) =
+            (read_token_user_buf(client_token), server_user_buf())
+        else {
             return false;
         };
         // SAFETY: Both buffers were populated by `GetTokenInformation(..., TokenUser, ...)` and stay live here.
@@ -604,7 +659,10 @@ mod win_pipe {
         level == SecurityImpersonation || level == SecurityDelegation
     }
 
-    fn duplicate_client_pid_token(pipe: HANDLE, for_fs_impersonation: bool) -> std::io::Result<OwnedHandle> {
+    fn duplicate_client_pid_token(
+        pipe: HANDLE,
+        for_fs_impersonation: bool,
+    ) -> std::io::Result<OwnedHandle> {
         let mut client_pid: u32 = 0;
         // SAFETY: Retrieves kernel-tracked PID of the local process connected to `pipe`.
         unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }.map_err(|e| {
@@ -620,15 +678,13 @@ mod win_pipe {
             ));
         }
         // SAFETY: Opens connected local client process with minimal query-only access.
-        let proc_raw =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }.map_err(
-                |e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("OpenProcess({client_pid}) failed: {e}"),
-                    )
-                },
-            )?;
+        let proc_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("OpenProcess({client_pid}) failed: {e}"),
+                )
+            })?;
         let proc_guard = OwnedHandle(proc_raw);
 
         let mut primary_tok = HANDLE::default();
@@ -680,31 +736,36 @@ mod win_pipe {
         Ok(OwnedHandle(imp_tok))
     }
 
-    /// Queries whether the current server process itself holds elevated Admin or LocalSystem rights.
+    /// Queries whether the current server process itself holds elevated Admin or LocalSystem rights (cached).
     /// Fails closed (`true`) if the query fails so impersonation is enforced rather than skipped.
     fn query_server_is_elevated() -> bool {
-        let mut self_tok = HANDLE::default();
-        // SAFETY: Opens current process primary token for elevation inspection.
-        if unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_QUERY | TOKEN_DUPLICATE,
-                &mut self_tok,
-            )
-        }
-        .is_err()
-        {
-            return true;
-        }
-        let self_guard = OwnedHandle(self_tok);
-        let mut imp_tok = HANDLE::default();
-        // SAFETY: Creates SecurityIdentification duplicate for `CheckTokenMembership`.
-        if unsafe { DuplicateToken(self_guard.0, SecurityIdentification, &mut imp_tok) }.is_err() {
-            return true;
-        }
-        let imp_guard = OwnedHandle(imp_tok);
-        token_has_well_known_sid(imp_guard.0, WinBuiltinAdministratorsSid)
-            || token_has_well_known_sid(imp_guard.0, WinLocalSystemSid)
+        static SERVER_IS_ELEVATED: OnceLock<bool> = OnceLock::new();
+        *SERVER_IS_ELEVATED.get_or_init(|| {
+            let mut self_tok = HANDLE::default();
+            // SAFETY: Opens current process primary token for elevation inspection.
+            if unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE,
+                    &mut self_tok,
+                )
+            }
+            .is_err()
+            {
+                return true;
+            }
+            let self_guard = OwnedHandle(self_tok);
+            let mut imp_tok = HANDLE::default();
+            // SAFETY: Creates SecurityIdentification duplicate for `CheckTokenMembership`.
+            if unsafe { DuplicateToken(self_guard.0, SecurityIdentification, &mut imp_tok) }
+                .is_err()
+            {
+                return true;
+            }
+            let imp_guard = OwnedHandle(imp_tok);
+            token_has_well_known_sid(imp_guard.0, WinBuiltinAdministratorsSid)
+                || token_has_well_known_sid(imp_guard.0, WinLocalSystemSid)
+        })
     }
 
     /// Queries the connected client's identity. Must be called AFTER at least one `ReadFile`
@@ -714,6 +775,7 @@ mod win_pipe {
 
         // Path 1: Try pipe impersonation (succeeds after first ReadFile for non-anonymous clients).
         let mut token_opt: Option<OwnedHandle> = None;
+        let mut can_pipe_impersonate = false;
         // SAFETY: `RevertGuard` guarantees `RevertToSelf()` runs on every exit path.
         if unsafe { ImpersonateNamedPipeClient(pipe) }.is_ok() {
             let guard = RevertGuard;
@@ -721,6 +783,7 @@ mod win_pipe {
             if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut thread_tok) }
                 .is_ok()
             {
+                can_pipe_impersonate = current_thread_can_impersonate_fs();
                 token_opt = Some(OwnedHandle(thread_tok));
             }
             drop(guard);
@@ -737,6 +800,7 @@ mod win_pipe {
                 is_same_user: false,
                 is_interactive: false,
                 server_is_elevated,
+                can_pipe_impersonate: false,
                 pipe_handle: pipe,
             };
         };
@@ -751,6 +815,7 @@ mod win_pipe {
             is_same_user,
             is_interactive,
             server_is_elevated,
+            can_pipe_impersonate,
             pipe_handle: pipe,
         }
     }
@@ -758,6 +823,8 @@ mod win_pipe {
     /// Synchronous Named Pipe client used by non-elevated `app-gui` and `app-cli es`.
     pub struct IpcClient {
         pipe: OwnedHandle,
+        io_event: OwnedHandle,
+        io_lock: Mutex<()>,
     }
 
     impl IpcClient {
@@ -769,8 +836,7 @@ mod win_pipe {
             let wide = to_wide_null(pipe_name);
             // Explicitly request only read/write data + attributes (no FILE_CREATE_PIPE_INSTANCE)
             // and enforce SECURITY_ANONYMOUS so a rogue pipe server cannot impersonate this client.
-            let desired_access =
-                FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0;
+            let desired_access = FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0;
             let flags = FILE_ATTRIBUTE_NORMAL
                 | FILE_FLAG_OVERLAPPED
                 | SECURITY_SQOS_PRESENT
@@ -790,7 +856,14 @@ mod win_pipe {
                     )
                 };
                 match res {
-                    Ok(h) => return Ok(Self { pipe: OwnedHandle(h) }),
+                    Ok(h) => {
+                        let io_event = create_manual_event()?;
+                        return Ok(Self {
+                            pipe: OwnedHandle(h),
+                            io_event,
+                            io_lock: Mutex::new(()),
+                        });
+                    }
                     Err(e) => {
                         let code = win_err_code(&e);
                         if code == ERROR_PIPE_BUSY.0 {
@@ -801,9 +874,7 @@ mod win_pipe {
                         if code == ERROR_FILE_NOT_FOUND.0 {
                             return Err(IpcError::ServiceUnavailable(pipe_name.to_string()));
                         }
-                        return Err(IpcError::ServiceUnavailable(format!(
-                            "{pipe_name} ({e})"
-                        )));
+                        return Err(IpcError::ServiceUnavailable(format!("{pipe_name} ({e})")));
                     }
                 }
             }
@@ -811,19 +882,19 @@ mod win_pipe {
         }
 
         pub fn request(&self, req: &IpcRequest) -> Result<IpcResponse> {
-            let io_event = create_manual_event()?;
-            let encoded = encode_request(req);
-            write_frame_overlapped(
+            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let framed = encode_request_framed(req);
+            write_framed_overlapped(
                 self.pipe.0,
-                io_event.0,
-                &encoded,
+                self.io_event.0,
+                &framed,
                 MAX_REQUEST_FRAME_BYTES,
                 CLIENT_WRITE_TIMEOUT_MS,
                 None,
             )?;
             let raw_resp = read_frame_overlapped(
                 self.pipe.0,
-                io_event.0,
+                self.io_event.0,
                 MAX_FRAME_BYTES,
                 CLIENT_READ_TIMEOUT_MS,
                 SERVER_FRAME_BODY_TIMEOUT_MS,
@@ -851,26 +922,41 @@ mod win_pipe {
             Self::create_internal(pipe_name, true)
         }
 
+        fn compiled_pipe_sd() -> Result<*mut c_void> {
+            struct StaticSd(usize);
+            // SAFETY: Process-lifetime immutable self-relative security descriptor from static SDDL.
+            unsafe impl Send for StaticSd {}
+            unsafe impl Sync for StaticSd {}
+
+            static PIPE_SD: OnceLock<std::result::Result<StaticSd, String>> = OnceLock::new();
+            let entry = PIPE_SD.get_or_init(|| {
+                let sddl = to_wide_null(PIPE_DACL_SDDL);
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                // SAFETY: Parses static hardened SDDL string into a LocalAlloc security descriptor.
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        PCWSTR(sddl.as_ptr()),
+                        SDDL_REVISION_1,
+                        &mut sd,
+                        None,
+                    )
+                }
+                .map_err(|e| format!("SDDL conversion failed: {e}"))?;
+                Ok(StaticSd(sd.0 as usize))
+            });
+            match entry {
+                Ok(sd) => Ok(sd.0 as *mut c_void),
+                Err(msg) => Err(std::io::Error::other(msg.clone()).into()),
+            }
+        }
+
         fn create_internal(pipe_name: &str, first_instance: bool) -> Result<Self> {
             let wide_name = to_wide_null(pipe_name);
-            let sddl = to_wide_null(PIPE_DACL_SDDL);
-            let mut sd = PSECURITY_DESCRIPTOR::default();
-
-            // SAFETY: Parses static hardened SDDL string into a LocalAlloc security descriptor.
-            // Fail closed if SDDL conversion ever fails (never fall back to default permissive DACL).
-            unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    PCWSTR(sddl.as_ptr()),
-                    SDDL_REVISION_1,
-                    &mut sd,
-                    None,
-                )
-            }
-            .map_err(|e| std::io::Error::other(format!("SDDL conversion failed: {e}")))?;
+            let sd_ptr = Self::compiled_pipe_sd()?;
 
             let sa = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
+                lpSecurityDescriptor: sd_ptr,
                 bInheritHandle: false.into(),
             };
 
@@ -881,34 +967,22 @@ mod win_pipe {
             let pipe_mode =
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
 
-            // SAFETY: Creates overlapped local-only duplex Named Pipe with hardened DACL.
+            // SAFETY: Creates overlapped local-only duplex Named Pipe with cached hardened DACL.
             let handle = unsafe {
                 CreateNamedPipeW(
                     PCWSTR(wide_name.as_ptr()),
                     open_mode,
                     pipe_mode,
                     PIPE_UNLIMITED_INSTANCES,
-                    64 * 1024,
-                    64 * 1024,
+                    PIPE_BUFFER_BYTES,
+                    PIPE_BUFFER_BYTES,
                     0,
                     Some(&sa),
                 )
             };
 
-            // Capture GetLastError() BEFORE calling LocalFree so the Win32 error is never clobbered.
-            let create_err = if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
-                Some(std::io::Error::last_os_error())
-            } else {
-                None
-            };
-
-            if !sd.0.is_null() {
-                // SAFETY: Frees security descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-                let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
-            }
-
-            if let Some(err) = create_err {
-                return Err(err.into());
+            if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error().into());
             }
             Ok(Self {
                 pipe: OwnedHandle(handle),
@@ -927,13 +1001,8 @@ mod win_pipe {
                 Ok(()) => Ok(()),
                 Err(e) if win_err_code(&e) == ERROR_PIPE_CONNECTED.0 => Ok(()),
                 Err(e) if win_err_code(&e) == ERROR_IO_PENDING.0 => {
-                    let _ = wait_overlapped_io(
-                        self.pipe.0,
-                        io_event.0,
-                        &overlapped,
-                        INFINITE,
-                        None,
-                    )?;
+                    let _ =
+                        wait_overlapped_io(self.pipe.0, io_event.0, &overlapped, INFINITE, None)?;
                     Ok(())
                 }
                 Err(e) => Err(std::io::Error::other(e.to_string()).into()),
@@ -1027,11 +1096,11 @@ mod win_pipe {
                                 "IPC request frame exceeds maximum size ({MAX_REQUEST_FRAME_BYTES} bytes)"
                             ),
                         };
-                        let encoded = encode_response(&err_resp);
-                        if write_frame_overlapped(
+                        let framed = encode_response_framed(&err_resp);
+                        if write_framed_overlapped(
                             self.pipe.0,
                             io_event.0,
-                            &encoded,
+                            &framed,
                             MAX_FRAME_BYTES,
                             SERVER_WRITE_TIMEOUT_MS,
                             cancel,
@@ -1062,20 +1131,20 @@ mod win_pipe {
                     },
                 };
 
-                let encoded = encode_response(&resp);
-                let frame_to_send = if encoded.len() > MAX_FRAME_BYTES {
+                let encoded = encode_response_framed(&resp);
+                let frame_to_send = if encoded.len() - 4 > MAX_FRAME_BYTES {
                     let err_resp = IpcResponse::Error {
                         message: format!(
                             "IPC response frame exceeds maximum size ({} > {MAX_FRAME_BYTES} bytes); reduce query limit",
-                            encoded.len()
+                            encoded.len() - 4
                         ),
                     };
-                    encode_response(&err_resp)
+                    encode_response_framed(&err_resp)
                 } else {
                     encoded
                 };
 
-                if write_frame_overlapped(
+                if write_framed_overlapped(
                     self.pipe.0,
                     io_event.0,
                     &frame_to_send,
@@ -1114,13 +1183,17 @@ mod tests {
     #[test]
     fn test_real_win32_named_pipe_roundtrip_and_same_user_context() {
         let pipe_name = format!(r"\\.\pipe\rust-everything-test-rt-{}", std::process::id());
-        let server = PipeServerInstance::create_first(&pipe_name).expect("create first server pipe");
+        let server =
+            PipeServerInstance::create_first(&pipe_name).expect("create first server pipe");
 
         let handle = std::thread::spawn(move || {
             server.accept().expect("accept client");
             server.serve_loop_with_client_ctx(None, |req, ctx| {
                 // Same process client must ALWAYS be recognized as same_user.
-                assert!(ctx.is_same_user, "expected is_same_user=true for same process");
+                assert!(
+                    ctx.is_same_user,
+                    "expected is_same_user=true for same process"
+                );
                 assert!(ctx.is_authorized_local_user());
                 match req {
                     IpcRequest::Ping => IpcResponse::Pong {
@@ -1155,7 +1228,10 @@ mod tests {
 
     #[test]
     fn test_first_pipe_instance_rejects_duplicate_squat() {
-        let pipe_name = format!(r"\\.\pipe\rust-everything-test-first-{}", std::process::id());
+        let pipe_name = format!(
+            r"\\.\pipe\rust-everything-test-first-{}",
+            std::process::id()
+        );
         let first = PipeServerInstance::create_first(&pipe_name).expect("first instance");
         assert!(PipeServerInstance::create_first(&pipe_name).is_err());
         drop(first);
@@ -1231,7 +1307,10 @@ mod tests {
 
     #[test]
     fn test_accept_cancellable_unblocks_promptly() {
-        let pipe_name = format!(r"\\.\pipe\rust-everything-test-cancel-{}", std::process::id());
+        let pipe_name = format!(
+            r"\\.\pipe\rust-everything-test-cancel-{}",
+            std::process::id()
+        );
         let server = PipeServerInstance::create_first(&pipe_name).expect("create pipe");
         let cancel = PipeCancelToken::new().expect("cancel token");
         let cancel_bg = cancel.clone();
@@ -1251,7 +1330,10 @@ mod tests {
 
     #[test]
     fn test_oversized_response_returns_ipc_error_instead_of_disconnect() {
-        let pipe_name = format!(r"\\.\pipe\rust-everything-test-bigresp-{}", std::process::id());
+        let pipe_name = format!(
+            r"\\.\pipe\rust-everything-test-bigresp-{}",
+            std::process::id()
+        );
         let server = PipeServerInstance::create_first(&pipe_name).expect("create pipe");
 
         let t = std::thread::spawn(move || {
@@ -1262,10 +1344,15 @@ mod tests {
         });
 
         let client = IpcClient::connect(&pipe_name, 1000).expect("connect");
-        let resp = client.request(&IpcRequest::Ping).expect("must receive Error frame");
+        let resp = client
+            .request(&IpcRequest::Ping)
+            .expect("must receive Error frame");
         match resp {
             IpcResponse::Error { message } => {
-                assert!(message.contains("exceeds maximum size"), "unexpected error: {message}");
+                assert!(
+                    message.contains("exceeds maximum size"),
+                    "unexpected error: {message}"
+                );
             }
             other => panic!("expected IpcResponse::Error, got {other:?}"),
         }
@@ -1275,7 +1362,10 @@ mod tests {
 
     #[test]
     fn test_oversized_request_with_trailing_payload_still_delivers_error_frame() {
-        let pipe_name = format!(r"\\.\pipe\rust-everything-test-bigreq-{}", std::process::id());
+        let pipe_name = format!(
+            r"\\.\pipe\rust-everything-test-bigreq-{}",
+            std::process::id()
+        );
         let server = PipeServerInstance::create_first(&pipe_name).expect("create pipe");
 
         let t = std::thread::spawn(move || {
@@ -1310,8 +1400,12 @@ mod tests {
         // Send an oversized length prefix PLUS 16 KiB of payload bytes (which remain in the inbound pipe buffer).
         // Server must drain inbound bytes instead of discarding the Error frame via immediate DisconnectNamedPipe!
         let bogus_len = (MAX_REQUEST_FRAME_BYTES as u32) + 1024;
-        raw_client.write_all(&bogus_len.to_le_bytes()).expect("write len");
-        raw_client.write_all(&vec![0xABu8; 16 * 1024]).expect("write trailing payload");
+        raw_client
+            .write_all(&bogus_len.to_le_bytes())
+            .expect("write len");
+        raw_client
+            .write_all(&vec![0xABu8; 16 * 1024])
+            .expect("write trailing payload");
         raw_client.flush().ok();
 
         // Give server a tiny moment before reading so any premature DisconnectNamedPipe bug would reproduce reliably.
@@ -1331,7 +1425,10 @@ mod tests {
 
     #[test]
     fn test_truncated_large_frame_header_does_not_hang_or_oom() {
-        let pipe_name = format!(r"\\.\pipe\rust-everything-test-trunc-{}", std::process::id());
+        let pipe_name = format!(
+            r"\\.\pipe\rust-everything-test-trunc-{}",
+            std::process::id()
+        );
         let server = PipeServerInstance::create_first(&pipe_name).expect("create pipe");
         let (tx, rx) = std::sync::mpsc::channel();
 
@@ -1367,7 +1464,9 @@ mod tests {
 
         rx.recv().expect("server accepted");
         let claimed = MAX_REQUEST_FRAME_BYTES as u32;
-        raw_client.write_all(&claimed.to_le_bytes()).expect("write len");
+        raw_client
+            .write_all(&claimed.to_le_bytes())
+            .expect("write len");
         raw_client.write_all(&[1u8; 10]).expect("write partial");
         drop(raw_client);
 
@@ -1377,15 +1476,17 @@ mod tests {
     #[test]
     fn test_uac_split_token_same_user_does_not_bypass_impersonation() {
         // Non-elevated server + same-user client -> runs directly without impersonation.
-        let non_elev_srv = PipeClientContext::synthetic(false, true, true).with_server_elevated(false);
+        let non_elev_srv =
+            PipeClientContext::synthetic(false, true, true).with_server_elevated(false);
         assert_eq!(non_elev_srv.run_as_client(|| 42).unwrap(), 42);
 
         // Elevated server + non-elevated same-user client (UAC split-token!) MUST NOT skip impersonation;
         // without a live pipe handle it must fail closed with PermissionDenied.
-        let split_token = PipeClientContext::synthetic(false, true, true).with_server_elevated(true);
-        let err = split_token
-            .run_as_client(|| 42)
-            .expect_err("split-token same-user client on elevated server must not skip impersonation");
+        let split_token =
+            PipeClientContext::synthetic(false, true, true).with_server_elevated(true);
+        let err = split_token.run_as_client(|| 42).expect_err(
+            "split-token same-user client on elevated server must not skip impersonation",
+        );
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 
         // Elevated client on elevated server -> runs directly.
