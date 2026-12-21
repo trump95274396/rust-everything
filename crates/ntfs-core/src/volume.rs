@@ -380,7 +380,7 @@ mod win_impl {
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+        crate::to_wide_null(std::ffi::OsStr::new(s))
     }
 
     fn win32_code(err: &windows::core::Error) -> u32 {

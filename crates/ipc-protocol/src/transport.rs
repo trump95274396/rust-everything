@@ -111,6 +111,48 @@ mod win_pipe {
         }
     }
 
+    /// Duplicated `SecurityImpersonation` token that can be safely passed into Rayon worker threads
+    /// to impersonate a Named Pipe client during Stage 2 `content:` file scanning.
+    #[derive(Clone)]
+    pub struct ClientImpersonationToken(Arc<OwnedHandle>);
+
+    /// Thread-bound RAII guard (`!Send`) reverting OS thread impersonation on drop.
+    pub struct ThreadImpersonationGuard(std::marker::PhantomData<*mut ()>);
+
+    impl Drop for ThreadImpersonationGuard {
+        fn drop(&mut self) {
+            // SAFETY: Guard is `!Send`, guaranteeing `RevertToSelf()` executes on the exact thread
+            // that entered `ImpersonateLoggedOnUser`.
+            let _ = unsafe { RevertToSelf() };
+        }
+    }
+
+    impl ClientImpersonationToken {
+        /// Impersonates the captured client token on the current OS thread until the guard drops.
+        pub fn enter_current_thread(&self) -> std::io::Result<ThreadImpersonationGuard> {
+            // SAFETY: `self.0` holds an owned `SecurityImpersonation` token handle.
+            unsafe { ImpersonateLoggedOnUser(self.0.0) }.map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("ImpersonateLoggedOnUser failed: {e}"),
+                )
+            })?;
+            Ok(ThreadImpersonationGuard(std::marker::PhantomData))
+        }
+    }
+
+    /// Handler return type allowing either typed `IpcResponse` or pre-framed raw bytes (zero-copy V2).
+    pub enum RawOrTypedResponse {
+        Typed(IpcResponse),
+        Framed(Vec<u8>),
+    }
+
+    impl From<IpcResponse> for RawOrTypedResponse {
+        fn from(r: IpcResponse) -> Self {
+            Self::Typed(r)
+        }
+    }
+
     /// Security context of a connected Named Pipe client (queried after the first `ReadFile`).
     /// Intentionally does NOT implement `Clone` or `Copy` so its borrowed `pipe_handle` cannot
     /// escape the lifetime of `serve_loop_with_client_ctx`.
@@ -198,6 +240,66 @@ mod win_pipe {
             })?;
             let _guard = RevertGuard;
             Ok(f())
+        }
+
+        /// Captures a `Send + Sync` duplicated `SecurityImpersonation` token for worker-thread disk I/O
+        /// (returns `Ok(None)` when the client already has equal or higher privilege than the server).
+        pub fn capture_impersonation_token(
+            &self,
+        ) -> std::io::Result<Option<ClientImpersonationToken>> {
+            if self.is_elevated || (self.is_same_user && !self.server_is_elevated) {
+                return Ok(None);
+            }
+            if self.pipe_handle.is_invalid() || self.pipe_handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot capture client impersonation token without active pipe",
+                ));
+            }
+
+            if self.can_pipe_impersonate
+                && unsafe { ImpersonateNamedPipeClient(self.pipe_handle) }.is_ok()
+            {
+                let guard = RevertGuard;
+                if current_thread_can_impersonate_fs() {
+                    let mut thread_tok = HANDLE::default();
+                    let open_ok = unsafe {
+                        OpenThreadToken(
+                            GetCurrentThread(),
+                            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE,
+                            true,
+                            &mut thread_tok,
+                        )
+                    }
+                    .is_ok();
+                    if open_ok {
+                        let tok_guard = OwnedHandle(thread_tok);
+                        let mut dup = HANDLE::default();
+                        let dup_ok = unsafe {
+                            DuplicateTokenEx(
+                                tok_guard.0,
+                                TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE,
+                                None,
+                                SecurityImpersonation,
+                                TokenImpersonation,
+                                &mut dup,
+                            )
+                        }
+                        .is_ok();
+                        drop(guard);
+                        if dup_ok {
+                            return Ok(Some(ClientImpersonationToken(Arc::new(OwnedHandle(dup)))));
+                        }
+                    } else {
+                        drop(guard);
+                    }
+                } else {
+                    drop(guard);
+                }
+            }
+
+            let imp_tok = duplicate_client_pid_token(self.pipe_handle, true)?;
+            Ok(Some(ClientImpersonationToken(Arc::new(imp_tok))))
         }
     }
 
@@ -1071,6 +1173,20 @@ mod win_pipe {
         where
             F: FnMut(IpcRequest, &PipeClientContext) -> IpcResponse,
         {
+            self.serve_loop_raw_with_client_ctx(cancel, move |req, ctx| {
+                RawOrTypedResponse::Typed(handler(req, ctx))
+            });
+        }
+
+        /// Like [`serve_loop_with_client_ctx`] but allows handlers to return pre-framed raw bytes
+        /// (used for zero-copy `TAG_RESP_SEARCH_V2` serialization directly from borrowed index views).
+        pub fn serve_loop_raw_with_client_ctx<F>(
+            self,
+            cancel: Option<&PipeCancelToken>,
+            mut handler: F,
+        ) where
+            F: FnMut(IpcRequest, &PipeClientContext) -> RawOrTypedResponse,
+        {
             let Ok(io_event) = create_manual_event() else {
                 let _ = unsafe { DisconnectNamedPipe(self.pipe.0) };
                 return;
@@ -1124,14 +1240,15 @@ mod win_pipe {
                 // Query client security context AFTER first ReadFile so ImpersonateNamedPipeClient works!
                 let ctx = client_ctx.get_or_insert_with(|| query_pipe_client_context(self.pipe.0));
 
-                let resp = match decode_request(&raw_req) {
-                    Ok(req) => handler(req, ctx),
-                    Err(e) => IpcResponse::Error {
-                        message: e.to_string(),
+                let encoded = match decode_request(&raw_req) {
+                    Ok(req) => match handler(req, ctx) {
+                        RawOrTypedResponse::Typed(resp) => encode_response_framed(&resp),
+                        RawOrTypedResponse::Framed(raw) => raw,
                     },
+                    Err(e) => encode_response_framed(&IpcResponse::Error {
+                        message: e.to_string(),
+                    }),
                 };
-
-                let encoded = encode_response_framed(&resp);
                 let frame_to_send = if encoded.len() - 4 > MAX_FRAME_BYTES {
                     let err_resp = IpcResponse::Error {
                         message: format!(
@@ -1170,7 +1287,8 @@ mod win_pipe {
 
 #[cfg(windows)]
 pub use win_pipe::{
-    IpcClient, PIPE_DACL_SDDL, PipeCancelToken, PipeClientContext, PipeServerInstance,
+    ClientImpersonationToken, IpcClient, PIPE_DACL_SDDL, PipeCancelToken, PipeClientContext,
+    PipeServerInstance, RawOrTypedResponse, ThreadImpersonationGuard,
 };
 
 #[cfg(all(test, windows))]

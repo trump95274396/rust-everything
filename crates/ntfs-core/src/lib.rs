@@ -3,6 +3,24 @@ pub mod mft;
 pub mod usn;
 pub mod volume;
 
+/// Encodes an OS string as null-terminated UTF-16 for Win32 wide APIs.
+#[cfg(windows)]
+pub fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Strips Windows verbatim prefixes (`\\?\UNC\` or `\\?\`), returning a normalized display path.
+pub fn strip_verbatim_prefix(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 pub use error::{NtfsError, Result};
 pub use mft::{
     ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME, ATTR_STANDARD_INFORMATION, DataRun,

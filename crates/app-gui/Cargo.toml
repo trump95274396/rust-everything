@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 index-engine = { path = "../index-engine" }
+index-runtime = { path = "../index-runtime" }
 ipc-protocol = { path = "../ipc-protocol" }
-ntfs-core = { path = "../ntfs-core" }
 parking_lot.workspace = true
 regex.workspace = true
 

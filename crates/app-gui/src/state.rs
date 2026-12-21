@@ -1,5 +1,6 @@
 use crate::backend::{
     ActiveResults, GuiBackend, QueryParams, ResultBacking, WM_APP_OP_DONE, post_ui,
+    query_spec_has_content,
 };
 use crate::constants::{
     CONFIG_SAVE_DEBOUNCE_MS, CONTENT_DEBOUNCE_MS, IDM_COL_ATTRS, IDM_COL_CREATED, IDM_COL_EXT,
@@ -11,13 +12,14 @@ use crate::constants::{
     IDM_VIEW_PREVIEW, IDM_VIEW_STATS, IDM_VIEW_THUMBS, MAX_BULK_OP_ITEMS, PillAction, PillRect,
     SPLITTER_W, TIMER_CONTENT_DEBOUNCE, TIMER_SAVE_CONFIG, adjusted_active_tab_after_close,
     check_bulk_selection_limit, col_spec, compute_split_layout, format_thousands, pt_in_rect,
-    query_contains_content,
 };
 use crate::preview::PreviewPane;
 use crate::shell::{IconCache, to_wide_null};
 use crate::theme::{ThemeBrushes, ThemePalette, apply_window_theme};
 use crate::thumbnails::{ThumbCache, ThumbGridState};
-use index_engine::{AppConfig, BuiltInFilter, DupeMode, SearchRow, SortColumn, SortOrder};
+use index_engine::{
+    AppConfig, BuiltInFilter, DupeMode, MatchFlags, QuerySpec, SearchRow, SortColumn, SortOrder,
+};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -177,27 +179,13 @@ impl SearchTab {
         }
     }
 
-    pub fn effective_query_text(&self) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(4);
-        let fp = self.filter.query_prefix();
-        if !fp.is_empty() {
-            parts.push(fp.to_string());
+    pub fn to_query_spec(&self) -> QuerySpec {
+        QuerySpec {
+            text: self.raw_query.trim().to_string(),
+            filter: self.filter,
+            dupe_mode: self.dupe_mode,
+            flags: MatchFlags::default(),
         }
-        match self.dupe_mode {
-            DupeMode::None => {}
-            DupeMode::Name => parts.push("dupe:".to_string()),
-            DupeMode::Size => parts.push("sizedupe:".to_string()),
-            DupeMode::DateModified => parts.push("dmdupe:".to_string()),
-        }
-        let q = self.raw_query.trim();
-        if !q.is_empty() {
-            if parts.is_empty() {
-                parts.push(q.to_string());
-            } else {
-                parts.push(format!("({q})"));
-            }
-        }
-        parts.join(" ")
     }
 }
 
@@ -243,51 +231,27 @@ impl AppContext {
     }
 }
 
-pub struct AppState {
-    pub hwnd: HWND,
-    pub edit_hwnd: HWND,
-    pub list_hwnd: HWND,
-    pub header_hwnd: HWND,
+pub struct GdiResources {
     pub app_icon_big: HICON,
     pub owns_icon_big: bool,
     pub app_icon_small: HICON,
     pub owns_icon_small: bool,
     pub sys_imagelist: HIMAGELIST,
-
+    pub sys_icon_w: i32,
+    pub sys_icon_h: i32,
     pub font_main: HFONT,
     pub font_bold: HFONT,
     pub font_small: HFONT,
-
-    pub config: AppConfig,
-    pub config_dirty: bool,
-    pub needs_refresh_on_show: bool,
     pub palette: ThemePalette,
     pub brushes: ThemeBrushes,
     pub icons: IconCache,
-    pub backend: GuiBackend,
-    pub thumbs: ThumbCache,
-    pub preview_visible: bool,
-    pub preview_width: i32,
-    pub preview_rect: RECT,
-    pub _everything_ipc: Option<crate::everything_ipc::EverythingIpcEndpoint>,
-    pub poller_stop: Arc<AtomicBool>,
+    pub top_strip: ChromeStrip,
+    pub status_strip: ChromeStrip,
+    pub row_strip: ChromeStrip,
+}
 
-    pub tabs: Vec<SearchTab>,
-    pub active_tab: usize,
-    pub next_tab_id: u64,
-    pub visible_columns: Vec<SortColumn>,
-    pub cached_col_order: Vec<usize>,
-    pub cached_col_widths: Vec<i32>,
-    pub col_cache_dirty: bool,
-
-    pub pinyin_enabled: bool,
-    pub thumb_mode: bool,
-    pub search_focused: bool,
-    pub suppress_edit_change: bool,
-    pub force_exit: bool,
-
+pub struct ChromeLayout {
     pub dpi: u32,
-    pub utc_offset_secs: i64,
     pub tab_bar_h: i32,
     pub top_chrome_bottom: i32,
     pub search_capsule_rect: RECT,
@@ -296,29 +260,63 @@ pub struct AppState {
     pub list_area_rect: RECT,
     pub splitter_rect: RECT,
     pub dragging_splitter: bool,
+    pub preview_visible: bool,
+    pub preview_width: i32,
+    pub preview_rect: RECT,
     pub pills: Vec<PillRect>,
     pub hovered_pill: Option<PillAction>,
     pub tracking_mouse: bool,
     pub status_rect: RECT,
+}
 
-    pub top_strip: ChromeStrip,
-    pub status_strip: ChromeStrip,
-    pub row_strip: ChromeStrip,
+pub struct WorkspaceTabs {
+    pub tabs: Vec<SearchTab>,
+    pub active_tab: usize,
+    pub next_tab_id: u64,
+    pub visible_columns: Vec<SortColumn>,
+    pub cached_col_order: Vec<usize>,
+    pub cached_col_widths: Vec<i32>,
+    pub col_cache_dirty: bool,
+}
+
+pub struct AppState {
+    pub hwnd: HWND,
+    pub edit_hwnd: HWND,
+    pub list_hwnd: HWND,
+    pub header_hwnd: HWND,
+    pub gdi: GdiResources,
+    pub chrome: ChromeLayout,
+    pub workspace: WorkspaceTabs,
+
+    pub config: AppConfig,
+    pub config_dirty: bool,
+    pub needs_refresh_on_show: bool,
+    pub backend: GuiBackend,
+    pub thumbs: ThumbCache,
+    pub _everything_ipc: Option<crate::everything_ipc::EverythingIpcEndpoint>,
+    pub poller_stop: Arc<AtomicBool>,
+
+    pub pinyin_enabled: bool,
+    pub thumb_mode: bool,
+    pub search_focused: bool,
+    pub suppress_edit_change: bool,
+    pub force_exit: bool,
+    pub utc_offset_secs: i64,
     pub path_scratch: String,
 }
 
 impl AppState {
     #[inline]
     pub fn s(&self, px: i32) -> i32 {
-        (px * self.dpi as i32) / 96
+        (px * self.chrome.dpi as i32) / 96
     }
 
     pub fn tab(&self) -> &SearchTab {
-        &self.tabs[self.active_tab]
+        &self.workspace.tabs[self.workspace.active_tab]
     }
 
     pub fn tab_mut(&mut self) -> &mut SearchTab {
-        &mut self.tabs[self.active_tab]
+        &mut self.workspace.tabs[self.workspace.active_tab]
     }
 
     pub fn mark_config_dirty(&mut self) {
@@ -372,7 +370,7 @@ impl AppState {
     }
 
     pub fn schedule_or_trigger_search(&mut self) {
-        if query_contains_content(&self.tab().effective_query_text()) {
+        if query_spec_has_content(&self.tab().to_query_spec()) {
             unsafe {
                 let _ = SetTimer(
                     Some(self.hwnd),
@@ -392,7 +390,7 @@ impl AppState {
     pub fn current_query_params(&self) -> QueryParams {
         let t = self.tab();
         QueryParams {
-            text: t.effective_query_text(),
+            spec: t.to_query_spec(),
             sort_col: t.sort_col,
             sort_order: t.sort_order,
             pinyin_enabled: self.pinyin_enabled,
@@ -417,14 +415,14 @@ impl AppState {
     }
 
     pub fn sync_col_metrics_cache(&mut self) {
-        if !self.col_cache_dirty {
+        if !self.workspace.col_cache_dirty {
             return;
         }
-        let n = self.visible_columns.len();
-        self.cached_col_order.clear();
-        self.cached_col_widths.clear();
+        let n = self.workspace.visible_columns.len();
+        self.workspace.cached_col_order.clear();
+        self.workspace.cached_col_widths.clear();
         if n == 0 {
-            self.col_cache_dirty = false;
+            self.workspace.col_cache_dirty = false;
             return;
         }
         let mut raw = vec![0i32; n];
@@ -443,31 +441,31 @@ impl AppState {
             for &c in &raw {
                 if c >= 0 && (c as usize) < n && !seen[c as usize] {
                     seen[c as usize] = true;
-                    self.cached_col_order.push(c as usize);
+                    self.workspace.cached_col_order.push(c as usize);
                 } else {
                     valid = false;
                     break;
                 }
             }
-            if !valid || self.cached_col_order.len() != n {
-                self.cached_col_order.clear();
-                self.cached_col_order.extend(0..n);
+            if !valid || self.workspace.cached_col_order.len() != n {
+                self.workspace.cached_col_order.clear();
+                self.workspace.cached_col_order.extend(0..n);
             }
         } else {
-            self.cached_col_order.extend(0..n);
+            self.workspace.cached_col_order.extend(0..n);
         }
 
         for idx in 0..n {
             let cw = unsafe {
                 SendMessageW(self.list_hwnd, LVM_GETCOLUMNWIDTH, Some(WPARAM(idx)), None).0 as i32
             };
-            self.cached_col_widths.push(cw.max(0));
+            self.workspace.cached_col_widths.push(cw.max(0));
         }
-        self.col_cache_dirty = false;
+        self.workspace.col_cache_dirty = false;
     }
 
     pub fn rebuild_visible_columns(&mut self) {
-        let old_count = self.visible_columns.len();
+        let old_count = self.workspace.visible_columns.len();
         let mut cols = vec![
             SortColumn::Name,
             SortColumn::Path,
@@ -483,13 +481,13 @@ impl AppState {
         if (self.config.extra_columns_mask & 4) != 0 {
             cols.push(SortColumn::Attributes);
         }
-        self.visible_columns = cols;
+        self.workspace.visible_columns = cols;
 
         // If a hidden optional column was the active sort column, reset sort back to Name.
         let mut reset_active_sort = false;
-        let active_idx = self.active_tab;
-        for (ti, t) in self.tabs.iter_mut().enumerate() {
-            if !self.visible_columns.contains(&t.sort_col) {
+        let active_idx = self.workspace.active_tab;
+        for (ti, t) in self.workspace.tabs.iter_mut().enumerate() {
+            if !self.workspace.visible_columns.contains(&t.sort_col) {
                 t.sort_col = SortColumn::Name;
                 t.sort_order = SortOrder::Asc;
                 t.results_index_version = 0;
@@ -512,7 +510,13 @@ impl AppState {
                 0
             };
 
-            for (idx, &col_kind) in self.visible_columns.iter().enumerate().skip(insert_from) {
+            for (idx, &col_kind) in self
+                .workspace
+                .visible_columns
+                .iter()
+                .enumerate()
+                .skip(insert_from)
+            {
                 let (title, base_w, fmt) = col_spec(col_kind);
                 let mut w_title = to_wide_null(title);
                 let col = LVCOLUMNW {
@@ -535,7 +539,7 @@ impl AppState {
                 let _ = InvalidateRect(Some(self.header_hwnd), None, false);
             }
         }
-        self.col_cache_dirty = true;
+        self.workspace.col_cache_dirty = true;
         if reset_active_sort {
             self.trigger_search();
         }
@@ -548,7 +552,7 @@ impl AppState {
             return;
         }
         unsafe {
-            for idx in 0..self.visible_columns.len() {
+            for idx in 0..self.workspace.visible_columns.len() {
                 let cur_w =
                     SendMessageW(self.list_hwnd, LVM_GETCOLUMNWIDTH, Some(WPARAM(idx)), None).0
                         as i64;
@@ -565,7 +569,7 @@ impl AppState {
                 let _ = InvalidateRect(Some(self.header_hwnd), None, false);
             }
         }
-        self.col_cache_dirty = true;
+        self.workspace.col_cache_dirty = true;
     }
 
     pub fn is_pill_active(&self, action: PillAction) -> bool {
@@ -574,8 +578,8 @@ impl AppState {
             PillAction::Pinyin => self.pinyin_enabled,
             PillAction::Dupes => self.tab().dupe_mode != DupeMode::None,
             PillAction::ViewMode => self.thumb_mode,
-            PillAction::Preview => self.preview_visible,
-            PillAction::Tab(i) => i == self.active_tab,
+            PillAction::Preview => self.chrome.preview_visible,
+            PillAction::Tab(i) => i == self.workspace.active_tab,
             _ => false,
         }
     }
@@ -586,31 +590,36 @@ impl AppState {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         if rc.right <= rc.left || rc.bottom <= rc.top {
-            return self.preview_rect;
+            return self.chrome.preview_rect;
         }
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
 
-        self.tab_bar_h = if self.tabs.len() > 1 { self.s(30) } else { 0 };
+        self.chrome.tab_bar_h = if self.workspace.tabs.len() > 1 {
+            self.s(30)
+        } else {
+            0
+        };
         let toolbar_h = self.s(54);
-        self.top_chrome_bottom = self.tab_bar_h + toolbar_h;
+        self.chrome.top_chrome_bottom = self.chrome.tab_bar_h + toolbar_h;
         let status_h = self.s(28);
         let margin_x = self.s(14);
         let pill_h = self.s(30);
-        let pill_y = self.tab_bar_h + (toolbar_h - pill_h) / 2;
+        let pill_y = self.chrome.tab_bar_h + (toolbar_h - pill_h) / 2;
         let pill_gap = self.s(6);
 
-        self.pills.clear();
+        self.chrome.pills.clear();
 
-        if self.tab_bar_h > 0 {
+        if self.chrome.tab_bar_h > 0 {
             let mut tx = margin_x;
             let tab_h = self.s(24);
             let tab_y = self.s(4);
-            let tab_w = self
-                .s(148)
-                .min(((w - margin_x * 2 - self.s(34)) / self.tabs.len() as i32).max(self.s(80)));
-            for i in 0..self.tabs.len() {
-                let title = self.tabs[i].title();
+            let tab_w = self.s(148).min(
+                ((w - margin_x * 2 - self.s(34)) / self.workspace.tabs.len() as i32)
+                    .max(self.s(80)),
+            );
+            for i in 0..self.workspace.tabs.len() {
+                let title = self.workspace.tabs[i].title();
                 let tab_rc = RECT {
                     left: tx,
                     top: tab_y,
@@ -624,19 +633,19 @@ impl AppState {
                     right: tab_rc.right - self.s(2),
                     bottom: tab_rc.bottom - self.s(3),
                 };
-                self.pills.push(PillRect {
+                self.chrome.pills.push(PillRect {
                     action: PillAction::Tab(i),
                     rect: tab_rc,
                     label: title,
                 });
-                self.pills.push(PillRect {
+                self.chrome.pills.push(PillRect {
                     action: PillAction::TabClose(i),
                     rect: close_rc,
                     label: "×".into(),
                 });
                 tx += tab_w + self.s(6);
             }
-            self.pills.push(PillRect {
+            self.chrome.pills.push(PillRect {
                 action: PillAction::TabNew,
                 rect: RECT {
                     left: tx,
@@ -690,12 +699,12 @@ impl AppState {
             right_cursor = rect.left - pill_gap;
         }
         right_pills.reverse();
-        self.pills.extend(right_pills);
+        self.chrome.pills.extend(right_pills);
 
         let cap_h = self.s(36);
-        let cap_y = self.tab_bar_h + (toolbar_h - cap_h) / 2;
+        let cap_y = self.chrome.tab_bar_h + (toolbar_h - cap_h) / 2;
         let cap_right = (right_cursor - self.s(6)).max(margin_x + self.s(180));
-        self.search_capsule_rect = RECT {
+        self.chrome.search_capsule_rect = RECT {
             left: margin_x,
             top: cap_y,
             right: cap_right,
@@ -703,69 +712,69 @@ impl AppState {
         };
 
         let btn_sz = self.s(22);
-        self.history_btn_rect = RECT {
-            left: self.search_capsule_rect.right - self.s(6) - btn_sz,
+        self.chrome.history_btn_rect = RECT {
+            left: self.chrome.search_capsule_rect.right - self.s(6) - btn_sz,
             top: cap_y + (cap_h - btn_sz) / 2,
-            right: self.search_capsule_rect.right - self.s(6),
+            right: self.chrome.search_capsule_rect.right - self.s(6),
             bottom: cap_y + (cap_h + btn_sz) / 2,
         };
-        self.clear_btn_rect = RECT {
-            left: self.history_btn_rect.left - btn_sz - self.s(2),
+        self.chrome.clear_btn_rect = RECT {
+            left: self.chrome.history_btn_rect.left - btn_sz - self.s(2),
             top: cap_y + (cap_h - btn_sz) / 2,
-            right: self.history_btn_rect.left - self.s(2),
+            right: self.chrome.history_btn_rect.left - self.s(2),
             bottom: cap_y + (cap_h + btn_sz) / 2,
         };
 
         let edit_h = self.s(20);
-        let edit_left = self.search_capsule_rect.left + self.s(34);
-        let edit_right = self.clear_btn_rect.left - self.s(4);
+        let edit_left = self.chrome.search_capsule_rect.left + self.s(34);
+        let edit_right = self.chrome.clear_btn_rect.left - self.s(4);
         let edit_top = cap_y + (cap_h - edit_h) / 2;
 
-        let content_top = self.top_chrome_bottom;
+        let content_top = self.chrome.top_chrome_bottom;
         let content_bottom = (h - status_h).max(content_top + 40);
-        self.status_rect = RECT {
+        self.chrome.status_rect = RECT {
             left: 0,
             top: content_bottom,
             right: w,
             bottom: h,
         };
 
-        if self.preview_visible {
+        if self.chrome.preview_visible {
             let (list_r, split_r) = compute_split_layout(
                 w,
-                self.s(self.preview_width),
+                self.s(self.chrome.preview_width),
                 self.s(SPLITTER_W),
                 self.s(260),
                 self.s(220),
             );
             if split_r < w {
-                self.list_area_rect = RECT {
+                self.chrome.list_area_rect = RECT {
                     left: 0,
                     top: content_top,
                     right: list_r,
                     bottom: content_bottom,
                 };
-                self.splitter_rect = RECT {
+                self.chrome.splitter_rect = RECT {
                     left: list_r,
                     top: content_top,
                     right: split_r,
                     bottom: content_bottom,
                 };
-                self.preview_rect = RECT {
+                self.chrome.preview_rect = RECT {
                     left: split_r,
                     top: content_top,
                     right: w,
                     bottom: content_bottom,
                 };
             } else {
-                self.list_area_rect = RECT {
+                self.chrome.list_area_rect = RECT {
                     left: 0,
                     top: content_top,
                     right: w,
                     bottom: content_bottom,
                 };
-                self.splitter_rect = RECT::default();
-                self.preview_rect = RECT {
+                self.chrome.splitter_rect = RECT::default();
+                self.chrome.preview_rect = RECT {
                     left: w,
                     top: content_top,
                     right: w,
@@ -773,18 +782,18 @@ impl AppState {
                 };
             }
         } else {
-            self.list_area_rect = RECT {
+            self.chrome.list_area_rect = RECT {
                 left: 0,
                 top: content_top,
                 right: w,
                 bottom: content_bottom,
             };
-            self.splitter_rect = RECT::default();
-            self.preview_rect = RECT::default();
+            self.chrome.splitter_rect = RECT::default();
+            self.chrome.preview_rect = RECT::default();
         }
 
-        self.top_strip.dirty = true;
-        self.status_strip.dirty = true;
+        self.gdi.top_strip.dirty = true;
+        self.gdi.status_strip.dirty = true;
 
         unsafe {
             let _ = MoveWindow(
@@ -797,10 +806,10 @@ impl AppState {
             );
             let _ = MoveWindow(
                 self.list_hwnd,
-                self.list_area_rect.left,
-                self.list_area_rect.top,
-                self.list_area_rect.right - self.list_area_rect.left,
-                self.list_area_rect.bottom - self.list_area_rect.top,
+                self.chrome.list_area_rect.left,
+                self.chrome.list_area_rect.top,
+                self.chrome.list_area_rect.right - self.chrome.list_area_rect.left,
+                self.chrome.list_area_rect.bottom - self.chrome.list_area_rect.top,
                 false,
             );
             let _ = ShowWindow(
@@ -814,35 +823,35 @@ impl AppState {
                 let _ = InvalidateRect(Some(self.header_hwnd), None, false);
             }
         }
-        self.preview_rect
+        self.chrome.preview_rect
     }
 
     pub fn apply_theme(&mut self, dark: bool) -> RECT {
-        self.palette = ThemePalette::for_mode(dark);
-        self.brushes = ThemeBrushes::new(self.palette);
+        self.gdi.palette = ThemePalette::for_mode(dark);
+        self.gdi.brushes = ThemeBrushes::new(self.gdi.palette);
         self.config.dark_mode = Some(dark);
-        self.top_strip.dirty = true;
-        self.status_strip.dirty = true;
-        apply_window_theme(self.hwnd, self.list_hwnd, self.palette);
+        self.gdi.top_strip.dirty = true;
+        self.gdi.status_strip.dirty = true;
+        apply_window_theme(self.hwnd, self.list_hwnd, self.gdi.palette);
 
         unsafe {
             SendMessageW(
                 self.list_hwnd,
                 LVM_SETBKCOLOR,
                 None,
-                Some(LPARAM(self.palette.surface_bg.0 as isize)),
+                Some(LPARAM(self.gdi.palette.surface_bg.0 as isize)),
             );
             SendMessageW(
                 self.list_hwnd,
                 LVM_SETTEXTBKCOLOR,
                 None,
-                Some(LPARAM(self.palette.surface_bg.0 as isize)),
+                Some(LPARAM(self.gdi.palette.surface_bg.0 as isize)),
             );
             SendMessageW(
                 self.list_hwnd,
                 LVM_SETTEXTCOLOR,
                 None,
-                Some(LPARAM(self.palette.text_fg.0 as isize)),
+                Some(LPARAM(self.gdi.palette.text_fg.0 as isize)),
             );
         }
         let preview_rc = self.update_layout();
@@ -858,56 +867,56 @@ impl AppState {
     }
 
     pub fn invalidate_chrome(&mut self) {
-        self.top_strip.dirty = true;
-        self.status_strip.dirty = true;
+        self.gdi.top_strip.dirty = true;
+        self.gdi.status_strip.dirty = true;
         let top_rc = RECT {
             left: 0,
             top: 0,
-            right: self.status_rect.right,
-            bottom: self.top_chrome_bottom,
+            right: self.chrome.status_rect.right,
+            bottom: self.chrome.top_chrome_bottom,
         };
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), Some(&top_rc), false);
-            let _ = InvalidateRect(Some(self.hwnd), Some(&self.status_rect), false);
+            let _ = InvalidateRect(Some(self.hwnd), Some(&self.chrome.status_rect), false);
         }
     }
 
     pub fn invalidate_status(&mut self) {
-        self.status_strip.dirty = true;
+        self.gdi.status_strip.dirty = true;
         unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), Some(&self.status_rect), false);
+            let _ = InvalidateRect(Some(self.hwnd), Some(&self.chrome.status_rect), false);
         }
     }
 
     pub fn invalidate_content(&self) {
         unsafe {
             if self.thumb_mode {
-                let _ = InvalidateRect(Some(self.hwnd), Some(&self.list_area_rect), false);
+                let _ = InvalidateRect(Some(self.hwnd), Some(&self.chrome.list_area_rect), false);
             } else {
                 let _ = InvalidateRect(Some(self.list_hwnd), None, false);
             }
-            if self.preview_visible
-                && self.preview_rect.right > self.preview_rect.left
-                && self.preview_rect.bottom > self.preview_rect.top
+            if self.chrome.preview_visible
+                && self.chrome.preview_rect.right > self.chrome.preview_rect.left
+                && self.chrome.preview_rect.bottom > self.chrome.preview_rect.top
             {
-                let _ = InvalidateRect(Some(self.hwnd), Some(&self.preview_rect), false);
+                let _ = InvalidateRect(Some(self.hwnd), Some(&self.chrome.preview_rect), false);
             }
         }
     }
 
     pub fn recreate_fonts(&mut self) {
         unsafe {
-            for f in [self.font_main, self.font_bold, self.font_small] {
+            for f in [self.gdi.font_main, self.gdi.font_bold, self.gdi.font_small] {
                 if !f.is_invalid() {
                     let _ = DeleteObject(f.into());
                 }
             }
-            self.font_main = make_font(-self.s(15), FW_NORMAL.0 as i32);
-            self.font_bold = make_font(-self.s(15), FW_SEMIBOLD.0 as i32);
-            self.font_small = make_font(-self.s(13), FW_NORMAL.0 as i32);
+            self.gdi.font_main = make_font(-self.s(15), FW_NORMAL.0 as i32);
+            self.gdi.font_bold = make_font(-self.s(15), FW_SEMIBOLD.0 as i32);
+            self.gdi.font_small = make_font(-self.s(13), FW_NORMAL.0 as i32);
 
-            let wp_main = Some(WPARAM(self.font_main.0 as usize));
-            let wp_small = Some(WPARAM(self.font_small.0 as usize));
+            let wp_main = Some(WPARAM(self.gdi.font_main.0 as usize));
+            let wp_small = Some(WPARAM(self.gdi.font_small.0 as usize));
             let lp = Some(LPARAM(1));
             SendMessageW(self.edit_hwnd, WM_SETFONT, wp_main, lp);
             SendMessageW(self.list_hwnd, WM_SETFONT, wp_main, lp);
@@ -915,23 +924,23 @@ impl AppState {
                 SendMessageW(self.header_hwnd, WM_SETFONT, wp_small, lp);
             }
         }
-        self.top_strip.dirty = true;
-        self.status_strip.dirty = true;
+        self.gdi.top_strip.dirty = true;
+        self.gdi.status_strip.dirty = true;
     }
 
     pub fn hit_test_pill(&self, x: i32, y: i32) -> Option<PillAction> {
-        if !self.tab().raw_query.is_empty() && pt_in_rect(&self.clear_btn_rect, x, y) {
+        if !self.tab().raw_query.is_empty() && pt_in_rect(&self.chrome.clear_btn_rect, x, y) {
             return Some(PillAction::ClearSearch);
         }
-        if pt_in_rect(&self.history_btn_rect, x, y) {
+        if pt_in_rect(&self.chrome.history_btn_rect, x, y) {
             return Some(PillAction::History);
         }
-        for p in &self.pills {
+        for p in &self.chrome.pills {
             if matches!(p.action, PillAction::TabClose(_)) && pt_in_rect(&p.rect, x, y) {
                 return Some(p.action);
             }
         }
-        for p in &self.pills {
+        for p in &self.chrome.pills {
             if !matches!(p.action, PillAction::TabClose(_)) && pt_in_rect(&p.rect, x, y) {
                 return Some(p.action);
             }
@@ -940,23 +949,23 @@ impl AppState {
     }
 
     pub fn preview_row_candidate(&mut self) -> Option<Option<SearchRow>> {
-        if !self.preview_visible {
+        if !self.chrome.preview_visible {
             return None;
         }
-        let active = self.active_tab;
-        if self.tabs[active].results.total_matches == 0 {
+        let active = self.workspace.active_tab;
+        if self.workspace.tabs[active].results.total_matches == 0 {
             return Some(None);
         }
         let target_idx = self.first_selected_index().unwrap_or(0);
         let row = self
             .backend
-            .get_row_nonblocking(&mut self.tabs[active].results, target_idx);
+            .get_row_nonblocking(&mut self.workspace.tabs[active].results, target_idx);
         Some(row)
     }
 
     pub fn mark_background_tabs_stale(&mut self) {
-        let active = self.active_tab;
-        for (ti, t) in self.tabs.iter_mut().enumerate() {
+        let active = self.workspace.active_tab;
+        for (ti, t) in self.workspace.tabs.iter_mut().enumerate() {
             if ti != active {
                 t.results_index_version = 0;
             }
@@ -969,7 +978,7 @@ impl AppState {
         let backing_invalid = !self.backend.is_backing_valid(&tab.results);
         let cur_ver = self.backend.current_index_version();
         let version_changed = cur_ver != 0 && tab_ver != cur_ver;
-        let is_content = query_contains_content(&tab.effective_query_text());
+        let is_content = query_spec_has_content(&tab.to_query_spec());
         if tab_ver == 0 || backing_invalid || (version_changed && !is_content) {
             self.trigger_search();
         }
@@ -1012,10 +1021,10 @@ impl AppState {
 
     pub fn new_tab(&mut self) -> (HWND, RECT) {
         self.save_active_tab_view_state();
-        let id = self.next_tab_id;
-        self.next_tab_id = self.next_tab_id.wrapping_add(1);
-        self.tabs.push(SearchTab::new(id));
-        self.active_tab = self.tabs.len() - 1;
+        let id = self.workspace.next_tab_id;
+        self.workspace.next_tab_id = self.workspace.next_tab_id.wrapping_add(1);
+        self.workspace.tabs.push(SearchTab::new(id));
+        self.workspace.active_tab = self.workspace.tabs.len() - 1;
         self.set_query_text_silent("");
         self.sync_listview_count();
         self.invalidate_header();
@@ -1026,11 +1035,11 @@ impl AppState {
     }
 
     pub fn switch_tab(&mut self, idx: usize) -> Option<RECT> {
-        if idx >= self.tabs.len() || idx == self.active_tab {
+        if idx >= self.workspace.tabs.len() || idx == self.workspace.active_tab {
             return None;
         }
         self.save_active_tab_view_state();
-        self.active_tab = idx;
+        self.workspace.active_tab = idx;
         let q = self.tab().raw_query.clone();
         self.set_query_text_silent(&q);
         self.sync_listview_count();
@@ -1042,12 +1051,13 @@ impl AppState {
     }
 
     pub fn close_tab(&mut self, idx: usize) -> Option<RECT> {
-        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+        if self.workspace.tabs.len() <= 1 || idx >= self.workspace.tabs.len() {
             return None;
         }
         self.save_active_tab_view_state();
-        self.tabs.remove(idx);
-        self.active_tab = adjusted_active_tab_after_close(self.active_tab, idx, self.tabs.len());
+        self.workspace.tabs.remove(idx);
+        self.workspace.active_tab =
+            adjusted_active_tab_after_close(self.workspace.active_tab, idx, self.workspace.tabs.len());
         let q = self.tab().raw_query.clone();
         self.set_query_text_silent(&q);
         self.sync_listview_count();
@@ -1061,9 +1071,9 @@ impl AppState {
     pub fn toggle_thumb_mode(&mut self) -> RECT {
         self.thumb_mode = !self.thumb_mode;
         self.config.thumbnail_view = self.thumb_mode;
-        let active = self.active_tab;
-        self.tabs[active].thumb_grid.scroll_y = 0;
-        self.tabs[active].thumb_grid.wheel_accum_x120 = 0;
+        let active = self.workspace.active_tab;
+        self.workspace.tabs[active].thumb_grid.scroll_y = 0;
+        self.workspace.tabs[active].thumb_grid.wheel_accum_x120 = 0;
         let rc = self.update_layout();
         self.invalidate_content();
         self.mark_config_dirty();
@@ -1085,6 +1095,7 @@ impl AppState {
                 );
             }
             let anchor = self
+                .chrome
                 .pills
                 .iter()
                 .find(|p| p.action == PillAction::Filter)
@@ -1111,8 +1122,8 @@ impl AppState {
                 }
             }
             let mut pt = POINT {
-                x: self.search_capsule_rect.right,
-                y: self.search_capsule_rect.bottom + 4,
+                x: self.chrome.search_capsule_rect.right,
+                y: self.chrome.search_capsule_rect.bottom + 4,
             };
             let _ = ClientToScreen(self.hwnd, &mut pt);
             Some((popup, TPM_RIGHTALIGN | TPM_TOPALIGN, pt))
@@ -1241,7 +1252,7 @@ impl AppState {
             );
             let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
 
-            let prev_f = if self.preview_visible {
+            let prev_f = if self.chrome.preview_visible {
                 MF_CHECKED
             } else {
                 MF_UNCHECKED
@@ -1251,7 +1262,7 @@ impl AppState {
             } else {
                 MF_UNCHECKED
             };
-            let dk_f = if self.palette.dark {
+            let dk_f = if self.gdi.palette.dark {
                 MF_CHECKED
             } else {
                 MF_UNCHECKED
@@ -1290,6 +1301,7 @@ impl AppState {
             let _ = AppendMenuW(popup, MF_STRING, IDM_FILE_EXIT, w!("退出程序"));
 
             let mut pt = self
+                .chrome
                 .pills
                 .iter()
                 .find(|p| p.action == PillAction::Menu)
@@ -1406,9 +1418,9 @@ impl AppState {
         }
         check_bulk_selection_limit(sel_count, MAX_BULK_OP_ITEMS)?;
 
-        let active = self.active_tab;
+        let active = self.workspace.active_tab;
         let is_ipc_paged = matches!(
-            self.tabs[active].results.source,
+            self.workspace.tabs[active].results.source,
             ResultBacking::IpcPaged { .. }
         );
 
@@ -1440,7 +1452,10 @@ impl AppState {
 
         let mut paths = Vec::with_capacity(indices.len());
         for idx in indices {
-            if let Some(row) = self.backend.get_row(&mut self.tabs[active].results, idx) {
+            if let Some(row) = self
+                .backend
+                .get_row(&mut self.workspace.tabs[active].results, idx)
+            {
                 paths.push(row.full_path);
             }
         }
@@ -1473,15 +1488,16 @@ impl AppState {
 
     pub fn first_selected_row(&mut self) -> Option<SearchRow> {
         let idx = self.first_selected_index()?;
-        let active = self.active_tab;
-        self.backend.get_row(&mut self.tabs[active].results, idx)
+        let active = self.workspace.active_tab;
+        self.backend
+            .get_row(&mut self.workspace.tabs[active].results, idx)
     }
 
     pub fn first_selected_row_nonblocking(&mut self) -> Option<SearchRow> {
         let idx = self.first_selected_index()?;
-        let active = self.active_tab;
+        let active = self.workspace.active_tab;
         self.backend
-            .get_row_nonblocking(&mut self.tabs[active].results, idx)
+            .get_row_nonblocking(&mut self.workspace.tabs[active].results, idx)
     }
 
     pub fn first_selected_path(&mut self) -> Option<String> {
@@ -1528,34 +1544,34 @@ impl Drop for AppState {
         self.flush_config_if_dirty();
         self.thumbs.shutdown();
         self.backend.shutdown();
-        self.top_strip.release();
-        self.status_strip.release();
-        self.row_strip.release();
+        self.gdi.top_strip.release();
+        self.gdi.status_strip.release();
+        self.gdi.row_strip.release();
         unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), crate::constants::HOTKEY_TOGGLE_ID);
             crate::remove_tray_icon(self.hwnd);
-            for f in [self.font_main, self.font_bold, self.font_small] {
+            for f in [self.gdi.font_main, self.gdi.font_bold, self.gdi.font_small] {
                 if !f.is_invalid() {
                     let _ = DeleteObject(f.into());
                 }
             }
-            if self.owns_icon_big && !self.app_icon_big.is_invalid() {
+            if self.gdi.owns_icon_big && !self.gdi.app_icon_big.is_invalid() {
                 SendMessageW(
                     self.hwnd,
                     WM_SETICON,
                     Some(WPARAM(ICON_BIG as usize)),
                     Some(LPARAM(0)),
                 );
-                let _ = DestroyIcon(self.app_icon_big);
+                let _ = DestroyIcon(self.gdi.app_icon_big);
             }
-            if self.owns_icon_small && !self.app_icon_small.is_invalid() {
+            if self.gdi.owns_icon_small && !self.gdi.app_icon_small.is_invalid() {
                 SendMessageW(
                     self.hwnd,
                     WM_SETICON,
                     Some(WPARAM(ICON_SMALL as usize)),
                     Some(LPARAM(0)),
                 );
-                let _ = DestroyIcon(self.app_icon_small);
+                let _ = DestroyIcon(self.gdi.app_icon_small);
             }
         }
     }

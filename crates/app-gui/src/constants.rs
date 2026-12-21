@@ -175,10 +175,6 @@ pub fn format_filetime_stack(filetime: i64, tz_offset_secs: i64, buf: &mut [u8; 
     std::str::from_utf8(&buf[..len]).unwrap_or("")
 }
 
-pub fn query_contains_content(q: &str) -> bool {
-    q.to_ascii_lowercase().contains("content:")
-}
-
 pub fn compute_split_layout(
     w: i32,
     desired_pw: i32,

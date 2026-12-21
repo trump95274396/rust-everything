@@ -1,0 +1,1039 @@
+use crate::render::{STDOUT_BUF_BYTES, bytes_to_mib, writeln_stdout};
+use index_engine::{
+    CompiledQuery, IndexHandle, QueryCancelToken, SearchOptions, SortColumn, SortOrder,
+    VolumeIndex, format_filetime, format_size, load_snapshot, local_utc_offset_secs, save_snapshot,
+    search_volume_with_options,
+};
+use ntfs_core::{
+    FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FileRef, MFT_RECORD_FIRST_USER, MFT_RECORD_ROOT,
+    MftAssembleOptions, MftEntry, NtfsError, NtfsVolume, UsnCancelHandle, UsnChange,
+    VolumeIdentity, enumerate_ntfs_volumes, normalize_usn_records,
+};
+use std::collections::HashSet;
+use std::io::{self, BufRead, BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+static GLOBAL_CANCEL: OnceLock<UsnCancelHandle> = OnceLock::new();
+
+pub fn cmd_volumes() -> Result<(), String> {
+    let vols = enumerate_ntfs_volumes().map_err(|e| e.to_string())?;
+    let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+    if vols.is_empty() {
+        let _ = writeln_stdout(&mut out, "No NTFS volumes detected.")?;
+        let _ = out.flush();
+        return Ok(());
+    }
+    if !writeln_stdout(
+        &mut out,
+        &format!(
+            "{:<6} {:<18} {:<12} Volume GUID",
+            "Drive", "Label", "Serial"
+        ),
+    )? {
+        return Ok(());
+    }
+    if !writeln_stdout(&mut out, &"-".repeat(78))? {
+        return Ok(());
+    }
+    for v in vols {
+        let line = format!(
+            "{:<6} {:<18} {:08X}     {}",
+            v.mount_point,
+            if v.label.is_empty() { "-" } else { &v.label },
+            v.serial_number,
+            v.volume_guid
+        );
+        if !writeln_stdout(&mut out, &line)? {
+            return Ok(());
+        }
+    }
+    let _ = out.flush();
+    Ok(())
+}
+
+pub fn cmd_scan(args: &[String]) -> Result<(), String> {
+    let drive = args.first().ok_or(
+        "usage: es scan <drive> [--db <path>] [-q <text>] [--sort name|path|size|dm] [--desc]",
+    )?;
+    let mut db_path: Option<PathBuf> = None;
+    let mut query: Option<String> = None;
+    let mut limit: usize = 30;
+    let mut sort_col = SortColumn::Name;
+    let mut sort_order = SortOrder::Asc;
+    let mut pinyin_enabled = true;
+    let mut no_repl = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                i += 1;
+                db_path = Some(PathBuf::from(args.get(i).ok_or("--db requires a path")?));
+            }
+            "--query" | "-q" => {
+                i += 1;
+                query = Some(args.get(i).ok_or("--query requires text")?.clone());
+            }
+            "--limit" | "-n" => {
+                i += 1;
+                limit = args
+                    .get(i)
+                    .ok_or("--limit requires a number")?
+                    .parse()
+                    .map_err(|_| "invalid --limit value")?;
+            }
+            "--sort" | "-s" => {
+                i += 1;
+                sort_col = SortColumn::parse_str(args.get(i).ok_or("--sort requires col")?)
+                    .ok_or("invalid --sort column")?;
+            }
+            "--desc" => sort_order = SortOrder::Desc,
+            "--no-pinyin" => pinyin_enabled = false,
+            "--no-repl" => no_repl = true,
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let (vol, mut index) = scan_and_build(drive)?;
+    let catchup_count = catchup_volume_usn(&vol, &mut index)?;
+    if catchup_count > 0 {
+        println!("USN scan-window catchup: applied {catchup_count} events");
+    }
+
+    print_memory_summary(&index);
+
+    if let Some(ref path) = db_path {
+        let save_stats = save_snapshot(&mut index, path).map_err(|e| e.to_string())?;
+        println!(
+            "Snapshot saved -> {}: {:.2} MiB compressed (ratio {:.2}x) in {:.1} ms",
+            path.display(),
+            bytes_to_mib(save_stats.compressed_bytes),
+            save_stats.compression_ratio(),
+            save_stats.elapsed_ms
+        );
+    }
+
+    let opts = SearchOptions {
+        offset: 0,
+        limit: Some(limit),
+        sort_col,
+        sort_order,
+        pinyin_enabled,
+        ..Default::default()
+    };
+    if let Some(q) = query {
+        run_and_print_query(&index, &q, &opts)?;
+    } else if !no_repl {
+        run_repl(&index, &opts)?;
+    }
+
+    Ok(())
+}
+
+pub fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let drive = args.first().ok_or("usage: es verify <drive>")?;
+    let vol = NtfsVolume::open(drive).map_err(|e| e.to_string())?;
+    println!(
+        "Verifying raw $MFT parser against kernel FSCTL_ENUM_USN_DATA on {} ...",
+        vol.identity().mount_point
+    );
+
+    let mft_res = vol
+        .scan_mft_raw(MftAssembleOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    let usn_started = Instant::now();
+    let usn_recs = vol.enum_usn_data().map_err(|e| e.to_string())?;
+    let usn_ms = usn_started.elapsed().as_secs_f64() * 1000.0;
+
+    let mft_stats = mft_res.stats;
+    let mft_set: HashSet<(u64, u64, String)> = mft_res
+        .entries
+        .into_iter()
+        .filter(|e| e.file_ref.record_index() >= MFT_RECORD_FIRST_USER)
+        .map(|e| {
+            (
+                e.file_ref.record_index(),
+                e.parent_ref.record_index(),
+                e.name,
+            )
+        })
+        .collect();
+
+    let usn_set: HashSet<(u64, u64, String)> = usn_recs
+        .into_iter()
+        .filter(|r| r.file_ref.record_index() >= MFT_RECORD_FIRST_USER)
+        .map(|r| {
+            (
+                r.file_ref.record_index(),
+                r.parent_ref.record_index(),
+                r.name,
+            )
+        })
+        .collect();
+
+    let matched = mft_set.intersection(&usn_set).count();
+    let only_mft: Vec<_> = mft_set.difference(&usn_set).collect();
+    let only_usn: Vec<_> = usn_set.difference(&mft_set).collect();
+
+    let union = mft_set.len() + usn_set.len() - matched;
+    let accuracy = if union == 0 {
+        100.0
+    } else {
+        (matched as f64 / union as f64) * 100.0
+    };
+
+    println!();
+    println!(
+        "=== Verification Report ({}) ===",
+        vol.identity().mount_point
+    );
+    println!(
+        "Raw $MFT scan        : {:>9} entries in {:>7.1} ms ({} extents, {:.1} MiB read, {} fixup errs)",
+        mft_set.len(),
+        mft_stats.elapsed_ms,
+        mft_stats.mft_extents,
+        bytes_to_mib(mft_stats.mft_bytes_read),
+        mft_stats.fixup_errors
+    );
+    println!(
+        "FSCTL_ENUM_USN_DATA  : {:>9} entries in {:>7.1} ms",
+        usn_set.len(),
+        usn_ms
+    );
+    println!(
+        "Speedup              : {:.2}x",
+        if mft_stats.elapsed_ms > 0.0 {
+            usn_ms / mft_stats.elapsed_ms
+        } else {
+            1.0
+        }
+    );
+    println!("Exact match          : {:>9} ({:.4}%)", matched, accuracy);
+    println!(
+        "Only in Raw $MFT     : {:>9} (often extra hard links or files deleted between scans)",
+        only_mft.len()
+    );
+    println!(
+        "Only in Kernel USN   : {:>9} (often files created between scans)",
+        only_usn.len()
+    );
+
+    if !only_mft.is_empty() {
+        println!("\nSample only in Raw $MFT (up to 10):");
+        for (rec, par, name) in only_mft.iter().take(10) {
+            println!("  frn={rec} parent={par} name={name}");
+        }
+    }
+    if !only_usn.is_empty() {
+        println!("\nSample only in Kernel USN (up to 10):");
+        for (rec, par, name) in only_usn.iter().take(10) {
+            println!("  frn={rec} parent={par} name={name}");
+        }
+    }
+
+    Ok(())
+}
+
+pub fn cmd_load(args: &[String]) -> Result<(), String> {
+    let db_path = PathBuf::from(
+        args.first()
+            .ok_or("usage: es load <db_path> [--catchup <drive>] [-q <text>] [-n <N>]")?,
+    );
+    let mut catchup_drive: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut limit: usize = 30;
+    let mut no_repl = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--catchup" => {
+                i += 1;
+                catchup_drive = Some(args.get(i).ok_or("--catchup requires a drive")?.clone());
+            }
+            "--query" | "-q" => {
+                i += 1;
+                query = Some(args.get(i).ok_or("--query requires text")?.clone());
+            }
+            "--limit" | "-n" => {
+                i += 1;
+                limit = args
+                    .get(i)
+                    .ok_or("--limit requires a number")?
+                    .parse()
+                    .map_err(|_| "invalid --limit value")?;
+            }
+            "--no-repl" => no_repl = true,
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let (mut index, load_stats) = load_snapshot(&db_path).map_err(|e| e.to_string())?;
+    println!(
+        "Loaded snapshot {}: {} entries ({:.2} MiB -> {:.2} MiB) in {:.1} ms (USN cursor: {:?})",
+        db_path.display(),
+        load_stats.entries,
+        bytes_to_mib(load_stats.compressed_bytes),
+        bytes_to_mib(load_stats.uncompressed_bytes),
+        load_stats.elapsed_ms,
+        index.last_usn()
+    );
+
+    if let Some(ref drive) = catchup_drive {
+        let vol = NtfsVolume::open(drive).map_err(|e| e.to_string())?;
+        if index.identity().volume_guid != vol.identity().volume_guid {
+            return Err(format!(
+                "snapshot volume GUID '{}' ({}) does not match target drive '{}' ('{}'); refusing USN catchup",
+                index.identity().volume_guid,
+                index.identity().mount_point,
+                vol.identity().mount_point,
+                vol.identity().volume_guid
+            ));
+        }
+        let started = Instant::now();
+        match catchup_volume_usn(&vol, &mut index) {
+            Ok(n) => {
+                println!(
+                    "USN catchup on {}: {} events applied in {:.1} ms (new cursor: {:?})",
+                    vol.identity().mount_point,
+                    n,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    index.last_usn()
+                );
+            }
+            Err(err) => {
+                println!("USN catchup failed ({err}); consider running a fresh `scan`.");
+            }
+        }
+    }
+
+    print_memory_summary(&index);
+
+    let opts = SearchOptions {
+        offset: 0,
+        limit: Some(limit),
+        sort_col: SortColumn::Name,
+        sort_order: SortOrder::Asc,
+        pinyin_enabled: true,
+        ..Default::default()
+    };
+    if let Some(q) = query {
+        run_and_print_query(&index, &q, &opts)?;
+    } else if !no_repl {
+        run_repl(&index, &opts)?;
+    }
+
+    Ok(())
+}
+
+pub fn cmd_watch(args: &[String]) -> Result<(), String> {
+    let drive = args
+        .first()
+        .ok_or("usage: es watch <drive> [--db <path>]")?;
+    let mut db_path: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                i += 1;
+                db_path = Some(PathBuf::from(args.get(i).ok_or("--db requires a path")?));
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let vol = NtfsVolume::open(drive).map_err(|e| e.to_string())?;
+    let vol_data = vol.volume_data().map_err(|e| e.to_string())?;
+    let record_size = vol_data.bytes_per_file_record_segment as usize;
+
+    let index = if let Some(ref path) = db_path
+        && path.exists()
+    {
+        match load_snapshot(path) {
+            Ok((mut loaded, stats))
+                if loaded.identity().volume_guid == vol.identity().volume_guid =>
+            {
+                println!(
+                    "Warm-loaded {} ({} entries in {:.1} ms); replaying USN delta...",
+                    path.display(),
+                    stats.entries,
+                    stats.elapsed_ms
+                );
+                match catchup_volume_usn(&vol, &mut loaded) {
+                    Ok(n) => {
+                        println!("Replayed {n} missed USN events.");
+                        loaded
+                    }
+                    Err(e) => {
+                        println!("USN delta stale ({e}); rebuilding from raw $MFT...");
+                        let (_, fresh) = scan_and_build(drive)?;
+                        fresh
+                    }
+                }
+            }
+            Ok(_) => {
+                println!("Snapshot volume GUID mismatch; rebuilding from raw $MFT...");
+                let (_, fresh) = scan_and_build(drive)?;
+                fresh
+            }
+            Err(e) => {
+                println!("Snapshot invalid ({e}); rebuilding from raw $MFT...");
+                let (_, fresh) = scan_and_build(drive)?;
+                fresh
+            }
+        }
+    } else {
+        let (_, fresh) = scan_and_build(drive)?;
+        fresh
+    };
+
+    let journal_id = index
+        .usn_journal_id()
+        .ok_or("USN journal is not active on this volume")?;
+    let start_usn = index
+        .last_usn()
+        .ok_or("missing USN cursor after scan/load")?;
+
+    let handle = IndexHandle::new(index);
+    let cancel = UsnCancelHandle::new().map_err(|e| e.to_string())?;
+    install_ctrl_c_handler(cancel.clone())?;
+
+    println!(
+        "Watching {} (journal={:#x}, start_usn={}). Press Ctrl+C to stop cleanly...",
+        vol.identity().mount_point,
+        journal_id,
+        start_usn
+    );
+
+    let final_usn = vol
+        .watch_usn_journal(journal_id, start_usn, cancel, |next_usn, records| {
+            let changes = normalize_usn_records(&records);
+            if changes.is_empty() {
+                handle.write(|idx| idx.set_usn_cursor(Some(journal_id), Some(next_usn)));
+                return;
+            }
+
+            match handle.apply_usn_changes(&changes, Some(next_usn)) {
+                Ok((stats, hardlinks)) => {
+                    for frn in hardlinks {
+                        if let Ok(fresh) = vol.sync_single_file_entries(
+                            frn.record_index(),
+                            record_size,
+                            MftAssembleOptions::default(),
+                        ) {
+                            let _ = handle.sync_frn_entries(frn, &fresh);
+                        }
+                    }
+
+                    let compacted_live = if stats.compacted {
+                        Some(handle.read(|idx| idx.live_len()))
+                    } else {
+                        None
+                    };
+                    let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+                    for c in &changes {
+                        let line = match c {
+                            UsnChange::Create { name, is_dir, .. } => format!(
+                                "[CREATE] {} {}",
+                                if *is_dir { "<DIR>" } else { "     " },
+                                name
+                            ),
+                            UsnChange::Delete { name, .. } => format!("[DELETE]       {name}"),
+                            UsnChange::Rename {
+                                old_name,
+                                new_name,
+                                is_dir,
+                                ..
+                            } => format!(
+                                "[RENAME] {} {} -> {}",
+                                if *is_dir { "<DIR>" } else { "     " },
+                                old_name.as_deref().unwrap_or("?"),
+                                new_name
+                            ),
+                            UsnChange::HardLinkChanged { file_ref } => {
+                                format!("[HLINK ]       frn={}", file_ref.record_index())
+                            }
+                            UsnChange::MetadataChanged { name, .. } => {
+                                format!("[META  ]       {name}")
+                            }
+                        };
+                        if writeln!(out, "{line}").is_err() {
+                            return;
+                        }
+                    }
+                    if let Some(live_entries) = compacted_live {
+                        let _ =
+                            writeln!(out, "[COMPACT] live_entries={live_entries} usn={next_usn}");
+                    }
+                    let _ = out.flush();
+                }
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "failed to apply USN batch: {err}");
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    println!("\nWatcher stopped cleanly at USN {final_usn}.");
+    if let Some(ref path) = db_path {
+        let save_stats = handle
+            .write(|idx| save_snapshot(idx, path))
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Saved snapshot {} ({} entries, {:.2} MiB) in {:.1} ms.",
+            path.display(),
+            save_stats.entries,
+            bytes_to_mib(save_stats.compressed_bytes),
+            save_stats.elapsed_ms
+        );
+    }
+
+    Ok(())
+}
+
+/// Resolves the snapshot file path for `es bench`, returning `(path, should_delete_after)`.
+/// Only auto-created temp snapshots are deleted; user-specified `--db` paths are always preserved!
+fn resolve_bench_db(db_path: Option<PathBuf>) -> (PathBuf, bool) {
+    match db_path {
+        Some(user_path) => (user_path, false),
+        None => (
+            std::env::temp_dir().join(format!("rust-everything-bench-{}.db", std::process::id())),
+            true,
+        ),
+    }
+}
+
+pub fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut synthetic_count: Option<usize> = None;
+    let mut drive: Option<String> = None;
+    let mut db_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--synthetic" => {
+                i += 1;
+                let n: usize = args
+                    .get(i)
+                    .ok_or("--synthetic requires entry count (e.g. 1000000)")?
+                    .parse()
+                    .map_err(|_| "invalid --synthetic count")?;
+                synthetic_count = Some(n);
+            }
+            "--db" => {
+                i += 1;
+                db_path = Some(PathBuf::from(args.get(i).ok_or("--db requires a path")?));
+            }
+            other if !other.starts_with('-') && drive.is_none() => {
+                drive = Some(other.to_string());
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let mut index = if let Some(n) = synthetic_count {
+        println!("Synthesizing {n} realistic NTFS entries (dirs + ASCII + CJK + mixed)...");
+        let gen_start = Instant::now();
+        let entries = generate_synthetic_mft_entries(n);
+        let gen_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
+
+        let build_start = Instant::now();
+        let idx = VolumeIndex::from_mft_entries(
+            VolumeIdentity {
+                mount_point: "S:".into(),
+                device_path: r"\\.\S:".into(),
+                volume_guid: r"\\?\Volume{SYNTHETIC}\".into(),
+                label: "SyntheticBench".into(),
+                serial_number: 0x594E_5448,
+            },
+            None,
+            entries,
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+        let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+        println!("Synthetic gen: {gen_ms:.1} ms | Index build + pre-sort: {build_ms:.1} ms");
+        idx
+    } else if let Some(ref drv) = drive {
+        let (_, idx) = scan_and_build(drv)?;
+        idx
+    } else {
+        return Err("usage: es bench [<drive> | --synthetic <N>] [--db <path>]".into());
+    };
+
+    print_memory_summary(&index);
+
+    let (bench_db, is_temp_db) = resolve_bench_db(db_path);
+    let save_stats = save_snapshot(&mut index, &bench_db).map_err(|e| e.to_string())?;
+    let (loaded, load_stats) = load_snapshot(&bench_db).map_err(|e| e.to_string())?;
+    println!(
+        "Snapshot save : {:>7.1} ms | {:.2} MiB -> {:.2} MiB ({:.2}x LZ4)",
+        save_stats.elapsed_ms,
+        bytes_to_mib(save_stats.uncompressed_bytes),
+        bytes_to_mib(save_stats.compressed_bytes),
+        save_stats.compression_ratio()
+    );
+    println!(
+        "Snapshot load : {:>7.1} ms | {} entries verified via CRC32",
+        load_stats.elapsed_ms, load_stats.entries
+    );
+    if is_temp_db {
+        let _ = std::fs::remove_file(&bench_db);
+    }
+
+    let queries: Vec<(&str, SearchOptions)> = vec![
+        (
+            "notepad",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "Cargo.toml",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "项目规划",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "xmgh (Pinyin)",
+            SearchOptions {
+                limit: Some(100),
+                pinyin_enabled: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "(ext:rs | ext:toml) !test",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "note*.exe",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "size:>3mb ext:rs",
+            SearchOptions {
+                limit: Some(100),
+                sort_col: SortColumn::Size,
+                sort_order: SortOrder::Desc,
+                ..Default::default()
+            },
+        ),
+        (
+            "regex:^report_2026_1\\d\\d\\.",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "folder: module",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "a",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "",
+            SearchOptions {
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "",
+            SearchOptions {
+                limit: Some(100),
+                sort_col: SortColumn::Size,
+                sort_order: SortOrder::Desc,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    let token = QueryCancelToken::never();
+    println!();
+    println!(
+        "{:<32} {:>10} {:>10} {:>10}",
+        "Query", "Matches", "Cold(ms)", "Warm(ms)"
+    );
+    println!("{}", "-".repeat(66));
+    for (idx_q, (label, opts)) in queries.iter().enumerate() {
+        let actual_q = if idx_q == 3 { "xmgh" } else { *label };
+        let compiled = CompiledQuery::parse(actual_q);
+        let cold = search_volume_with_options(&loaded, &compiled, opts.clone(), &token);
+        let mut warm_us = Vec::with_capacity(5);
+        for _ in 0..5 {
+            warm_us.push(
+                search_volume_with_options(&loaded, &compiled, opts.clone(), &token).elapsed_us,
+            );
+        }
+        warm_us.sort_unstable();
+        let median_ms = warm_us[warm_us.len() / 2] as f64 / 1000.0;
+        let disp = match idx_q {
+            10 => "<empty/all Name Asc>",
+            11 => "<empty/all Size Desc>",
+            _ => *label,
+        };
+        println!(
+            "{:<32} {:>10} {:>10.3} {:>10.3}",
+            disp,
+            cold.total_matches,
+            cold.elapsed_us as f64 / 1000.0,
+            median_ms
+        );
+    }
+
+    Ok(())
+}
+
+pub fn scan_and_build(drive: &str) -> Result<(NtfsVolume, VolumeIndex), String> {
+    let vol = NtfsVolume::open(drive).map_err(|e| e.to_string())?;
+    let scan = vol
+        .scan_mft_raw(MftAssembleOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "Raw $MFT scan [{}]: {} entries ({} in-use / {} visited, {} extents, {:.1} MiB read, {} fixup errs) in {:.1} ms",
+        scan.identity.mount_point,
+        scan.stats.emitted_entries,
+        scan.stats.in_use_records,
+        scan.stats.total_records_visited,
+        scan.stats.mft_extents,
+        bytes_to_mib(scan.stats.mft_bytes_read),
+        scan.stats.fixup_errors,
+        scan.stats.elapsed_ms
+    );
+
+    let build_start = Instant::now();
+    let index = VolumeIndex::from_mft_entries(scan.identity, scan.usn_anchor, scan.entries, 0)
+        .map_err(|e| e.to_string())?;
+    let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+    println!("Index build + pre-sort: {build_ms:.1} ms");
+
+    Ok((vol, index))
+}
+
+fn catchup_volume_usn(vol: &NtfsVolume, index: &mut VolumeIndex) -> Result<usize, String> {
+    let (Some(journal_id), Some(last_usn)) = (index.usn_journal_id(), index.last_usn()) else {
+        return Ok(0);
+    };
+    let (next_usn, records) = match vol.read_usn_delta(journal_id, last_usn) {
+        Ok(res) => res,
+        Err(NtfsError::JournalNotActive { .. }) => return Ok(0),
+        Err(err) => return Err(err.to_string()),
+    };
+    let count = records.len();
+    let changes = normalize_usn_records(&records);
+    let (_, hardlinks) = index
+        .apply_usn_changes(&changes, Some(next_usn))
+        .map_err(|e| e.to_string())?;
+
+    if !hardlinks.is_empty() {
+        let rec_size = vol
+            .volume_data()
+            .map(|d| d.bytes_per_file_record_segment as usize)
+            .unwrap_or(1024);
+        for frn in hardlinks {
+            if let Ok(fresh) = vol.sync_single_file_entries(
+                frn.record_index(),
+                rec_size,
+                MftAssembleOptions::default(),
+            ) {
+                let _ = index.sync_frn_entries(frn, &fresh);
+            }
+        }
+    }
+
+    Ok(count)
+}
+
+fn print_memory_summary(index: &VolumeIndex) {
+    let mem = index.memory_stats();
+    let rss = process_working_set_bytes();
+    println!(
+        "Index memory  : {:.2} MiB ({:.1} B/entry across {} live entries) [arena={:.1}M, hot={:.1}M, cold={:.1}M, frn={:.1}M]{}",
+        bytes_to_mib(mem.total_bytes() as u64),
+        mem.bytes_per_live_entry(),
+        mem.live_entries,
+        bytes_to_mib(mem.arena_alloc_bytes as u64),
+        bytes_to_mib(mem.hot_bytes as u64),
+        bytes_to_mib(mem.cold_bytes as u64),
+        bytes_to_mib(mem.frn_lookup_bytes as u64),
+        rss.map(|b| format!(" | Process RSS: {:.2} MiB", bytes_to_mib(b)))
+            .unwrap_or_default()
+    );
+}
+
+fn run_and_print_query(
+    index: &VolumeIndex,
+    query_str: &str,
+    opts: &SearchOptions,
+) -> Result<(), String> {
+    let compiled = CompiledQuery::parse(query_str);
+    let res = search_volume_with_options(
+        index,
+        &compiled,
+        opts.clone(),
+        &QueryCancelToken::never(),
+    );
+    let mut out = BufWriter::with_capacity(STDOUT_BUF_BYTES, io::stdout().lock());
+    let header = format!(
+        "Query '{}' -> {} matches (showing {}) in {:.3} ms",
+        query_str,
+        res.total_matches,
+        res.hits.len(),
+        res.elapsed_us as f64 / 1000.0
+    );
+    if !writeln_stdout(&mut out, &header)? {
+        return Ok(());
+    }
+    let tz_offset = local_utc_offset_secs();
+    for &id in &res.hits {
+        let h = index.hot_entry(id);
+        let kind = if h.is_dir() { "<DIR>" } else { "     " };
+        let size_str = if h.is_dir() {
+            String::new()
+        } else {
+            format_size(index.size_of(id))
+        };
+        let dm = format_filetime(index.mtime_of(id), tz_offset);
+        let line = format!(
+            "  {} {:>10}  {:<16}  {}",
+            kind,
+            size_str,
+            dm,
+            index.full_path(id)
+        );
+        if !writeln_stdout(&mut out, &line)? {
+            return Ok(());
+        }
+    }
+    let _ = out.flush();
+    Ok(())
+}
+
+fn run_repl(index: &VolumeIndex, opts: &SearchOptions) -> Result<(), String> {
+    println!(
+        "\nInteractive search REPL (type query, e.g. `(ext:rs | ext:toml) !target`, or `:q` to quit):"
+    );
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if matches!(trimmed, ":q" | ":quit" | "exit") {
+            break;
+        }
+        run_and_print_query(index, trimmed, opts)?;
+        if write!(stdout, "\nsearch> ").is_err() || stdout.flush().is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn generate_synthetic_mft_entries(count: usize) -> Vec<MftEntry> {
+    let mut entries = Vec::with_capacity(count);
+    entries.push(MftEntry {
+        file_ref: FileRef::new(MFT_RECORD_ROOT, 5),
+        parent_ref: FileRef::new(MFT_RECORD_ROOT, 5),
+        name: ".".into(),
+        is_dir: true,
+        file_attributes: FILE_ATTR_DIRECTORY,
+        size: 0,
+        mtime: 133_800_000_000_000_000,
+        ctime: 133_800_000_000_000_000,
+    });
+
+    let top_dirs = [
+        "Windows",
+        "Users",
+        "Program Files",
+        "Projects",
+        "Workspaces",
+        "Documents",
+        "Games",
+        "Tools",
+    ];
+    let sub_dirs = [
+        "System32",
+        "src",
+        "core",
+        "module_alpha",
+        "module_beta",
+        "target",
+        "assets",
+        "docs",
+        "项目文档",
+        "构建产物",
+    ];
+    let exts = [
+        "rs", "toml", "dll", "exe", "json", "md", "docx", "png", "log", "txt",
+    ];
+    let stems = [
+        "main",
+        "lib",
+        "config",
+        "service",
+        "handler",
+        "worker",
+        "cache",
+        "index",
+        "report_2026",
+        "项目规划",
+        "季度报告_2026",
+        "test_fixture",
+        "notepad",
+        "Cargo",
+    ];
+
+    let dir_target = (count / 20).clamp(16, 60_000);
+    let mut next_frn: u64 = 100;
+    let mut dir_frns: Vec<u64> = Vec::with_capacity(dir_target);
+
+    for d in 0..dir_target {
+        let frn = next_frn;
+        next_frn += 1;
+        let parent = if d < top_dirs.len() {
+            MFT_RECORD_ROOT
+        } else {
+            dir_frns[d % dir_frns.len()]
+        };
+        let name = if d < top_dirs.len() {
+            top_dirs[d].to_string()
+        } else {
+            format!("{}_{}", sub_dirs[d % sub_dirs.len()], d)
+        };
+        entries.push(MftEntry {
+            file_ref: FileRef::new(frn, 1),
+            parent_ref: FileRef::new(parent, 1),
+            name,
+            is_dir: true,
+            file_attributes: FILE_ATTR_DIRECTORY,
+            size: 0,
+            mtime: 133_800_000_000_000_000 + d as i64,
+            ctime: 133_800_000_000_000_000,
+        });
+        dir_frns.push(frn);
+    }
+
+    let remaining = count.saturating_sub(entries.len());
+    for i in 0..remaining {
+        let frn = next_frn;
+        next_frn += 1;
+        let parent = dir_frns[i % dir_frns.len()];
+        let stem = stems[i % stems.len()];
+        let ext = exts[(i / 7) % exts.len()];
+        let name = if i == 0 {
+            "notepad.exe".to_string()
+        } else if i == 1 {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{stem}_{i}.{ext}")
+        };
+        entries.push(MftEntry {
+            file_ref: FileRef::new(frn, 1),
+            parent_ref: FileRef::new(parent, 1),
+            name,
+            is_dir: false,
+            file_attributes: FILE_ATTR_ARCHIVE,
+            size: ((i as u64).wrapping_mul(131_542_391) % (4 * 1024 * 1024)) + 64,
+            mtime: 133_800_000_000_000_000 + i as i64,
+            ctime: 133_800_000_000_000_000,
+        });
+    }
+
+    entries
+}
+
+#[cfg(windows)]
+fn process_working_set_bytes() -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    };
+    ok.ok().map(|_| pmc.WorkingSetSize as u64)
+}
+
+#[cfg(not(windows))]
+fn process_working_set_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+fn install_ctrl_c_handler(cancel: UsnCancelHandle) -> Result<(), String> {
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows::core::BOOL;
+
+    let _ = GLOBAL_CANCEL.set(cancel);
+
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> BOOL {
+        if let Some(c) = GLOBAL_CANCEL.get() {
+            c.cancel();
+            BOOL(1)
+        } else {
+            BOOL(0)
+        }
+    }
+
+    unsafe { SetConsoleCtrlHandler(Some(handler), true) }.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_ctrl_c_handler(_cancel: UsnCancelHandle) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bench_db_preserves_user_supplied_path() {
+        let user = PathBuf::from(r"C:\tmp\my_keep.db");
+        let (p, del) = resolve_bench_db(Some(user.clone()));
+        assert_eq!(p, user);
+        assert!(!del, "user --db must NEVER be deleted");
+
+        let (_tmp, del_tmp) = resolve_bench_db(None);
+        assert!(del_tmp, "auto-generated temp bench db should be cleaned up");
+    }
+}

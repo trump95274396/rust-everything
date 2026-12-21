@@ -1,6 +1,8 @@
 use crate::arena::{NameArena, NameLoc};
 use crate::error::Result;
+use crate::folder_watch::FolderChange;
 use crate::pinyin::compute_pinyin_mask;
+use crate::time_util::system_time_to_filetime;
 use ntfs_core::{
     FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FILE_ATTR_HIDDEN, FILE_ATTR_READONLY,
     FILE_ATTR_REPARSE_POINT, FILE_ATTR_SYSTEM, FileRef, MFT_RECORD_ROOT, MftEntry, UsnChange,
@@ -10,6 +12,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 
 /// Sentinel `entry_id` indicating no parent (volume root or detached orphan).
@@ -418,6 +421,127 @@ impl ExclusionCacheSlot {
     }
 }
 
+/// Rank-Select sparse storage for 64-bit Pinyin bloom masks.
+///
+/// Pure ASCII entries consume only 1 bit (`0.125 B/entry` vs `8 B/entry`), while dynamic mutations
+/// between compactions land in a tiny `overrides` map.
+#[derive(Debug, Clone, Default)]
+pub struct SparsePinyinMasks {
+    bit_len: usize,
+    present_bits: Vec<u64>,
+    rank_prefix: Vec<u32>,
+    masks: Vec<u64>,
+    overrides: HashMap<u32, u64>,
+}
+
+impl SparsePinyinMasks {
+    pub fn from_dense_masks(iter: impl ExactSizeIterator<Item = u64>) -> Self {
+        let bit_len = iter.len();
+        let word_count = bit_len.div_ceil(64);
+        let mut present_bits = vec![0u64; word_count];
+        let mut rank_prefix = Vec::with_capacity(word_count + 1);
+        let mut masks = Vec::new();
+        let mut running: u32 = 0;
+
+        for (i, m) in iter.enumerate() {
+            if (i & 63) == 0 {
+                rank_prefix.push(running);
+            }
+            if m != 0 {
+                present_bits[i >> 6] |= 1u64 << (i & 63);
+                masks.push(m);
+                running += 1;
+            }
+        }
+        if rank_prefix.len() <= word_count {
+            rank_prefix.push(running);
+        }
+        Self {
+            bit_len,
+            present_bits,
+            rank_prefix,
+            masks,
+            overrides: HashMap::new(),
+        }
+    }
+
+    pub fn from_sparse_sorted(bit_len: usize, non_zero_pairs: Vec<(u32, u64)>) -> Self {
+        let word_count = bit_len.div_ceil(64);
+        let mut present_bits = vec![0u64; word_count];
+        let mut masks = Vec::with_capacity(non_zero_pairs.len());
+        for (idx, mask) in non_zero_pairs {
+            if mask != 0 && (idx as usize) < bit_len {
+                let i = idx as usize;
+                present_bits[i >> 6] |= 1u64 << (i & 63);
+                masks.push(mask);
+            }
+        }
+        let mut rank_prefix = Vec::with_capacity(word_count + 1);
+        let mut running: u32 = 0;
+        for &w in &present_bits {
+            rank_prefix.push(running);
+            running += w.count_ones();
+        }
+        rank_prefix.push(running);
+        Self {
+            bit_len,
+            present_bits,
+            rank_prefix,
+            masks,
+            overrides: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, entry_id: u32) -> u64 {
+        if !self.overrides.is_empty()
+            && let Some(&m) = self.overrides.get(&entry_id)
+        {
+            return m;
+        }
+        let idx = entry_id as usize;
+        if idx >= self.bit_len {
+            return 0;
+        }
+        let word_idx = idx >> 6;
+        let bit = idx & 63;
+        let word = self.present_bits[word_idx];
+        if (word & (1u64 << bit)) == 0 {
+            return 0;
+        }
+        let before_mask = if bit == 0 { 0 } else { (1u64 << bit) - 1 };
+        let rank = self.rank_prefix[word_idx] + (word & before_mask).count_ones();
+        self.masks[rank as usize]
+    }
+
+    #[inline]
+    pub fn set(&mut self, entry_id: u32, mask: u64) {
+        if self.get(entry_id) == mask {
+            return;
+        }
+        self.overrides.insert(entry_id, mask);
+    }
+
+    #[inline]
+    pub fn clear_entry(&mut self, entry_id: u32) {
+        if self.get(entry_id) != 0 {
+            self.overrides.insert(entry_id, 0);
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.present_bits.capacity() * size_of::<u64>()
+            + self.rank_prefix.capacity() * size_of::<u32>()
+            + self.masks.capacity() * size_of::<u64>()
+            + self.overrides.capacity() * (size_of::<u32>() + size_of::<u64>() + 8)
+    }
+
+    #[inline]
+    pub fn is_built_for(&self, len: usize) -> bool {
+        self.bit_len <= len && (self.bit_len > 0 || len == 0)
+    }
+}
+
 /// Compact SoA in-memory index for a single NTFS volume (with O(N) recursive folder sizes, ctimes, and depths).
 #[derive(Debug, Clone)]
 pub struct VolumeIndex {
@@ -447,8 +571,8 @@ pub struct VolumeIndex {
     pub(crate) child_counts: Vec<u32>,
     /// Nesting depth from drive root (`root` = 0, direct child of `C:\` = 1).
     pub(crate) depths: Vec<u16>,
-    /// Precomputed 64-bit Pinyin bloom masks (0 for pure ASCII filenames).
-    pub(crate) pinyin_masks: Vec<u64>,
+    /// Sparse Rank-Select 64-bit Pinyin bloom masks (1 bit/entry for pure ASCII filenames).
+    pub(crate) pinyin_masks: SparsePinyinMasks,
 
     pub(crate) root_entry_id: u32,
     pub(crate) sorted_prefix_len: usize,
@@ -462,47 +586,109 @@ pub struct VolumeIndex {
 }
 
 impl VolumeIndex {
-    /// Builds a compacted, pre-sorted `VolumeIndex` with recursive folder sizes and child counts.
+    /// Builds a compacted, pre-sorted `VolumeIndex` in a single pass (no post-build duplicate resort).
     pub fn from_mft_entries(
         identity: VolumeIdentity,
         usn_anchor: Option<UsnJournalInfo>,
-        entries: Vec<MftEntry>,
+        mut entries: Vec<MftEntry>,
         volume_id: u8,
     ) -> Result<Self> {
-        let estimated_arena = entries.len().saturating_mul(24);
-        let mut arena = NameArena::with_capacity_bytes(estimated_arena);
-        let cap = entries.len() + 1;
-
-        let mut hot = Vec::with_capacity(cap);
-        let mut parents_frn: Vec<u64> = Vec::with_capacity(cap);
-        let mut frn_records = Vec::with_capacity(cap);
-        let mut frn_seqs = Vec::with_capacity(cap);
-        let mut sizes = Vec::with_capacity(cap);
-        let mut mtimes = Vec::with_capacity(cap);
-        let mut ctimes = Vec::with_capacity(cap);
-        let mut file_attrs = Vec::with_capacity(cap);
-
-        let mut max_record_idx: u32 = MFT_RECORD_ROOT as u32;
         let mut has_root = false;
+        for e in &entries {
+            if e.file_ref.record_index() == MFT_RECORD_ROOT {
+                has_root = true;
+                break;
+            }
+        }
+        if !has_root {
+            entries.push(MftEntry {
+                file_ref: FileRef::new(MFT_RECORD_ROOT, MFT_RECORD_ROOT as u16),
+                parent_ref: FileRef::new(MFT_RECORD_ROOT, MFT_RECORD_ROOT as u16),
+                name: identity.mount_point.clone(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 0,
+                ctime: 0,
+            });
+        }
 
-        for e in entries {
+        let n = entries.len();
+        // Precompute sort metadata once and sort a compact permutation BEFORE allocating Arena/SoA!
+        let mut sort_keys: Vec<(bool, bool, u32)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let is_root = e.file_ref.record_index() == MFT_RECORD_ROOT;
+                let name = if is_root {
+                    identity.mount_point.as_str()
+                } else {
+                    e.name.as_str()
+                };
+                let is_dir = e.is_dir || is_root;
+                let cu = has_cased_unicode(name);
+                (is_dir, cu, i as u32)
+            })
+            .collect();
+
+        let mount_ref = identity.mount_point.as_str();
+        sort_keys.par_sort_unstable_by(|&(da, cua, ia), &(db, cub, ib)| {
+            match db.cmp(&da) {
+                Ordering::Equal => {
+                    let ea = &entries[ia as usize];
+                    let eb = &entries[ib as usize];
+                    let na = if ea.file_ref.record_index() == MFT_RECORD_ROOT {
+                        mount_ref
+                    } else {
+                        ea.name.as_str()
+                    };
+                    let nb = if eb.file_ref.record_index() == MFT_RECORD_ROOT {
+                        mount_ref
+                    } else {
+                        eb.name.as_str()
+                    };
+                    cmp_name_ci(na, cua, nb, cub).then_with(|| ia.cmp(&ib))
+                }
+                other => other,
+            }
+        });
+
+        let estimated_arena = n.saturating_mul(24);
+        let mut arena = NameArena::with_capacity_bytes(estimated_arena);
+        let mut hot = Vec::with_capacity(n);
+        let mut parents_frn: Vec<u64> = Vec::with_capacity(n);
+        let mut frn_records = Vec::with_capacity(n);
+        let mut frn_seqs = Vec::with_capacity(n);
+        let mut sizes = Vec::with_capacity(n);
+        let mut mtimes = Vec::with_capacity(n);
+        let mut ctimes = Vec::with_capacity(n);
+        let mut file_attrs = Vec::with_capacity(n);
+        let mut pinyin_non_zero: Vec<(u32, u64)> = Vec::new();
+        let mut max_record_idx: u32 = MFT_RECORD_ROOT as u32;
+
+        for (new_idx, &(is_dir, _, orig_idx)) in sort_keys.iter().enumerate() {
+            let e = &entries[orig_idx as usize];
             let rec_idx = e.file_ref.record_index();
             let rec_u32 = rec_idx as u32;
             if rec_u32 > max_record_idx && (rec_u32 as usize) < DENSE_FRN_LIMIT {
                 max_record_idx = rec_u32;
             }
-
-            let (name_ref, is_root) = if rec_idx == MFT_RECORD_ROOT {
-                has_root = true;
-                (identity.mount_point.as_str(), true)
+            let is_root = rec_idx == MFT_RECORD_ROOT;
+            let name_ref = if is_root {
+                identity.mount_point.as_str()
             } else {
-                (e.name.as_str(), false)
+                e.name.as_str()
             };
-
             let (loc, len) = arena.push(name_ref)?;
-            let is_dir = e.is_dir || is_root;
             let attrs = e.file_attributes | if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
-            hot.push(HotEntry::new(loc, len, name_ref, is_dir, attrs, volume_id));
+            let h = HotEntry::new(loc, len, name_ref, is_dir, attrs, volume_id);
+            if !h.is_ascii() {
+                let pm = compute_pinyin_mask(name_ref);
+                if pm != 0 {
+                    pinyin_non_zero.push((new_idx as u32, pm));
+                }
+            }
+            hot.push(h);
             parents_frn.push(if is_root {
                 u64::MAX
             } else {
@@ -515,25 +701,9 @@ impl VolumeIndex {
             ctimes.push(e.ctime);
             file_attrs.push(attrs);
         }
-
-        if !has_root {
-            let (loc, len) = arena.push(&identity.mount_point)?;
-            hot.push(HotEntry::new(
-                loc,
-                len,
-                &identity.mount_point,
-                true,
-                FILE_ATTR_DIRECTORY,
-                volume_id,
-            ));
-            parents_frn.push(u64::MAX);
-            frn_records.push(MFT_RECORD_ROOT as u32);
-            frn_seqs.push(MFT_RECORD_ROOT as u16);
-            sizes.push(0);
-            mtimes.push(0);
-            ctimes.push(0);
-            file_attrs.push(FILE_ATTR_DIRECTORY);
-        }
+        drop(sort_keys);
+        drop(entries);
+        arena.shrink_to_fit();
 
         let mut frn_lookup = FrnLookup::with_max_record(max_record_idx);
         let mut root_entry_id = NO_PARENT;
@@ -545,7 +715,7 @@ impl VolumeIndex {
             }
         }
 
-        let mut parents = Vec::with_capacity(hot.len());
+        let mut parents = Vec::with_capacity(n);
         for (idx, &p_frn) in parents_frn.iter().enumerate() {
             if p_frn == u64::MAX || idx as u32 == root_entry_id {
                 parents.push(NO_PARENT);
@@ -559,7 +729,6 @@ impl VolumeIndex {
             }
         }
 
-        let n = hot.len();
         let mut index = Self {
             identity,
             volume_id,
@@ -576,9 +745,9 @@ impl VolumeIndex {
             file_attrs,
             child_counts: vec![0; n],
             depths: vec![0; n],
-            pinyin_masks: Vec::new(),
+            pinyin_masks: SparsePinyinMasks::from_sparse_sorted(n, pinyin_non_zero),
             root_entry_id,
-            sorted_prefix_len: 0,
+            sorted_prefix_len: n,
             dirty_sorted_ids: HashSet::new(),
             deleted_count: 0,
             frn_lookup,
@@ -586,8 +755,15 @@ impl VolumeIndex {
             exclusion_cache: ExclusionCacheSlot::default(),
         };
 
-        index.compact_and_resort()?;
+        index.recompute_dir_aggregates();
         Ok(index)
+    }
+
+    #[inline]
+    pub fn needs_compaction(&self) -> bool {
+        self.deleted_count > 0
+            || !self.dirty_sorted_ids.is_empty()
+            || self.sorted_prefix_len != self.hot.len()
     }
 
     pub fn identity(&self) -> &VolumeIdentity {
@@ -625,36 +801,38 @@ impl VolumeIndex {
 
     #[inline]
     pub(crate) fn pinyin_mask_of(&self, entry_id: u32) -> u64 {
-        self.pinyin_masks
-            .get(entry_id as usize)
-            .copied()
-            .unwrap_or(0)
+        self.pinyin_masks.get(entry_id)
     }
 
     pub(crate) fn rebuild_pinyin_masks(&mut self) {
         let hot = &self.hot;
         let arena = &self.arena;
-        self.pinyin_masks = if hot.len() >= 65_536 {
+        let pairs: Vec<(u32, u64)> = if hot.len() >= 65_536 {
             hot.par_iter()
-                .map(|h| {
+                .enumerate()
+                .filter_map(|(i, h)| {
                     if h.is_deleted() || h.is_ascii() {
-                        0
+                        None
                     } else {
-                        compute_pinyin_mask(arena.get_str(h.name_loc, h.name_len()))
+                        let m = compute_pinyin_mask(arena.get_str(h.name_loc, h.name_len()));
+                        (m != 0).then_some((i as u32, m))
                     }
                 })
                 .collect()
         } else {
             hot.iter()
-                .map(|h| {
+                .enumerate()
+                .filter_map(|(i, h)| {
                     if h.is_deleted() || h.is_ascii() {
-                        0
+                        None
                     } else {
-                        compute_pinyin_mask(arena.get_str(h.name_loc, h.name_len()))
+                        let m = compute_pinyin_mask(arena.get_str(h.name_loc, h.name_len()));
+                        (m != 0).then_some((i as u32, m))
                     }
                 })
                 .collect()
         };
+        self.pinyin_masks = SparsePinyinMasks::from_sparse_sorted(hot.len(), pairs);
     }
 
     pub fn usn_journal_id(&self) -> Option<u64> {
@@ -1065,8 +1243,8 @@ impl VolumeIndex {
         let mut new_mtimes = Vec::with_capacity(live_count);
         let mut new_ctimes = Vec::with_capacity(live_count);
         let mut new_file_attrs = Vec::with_capacity(live_count);
-        let has_masks = self.pinyin_masks.len() == old_len;
-        let mut new_pinyin_masks = Vec::with_capacity(if has_masks { live_count } else { 0 });
+        let has_masks = self.pinyin_masks.is_built_for(old_len);
+        let mut new_pinyin_non_zero: Vec<(u32, u64)> = Vec::new();
 
         let mut max_rec: u32 = MFT_RECORD_ROOT as u32;
         for &old_id in &live_ids {
@@ -1105,8 +1283,11 @@ impl VolumeIndex {
             new_mtimes.push(self.mtimes[old_u]);
             new_ctimes.push(self.ctimes[old_u]);
             new_file_attrs.push(self.file_attrs[old_u]);
-            if has_masks {
-                new_pinyin_masks.push(self.pinyin_masks[old_u]);
+            if has_masks && !old_h.is_ascii() {
+                let pm = self.pinyin_masks.get(old_id);
+                if pm != 0 {
+                    new_pinyin_non_zero.push((new_idx as u32, pm));
+                }
             }
             new_frn_lookup.insert(rec, new_idx as u32);
         }
@@ -1128,7 +1309,7 @@ impl VolumeIndex {
         self.mtimes = new_mtimes;
         self.ctimes = new_ctimes;
         self.file_attrs = new_file_attrs;
-        self.pinyin_masks = new_pinyin_masks;
+        self.pinyin_masks = SparsePinyinMasks::from_sparse_sorted(live_count, new_pinyin_non_zero);
         self.root_entry_id = new_root;
         self.sorted_prefix_len = live_count;
         self.dirty_sorted_ids.clear();
@@ -1211,8 +1392,11 @@ impl VolumeIndex {
             1
         };
         self.depths.push(depth);
-        if self.pinyin_masks.len() == entry_id as usize {
-            self.pinyin_masks.push(compute_pinyin_mask(name));
+        if self.pinyin_masks.is_built_for(entry_id as usize) {
+            let pm = compute_pinyin_mask(name);
+            if pm != 0 {
+                self.pinyin_masks.set(entry_id, pm);
+            }
         }
         self.frn_lookup.insert(rec_idx, entry_id);
 
@@ -1235,6 +1419,7 @@ impl VolumeIndex {
         let old_parent = self.parents[idx];
         let old_size = self.sizes[idx];
         self.hot[idx].set_deleted();
+        self.pinyin_masks.clear_entry(entry_id);
         self.arena.mark_dead(len);
         self.deleted_count += 1;
         self.dirty_sorted_ids.remove(&entry_id);
@@ -1433,8 +1618,30 @@ impl VolumeIndex {
                         self.hot[idx].update_file_attributes(attrs);
                         self.file_attrs[idx] = attrs;
                         self.mtimes[idx] = *timestamp;
+                        if !*is_dir && !self.hot[idx].is_dir() {
+                            let path = self.full_path(existing);
+                            if let Some(new_sz) = size_lookup(*file_ref, &path) {
+                                let old_sz = self.sizes[idx];
+                                if old_sz != new_sz {
+                                    self.sizes[idx] = new_sz;
+                                    if new_sz > old_sz {
+                                        self.propagate_size_add(
+                                            parent_id,
+                                            new_sz - old_sz,
+                                            Some(existing),
+                                        );
+                                    } else {
+                                        self.propagate_size_sub(
+                                            parent_id,
+                                            old_sz - new_sz,
+                                            Some(existing),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     } else {
-                        self.append_entry(
+                        let new_id = self.append_entry(
                             *file_ref,
                             parent_id,
                             name,
@@ -1444,6 +1651,15 @@ impl VolumeIndex {
                             *timestamp,
                             *timestamp,
                         )?;
+                        if !*is_dir {
+                            let path = self.full_path(new_id);
+                            if let Some(new_sz) = size_lookup(*file_ref, &path)
+                                && new_sz > 0
+                            {
+                                self.sizes[new_id as usize] = new_sz;
+                                self.propagate_size_add(parent_id, new_sz, Some(new_id));
+                            }
+                        }
                         stats.created += 1;
                     }
                 }
@@ -1499,9 +1715,7 @@ impl VolumeIndex {
                             attrs,
                             self.volume_id,
                         );
-                        if idx < self.pinyin_masks.len() {
-                            self.pinyin_masks[idx] = compute_pinyin_mask(new_name);
-                        }
+                        self.pinyin_masks.set(existing, compute_pinyin_mask(new_name));
                         self.exclusion_cache.clear();
                         self.file_attrs[idx] = attrs;
                         self.mtimes[idx] = *timestamp;
@@ -1548,7 +1762,7 @@ impl VolumeIndex {
                         }
                         stats.renamed += 1;
                     } else {
-                        self.append_entry(
+                        let new_id = self.append_entry(
                             *file_ref,
                             new_parent_id,
                             new_name,
@@ -1558,6 +1772,15 @@ impl VolumeIndex {
                             *timestamp,
                             *timestamp,
                         )?;
+                        if !*is_dir {
+                            let path = self.full_path(new_id);
+                            if let Some(new_sz) = size_lookup(*file_ref, &path)
+                                && new_sz > 0
+                            {
+                                self.sizes[new_id as usize] = new_sz;
+                                self.propagate_size_add(new_parent_id, new_sz, Some(new_id));
+                            }
+                        }
                         stats.created += 1;
                     }
                 }
@@ -1691,6 +1914,329 @@ impl VolumeIndex {
         Ok(())
     }
 
+    /// Incrementally applies `ReadDirectoryChangesW` folder changes without rescanning the whole tree.
+    ///
+    /// Returns `Ok(true)` if all events were applied incrementally, or `Ok(false)` when a full
+    /// rescan is required (e.g., `FolderChange::Overflow` or structural directory delete/rename with children).
+    pub fn apply_folder_changes(&mut self, root_path: &Path, changes: &[FolderChange]) -> Result<bool> {
+        if changes.is_empty() {
+            return Ok(true);
+        }
+        let mut next_synthetic_frn = self
+            .frn_records
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(100)
+            .max(100) as u64
+            + 1;
+        let root_canon = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.to_path_buf());
+        let root_norm = crate::util::strip_verbatim_prefix(&root_canon.to_string_lossy())
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase();
+
+        let extract_rel_segs = |abs: &Path| -> Option<Vec<String>> {
+            let abs_str = abs.to_string_lossy();
+            let cleaned = crate::util::strip_verbatim_prefix(&abs_str);
+            let cleaned_trim = cleaned.trim_end_matches(['\\', '/']);
+            let low = cleaned_trim.to_lowercase();
+            let rel = if low == root_norm {
+                ""
+            } else if let Some(rest) = low.strip_prefix(&root_norm) {
+                if rest.starts_with('\\') || rest.starts_with('/') {
+                    &cleaned_trim[root_norm.len() + 1..]
+                } else {
+                    return None;
+                }
+            } else if let Ok(r) = abs.strip_prefix(root_path) {
+                let s = r.to_str()?;
+                return Some(
+                    s.split(['\\', '/'])
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                );
+            } else {
+                return None;
+            };
+            Some(
+                rel.split(['\\', '/'])
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )
+        };
+
+        let mut modified_any = false;
+        let mut need_depths = false;
+
+        for ch in changes {
+            match ch {
+                FolderChange::Overflow => return Ok(false),
+                FolderChange::Added(abs) | FolderChange::Modified(abs) => {
+                    let Some(segs) = extract_rel_segs(abs) else {
+                        return Ok(false);
+                    };
+                    if segs.is_empty() {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::symlink_metadata(abs) else {
+                        // File disappeared between notification and stat; ignore transient temp files.
+                        if let Some(id) = self.find_entry_by_rel_segs(&segs) {
+                            if self.hot[id as usize].is_dir() && self.child_counts[id as usize] > 0 {
+                                return Ok(false);
+                            }
+                            self.mark_entry_deleted(id);
+                            modified_any = true;
+                        }
+                        continue;
+                    };
+                    let is_dir = meta.is_dir();
+                    let is_symlink = meta.file_type().is_symlink();
+                    let sz = if is_dir { 0 } else { meta.len() };
+                    let mt = meta.modified().map(system_time_to_filetime).unwrap_or(0);
+                    let ct = meta.created().map(system_time_to_filetime).unwrap_or(mt);
+                    let attrs = folder_meta_attrs(&meta, is_dir, is_symlink);
+
+                    if let Some(existing) = self.find_entry_by_rel_segs(&segs) {
+                        let idx = existing as usize;
+                        if self.hot[idx].is_dir() != is_dir {
+                            return Ok(false);
+                        }
+                        self.hot[idx].update_file_attributes(attrs);
+                        self.file_attrs[idx] = attrs;
+                        self.mtimes[idx] = mt;
+                        self.ctimes[idx] = ct;
+                        if !is_dir {
+                            let old_sz = self.sizes[idx];
+                            if old_sz != sz {
+                                self.sizes[idx] = sz;
+                                let p = self.parents[idx];
+                                if sz > old_sz {
+                                    self.propagate_size_add(p, sz - old_sz, Some(existing));
+                                } else {
+                                    self.propagate_size_sub(p, old_sz - sz, Some(existing));
+                                }
+                            }
+                        }
+                        modified_any = true;
+                    } else {
+                        // Ensure ancestor directories exist (fallback to full scan if missing deep subtree or new non-empty dir).
+                        if is_dir && !is_symlink && std::fs::read_dir(abs).is_ok_and(|mut d| d.next().is_some()) {
+                            return Ok(false);
+                        }
+                        let parent_id = self.ensure_folder_ancestors(&segs[..segs.len() - 1], &mut next_synthetic_frn)?;
+                        let leaf = &segs[segs.len() - 1];
+                        let frn = FileRef::new(next_synthetic_frn, 1);
+                        next_synthetic_frn += 1;
+                        self.append_entry(frn, parent_id, leaf, is_dir, attrs, sz, mt, ct)?;
+                        modified_any = true;
+                    }
+                }
+                FolderChange::Removed(abs) => {
+                    let Some(segs) = extract_rel_segs(abs) else {
+                        return Ok(false);
+                    };
+                    if segs.is_empty() {
+                        return Ok(false);
+                    }
+                    if let Some(existing) = self.find_entry_by_rel_segs(&segs) {
+                        if self.hot[existing as usize].is_dir()
+                            && self.child_counts[existing as usize] > 0
+                        {
+                            return Ok(false);
+                        }
+                        self.mark_entry_deleted(existing);
+                        modified_any = true;
+                    }
+                }
+                FolderChange::Renamed { old, new } => {
+                    let (Some(old_segs), Some(new_segs)) =
+                        (extract_rel_segs(old), extract_rel_segs(new))
+                    else {
+                        return Ok(false);
+                    };
+                    if old_segs.is_empty() || new_segs.is_empty() {
+                        return Ok(false);
+                    }
+                    let Some(existing) = self.find_entry_by_rel_segs(&old_segs) else {
+                        // Renamed in from outside or missed old name: fall back to rescan if directory.
+                        if new.is_dir() {
+                            return Ok(false);
+                        }
+                        if let Ok(meta) = std::fs::symlink_metadata(new) {
+                            let is_dir = meta.is_dir();
+                            let is_symlink = meta.file_type().is_symlink();
+                            let sz = if is_dir { 0 } else { meta.len() };
+                            let mt = meta.modified().map(system_time_to_filetime).unwrap_or(0);
+                            let ct = meta.created().map(system_time_to_filetime).unwrap_or(mt);
+                            let attrs = folder_meta_attrs(&meta, is_dir, is_symlink);
+                            let parent_id = self.ensure_folder_ancestors(
+                                &new_segs[..new_segs.len() - 1],
+                                &mut next_synthetic_frn,
+                            )?;
+                            let frn = FileRef::new(next_synthetic_frn, 1);
+                            next_synthetic_frn += 1;
+                            self.append_entry(
+                                frn,
+                                parent_id,
+                                &new_segs[new_segs.len() - 1],
+                                is_dir,
+                                attrs,
+                                sz,
+                                mt,
+                                ct,
+                            )?;
+                            modified_any = true;
+                        }
+                        continue;
+                    };
+                    let idx = existing as usize;
+                    let is_dir = self.hot[idx].is_dir();
+                    let new_parent_id = self.ensure_folder_ancestors(
+                        &new_segs[..new_segs.len() - 1],
+                        &mut next_synthetic_frn,
+                    )?;
+                    let new_name = &new_segs[new_segs.len() - 1];
+                    let prev_parent = self.parents[idx];
+                    let item_size = self.sizes[idx];
+                    let old_len = self.hot[idx].name_len();
+                    let (new_loc, new_len) = self.arena.push(new_name)?;
+                    self.arena.mark_dead(old_len);
+                    let attrs = self.file_attrs[idx];
+                    self.hot[idx] = HotEntry::new(
+                        new_loc,
+                        new_len,
+                        new_name,
+                        is_dir,
+                        attrs,
+                        self.volume_id,
+                    );
+                    self.pinyin_masks.set(existing, compute_pinyin_mask(new_name));
+                    self.exclusion_cache.clear();
+                    if prev_parent != new_parent_id {
+                        if prev_parent != NO_PARENT
+                            && (prev_parent as usize) < self.child_counts.len()
+                            && !self.hot[prev_parent as usize].is_deleted()
+                        {
+                            self.child_counts[prev_parent as usize] =
+                                self.child_counts[prev_parent as usize].saturating_sub(1);
+                            if item_size > 0 {
+                                self.propagate_size_sub(prev_parent, item_size, Some(existing));
+                            }
+                        }
+                        self.parents[idx] = new_parent_id;
+                        if new_parent_id != NO_PARENT
+                            && (new_parent_id as usize) < self.child_counts.len()
+                            && !self.hot[new_parent_id as usize].is_deleted()
+                        {
+                            self.child_counts[new_parent_id as usize] =
+                                self.child_counts[new_parent_id as usize].saturating_add(1);
+                            if item_size > 0 {
+                                self.propagate_size_add(new_parent_id, item_size, Some(existing));
+                            }
+                            self.depths[idx] =
+                                self.depths[new_parent_id as usize].saturating_add(1);
+                        }
+                        if is_dir && self.child_counts[idx] > 0 {
+                            need_depths = true;
+                        }
+                    }
+                    if idx < self.sorted_prefix_len {
+                        self.dirty_sorted_ids.insert(existing);
+                    }
+                    if let Ok(meta) = std::fs::symlink_metadata(new) {
+                        self.mtimes[idx] =
+                            meta.modified().map(system_time_to_filetime).unwrap_or(self.mtimes[idx]);
+                    }
+                    modified_any = true;
+                }
+            }
+        }
+
+        if modified_any {
+            let tail_len = self.hot.len().saturating_sub(self.sorted_prefix_len);
+            let dirty_total = tail_len + self.dirty_sorted_ids.len();
+            let delete_threshold = (self.hot.len() / 16).max(4096);
+            if dirty_total > 4096 || self.deleted_count > delete_threshold {
+                self.compact_and_resort()?;
+            } else if need_depths {
+                self.recompute_depths();
+            }
+        }
+        Ok(true)
+    }
+
+    fn find_entry_by_rel_segs(&self, segs: &[String]) -> Option<u32> {
+        if segs.is_empty() {
+            return (self.root_entry_id != NO_PARENT).then_some(self.root_entry_id);
+        }
+        let target_leaf = segs.last()?;
+        let target_cu = has_cased_unicode(target_leaf);
+        for id in 0..self.hot.len() as u32 {
+            let idx = id as usize;
+            if self.hot[idx].is_deleted() || id == self.root_entry_id {
+                continue;
+            }
+            if self.depths[idx] as usize != segs.len() {
+                continue;
+            }
+            if !self.name_eq_ci(id, target_leaf, target_cu) {
+                continue;
+            }
+            let mut cur = self.parents[idx];
+            let mut matched = true;
+            for seg in segs[..segs.len() - 1].iter().rev() {
+                if cur == NO_PARENT || cur == self.root_entry_id || self.hot[cur as usize].is_deleted()
+                {
+                    matched = false;
+                    break;
+                }
+                if !self.name_eq_ci(cur, seg, has_cased_unicode(seg)) {
+                    matched = false;
+                    break;
+                }
+                cur = self.parents[cur as usize];
+            }
+            if matched && cur == self.root_entry_id {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn ensure_folder_ancestors(
+        &mut self,
+        segs: &[String],
+        next_frn: &mut u64,
+    ) -> Result<u32> {
+        let mut parent_id = self.root_entry_id;
+        for depth_idx in 0..segs.len() {
+            let prefix = &segs[..=depth_idx];
+            if let Some(found) = self.find_entry_by_rel_segs(prefix)
+                && self.hot[found as usize].is_dir()
+            {
+                parent_id = found;
+                continue;
+            }
+            let frn = FileRef::new(*next_frn, 1);
+            *next_frn += 1;
+            parent_id = self.append_entry(
+                frn,
+                parent_id,
+                &segs[depth_idx],
+                true,
+                FILE_ATTR_DIRECTORY,
+                0,
+                0,
+                0,
+            )?;
+        }
+        Ok(parent_id)
+    }
+
     pub fn memory_stats(&self) -> IndexMemoryStats {
         let hot_bytes = self.hot.capacity() * size_of::<HotEntry>();
         let cold_bytes = self.parents.capacity() * size_of::<u32>()
@@ -1702,7 +2248,7 @@ impl VolumeIndex {
             + self.file_attrs.capacity() * size_of::<u32>()
             + self.child_counts.capacity() * size_of::<u32>()
             + self.depths.capacity() * size_of::<u16>()
-            + self.pinyin_masks.capacity() * size_of::<u64>();
+            + self.pinyin_masks.heap_bytes();
         IndexMemoryStats {
             live_entries: self.live_len(),
             total_slots: self.hot.len(),
@@ -1714,6 +2260,32 @@ impl VolumeIndex {
             frn_lookup_bytes: self.frn_lookup.memory_bytes(),
         }
     }
+}
+
+#[cfg(windows)]
+fn folder_meta_attrs(meta: &std::fs::Metadata, is_dir: bool, is_symlink: bool) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    let mut attrs = meta.file_attributes();
+    if is_dir {
+        attrs |= FILE_ATTR_DIRECTORY;
+    }
+    if is_symlink {
+        attrs |= FILE_ATTR_REPARSE_POINT;
+    }
+    attrs
+}
+
+#[cfg(not(windows))]
+fn folder_meta_attrs(_meta: &std::fs::Metadata, is_dir: bool, is_symlink: bool) -> u32 {
+    let mut attrs = if is_dir {
+        FILE_ATTR_DIRECTORY
+    } else {
+        FILE_ATTR_ARCHIVE
+    };
+    if is_symlink {
+        attrs |= FILE_ATTR_REPARSE_POINT;
+    }
+    attrs
 }
 
 #[cfg(test)]
@@ -1828,6 +2400,68 @@ mod tests {
             .unwrap();
         assert_eq!(index.size_of(sub_id), 512);
         assert_eq!(index.size_of(proj_id), 512);
+    }
+
+    #[test]
+    fn test_usn_create_size_lookup_and_incremental_folder_changes() {
+        let mut index = VolumeIndex::from_mft_entries(
+            test_identity(),
+            None,
+            vec![
+                make_entry(5, 5, ".", true, 0, 100),
+                make_entry(10, 5, "Docs", true, 0, 100),
+            ],
+            0,
+        )
+        .unwrap();
+
+        let (stats, _) = index
+            .apply_usn_changes_with_size_lookup(
+                &[UsnChange::Create {
+                    file_ref: FileRef::new(50, 1),
+                    parent_ref: FileRef::new(10, 1),
+                    name: "fresh.bin".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    timestamp: 200,
+                }],
+                Some(10),
+                |_fr, path| path.ends_with("fresh.bin").then_some(4096),
+            )
+            .unwrap();
+        assert_eq!(stats.created, 1);
+        let docs_id = (0..index.len_slots() as u32)
+            .find(|&i| index.name_of(i) == "Docs")
+            .unwrap();
+        assert_eq!(index.size_of(docs_id), 4096);
+
+        // Incremental folder change lifecycle on a real temp directory.
+        let dir = std::env::temp_dir().join(format!("re-inc-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fidx = crate::folder_watch::scan_directory_tree(&dir, 1, None).unwrap();
+        let f1 = dir.join("note.txt");
+        std::fs::write(&f1, vec![b'a'; 128]).unwrap();
+        assert!(fidx.apply_folder_changes(&dir, &[FolderChange::Added(f1.clone())]).unwrap());
+        assert_eq!(fidx.size_of(fidx.root_entry_id()), 128);
+
+        let f2 = dir.join("renamed.txt");
+        std::fs::rename(&f1, &f2).unwrap();
+        assert!(
+            fidx.apply_folder_changes(&dir, &[FolderChange::Renamed { old: f1, new: f2.clone() }])
+                .unwrap()
+        );
+        assert_eq!(fidx.size_of(fidx.root_entry_id()), 128);
+        assert!(
+            (0..fidx.len_slots() as u32)
+                .any(|i| !fidx.hot_entry(i).is_deleted() && fidx.name_of(i) == "renamed.txt")
+        );
+
+        std::fs::remove_file(&f2).unwrap();
+        assert!(fidx.apply_folder_changes(&dir, &[FolderChange::Removed(f2)]).unwrap());
+        assert_eq!(fidx.size_of(fidx.root_entry_id()), 0);
+        assert!(!fidx.apply_folder_changes(&dir, &[FolderChange::Overflow]).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -9,6 +9,10 @@ const TAG_REQ_ADD_FOLDER: u8 = 5;
 const TAG_REQ_GET_VERSION: u8 = 6;
 const TAG_REQ_SET_EXCLUSIONS: u8 = 7;
 const TAG_REQ_LOAD_EFU: u8 = 8;
+const TAG_REQ_SEARCH_V2: u8 = 9;
+const TAG_REQ_GET_SOURCES: u8 = 10;
+const TAG_REQ_REMOVE_FOLDER: u8 = 11;
+const TAG_REQ_UNLOAD_EFU: u8 = 12;
 
 const TAG_RESP_PONG: u8 = 101;
 const TAG_RESP_STATS: u8 = 102;
@@ -16,7 +20,14 @@ const TAG_RESP_SEARCH: u8 = 103;
 const TAG_RESP_ACK: u8 = 104;
 const TAG_RESP_VERSION: u8 = 105;
 const TAG_RESP_SEARCH_V2: u8 = 106;
+const TAG_RESP_SOURCES: u8 = 107;
 const TAG_RESP_ERROR: u8 = 255;
+
+/// Bitflags for `IpcRequest::Search::match_flags`.
+pub const IPC_MATCH_CASE: u8 = 0x01;
+pub const IPC_MATCH_WHOLE_WORD: u8 = 0x02;
+pub const IPC_MATCH_PATH: u8 = 0x04;
+pub const IPC_MATCH_REGEX: u8 = 0x08;
 
 const ROW_FLAG_IS_DIR: u8 = 0x01;
 const ROW_FLAG_EXPLICIT_FULL_PATH: u8 = 0x02;
@@ -40,9 +51,15 @@ pub enum IpcRequest {
         offset: u32,
         limit: u32,
         pinyin_enabled: bool,
+        filter_id: u8,
+        dupe_mode: u8,
+        match_flags: u8,
     },
     RescanAll,
     AddFolder {
+        path: String,
+    },
+    RemoveFolder {
         path: String,
     },
     GetIndexVersion,
@@ -52,6 +69,10 @@ pub enum IpcRequest {
     LoadEfu {
         path: String,
     },
+    UnloadEfu {
+        path: String,
+    },
+    GetSources,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +124,11 @@ pub enum IpcResponse {
         version: u64,
         total_entries: u64,
     },
+    Sources {
+        exclusions: Vec<String>,
+        folders: Vec<String>,
+        efu_files: Vec<String>,
+    },
     Error {
         message: String,
     },
@@ -134,18 +160,28 @@ fn encode_request_into(req: &IpcRequest, out: &mut Vec<u8>) {
             offset,
             limit,
             pinyin_enabled,
+            filter_id,
+            dupe_mode,
+            match_flags,
         } => {
-            out.push(TAG_REQ_SEARCH);
+            out.push(TAG_REQ_SEARCH_V2);
             put_str(out, query);
             out.push(*sort_col);
             out.push(u8::from(*sort_desc));
             out.extend_from_slice(&offset.to_le_bytes());
             out.extend_from_slice(&limit.to_le_bytes());
             out.push(u8::from(*pinyin_enabled));
+            out.push(*filter_id);
+            out.push(*dupe_mode);
+            out.push(*match_flags);
         }
         IpcRequest::RescanAll => out.push(TAG_REQ_RESCAN),
         IpcRequest::AddFolder { path } => {
             out.push(TAG_REQ_ADD_FOLDER);
+            put_str(out, path);
+        }
+        IpcRequest::RemoveFolder { path } => {
+            out.push(TAG_REQ_REMOVE_FOLDER);
             put_str(out, path);
         }
         IpcRequest::GetIndexVersion => out.push(TAG_REQ_GET_VERSION),
@@ -160,6 +196,11 @@ fn encode_request_into(req: &IpcRequest, out: &mut Vec<u8>) {
             out.push(TAG_REQ_LOAD_EFU);
             put_str(out, path);
         }
+        IpcRequest::UnloadEfu { path } => {
+            out.push(TAG_REQ_UNLOAD_EFU);
+            put_str(out, path);
+        }
+        IpcRequest::GetSources => out.push(TAG_REQ_GET_SOURCES),
     }
 }
 
@@ -175,9 +216,24 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest> {
             offset: r.u32()?,
             limit: r.u32()?,
             pinyin_enabled: r.u8()? != 0,
+            filter_id: 0,
+            dupe_mode: 0,
+            match_flags: 0,
+        }),
+        TAG_REQ_SEARCH_V2 => Ok(IpcRequest::Search {
+            query: r.str()?,
+            sort_col: r.u8()?,
+            sort_desc: r.u8()? != 0,
+            offset: r.u32()?,
+            limit: r.u32()?,
+            pinyin_enabled: r.u8()? != 0,
+            filter_id: r.u8()?,
+            dupe_mode: r.u8()?,
+            match_flags: r.u8()?,
         }),
         TAG_REQ_RESCAN => Ok(IpcRequest::RescanAll),
         TAG_REQ_ADD_FOLDER => Ok(IpcRequest::AddFolder { path: r.str()? }),
+        TAG_REQ_REMOVE_FOLDER => Ok(IpcRequest::RemoveFolder { path: r.str()? }),
         TAG_REQ_GET_VERSION => Ok(IpcRequest::GetIndexVersion),
         TAG_REQ_SET_EXCLUSIONS => {
             let count = r.u32()? as usize;
@@ -193,6 +249,8 @@ pub fn decode_request(buf: &[u8]) -> Result<IpcRequest> {
             Ok(IpcRequest::SetExclusions { fragments })
         }
         TAG_REQ_LOAD_EFU => Ok(IpcRequest::LoadEfu { path: r.str()? }),
+        TAG_REQ_UNLOAD_EFU => Ok(IpcRequest::UnloadEfu { path: r.str()? }),
+        TAG_REQ_GET_SOURCES => Ok(IpcRequest::GetSources),
         _ => Err(IpcError::Protocol("unknown IPC request tag")),
     }
 }
@@ -352,11 +410,82 @@ fn encode_response_into(resp: &IpcResponse, out: &mut Vec<u8>) {
             out.extend_from_slice(&version.to_le_bytes());
             out.extend_from_slice(&total_entries.to_le_bytes());
         }
+        IpcResponse::Sources {
+            exclusions,
+            folders,
+            efu_files,
+        } => {
+            out.push(TAG_RESP_SOURCES);
+            out.extend_from_slice(&(exclusions.len() as u32).to_le_bytes());
+            for s in exclusions {
+                put_str(out, s);
+            }
+            out.extend_from_slice(&(folders.len() as u32).to_le_bytes());
+            for s in folders {
+                put_str(out, s);
+            }
+            out.extend_from_slice(&(efu_files.len() as u32).to_le_bytes());
+            for s in efu_files {
+                put_str(out, s);
+            }
+        }
         IpcResponse::Error { message } => {
             out.push(TAG_RESP_ERROR);
             put_str(out, message);
         }
     }
+}
+
+/// Encodes a length-prefixed `TAG_RESP_SEARCH_V2` frame directly from borrowed row tuples
+/// `(name, parent_path, size, mtime, ctime, file_attributes, is_dir)` without allocating `Vec<IpcRow>`.
+pub fn encode_search_v2_framed_from_views(
+    total_matches: u64,
+    elapsed_us: u64,
+    index_version: u64,
+    rows: &[(&str, &str, u64, i64, i64, u32, bool)],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(52 + rows.len().saturating_mul(48));
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.push(TAG_RESP_SEARCH_V2);
+    out.extend_from_slice(&total_matches.to_le_bytes());
+    out.extend_from_slice(&elapsed_us.to_le_bytes());
+    out.extend_from_slice(&index_version.to_le_bytes());
+
+    let mut parent_map: HashMap<&str, u32> = HashMap::new();
+    let mut parents: Vec<&str> = Vec::new();
+    let mut row_parent_ids: Vec<u32> = Vec::with_capacity(rows.len());
+    for &(_, p, _, _, _, _, _) in rows {
+        let pid = if let Some(&id) = parent_map.get(p) {
+            id
+        } else {
+            let id = parents.len() as u32;
+            parents.push(p);
+            parent_map.insert(p, id);
+            id
+        };
+        row_parent_ids.push(pid);
+    }
+
+    out.extend_from_slice(&(parents.len() as u32).to_le_bytes());
+    for p in &parents {
+        put_str(&mut out, p);
+    }
+    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for (&(name, _, size, mtime, ctime, file_attributes, is_dir), pid) in
+        rows.iter().zip(row_parent_ids.iter().copied())
+    {
+        let flags = if is_dir { ROW_FLAG_IS_DIR } else { 0 };
+        out.extend_from_slice(&pid.to_le_bytes());
+        put_str(&mut out, name);
+        out.push(flags);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&mtime.to_le_bytes());
+        out.extend_from_slice(&ctime.to_le_bytes());
+        out.extend_from_slice(&file_attributes.to_le_bytes());
+    }
+    let len = (out.len() - 4) as u32;
+    out[0..4].copy_from_slice(&len.to_le_bytes());
+    out
 }
 
 pub fn decode_response(buf: &[u8]) -> Result<IpcResponse> {
@@ -480,6 +609,37 @@ pub fn decode_response(buf: &[u8]) -> Result<IpcResponse> {
             version: r.u64()?,
             total_entries: r.u64()?,
         }),
+        TAG_RESP_SOURCES => {
+            let ex_count = r.u32()? as usize;
+            if ex_count > MAX_EXCLUSION_RULES {
+                return Err(IpcError::Protocol("Sources exclusions count too large"));
+            }
+            let mut exclusions = Vec::with_capacity(ex_count.min(256));
+            for _ in 0..ex_count {
+                exclusions.push(r.str()?);
+            }
+            let fd_count = r.u32()? as usize;
+            if fd_count > MAX_EXCLUSION_RULES {
+                return Err(IpcError::Protocol("Sources folders count too large"));
+            }
+            let mut folders = Vec::with_capacity(fd_count.min(256));
+            for _ in 0..fd_count {
+                folders.push(r.str()?);
+            }
+            let efu_count = r.u32()? as usize;
+            if efu_count > MAX_EXCLUSION_RULES {
+                return Err(IpcError::Protocol("Sources efu_files count too large"));
+            }
+            let mut efu_files = Vec::with_capacity(efu_count.min(256));
+            for _ in 0..efu_count {
+                efu_files.push(r.str()?);
+            }
+            Ok(IpcResponse::Sources {
+                exclusions,
+                folders,
+                efu_files,
+            })
+        }
         TAG_RESP_ERROR => Ok(IpcResponse::Error { message: r.str()? }),
         _ => Err(IpcError::Protocol("unknown IPC response tag")),
     }
@@ -552,8 +712,93 @@ mod tests {
             offset: 50,
             limit: 100,
             pinyin_enabled: true,
+            filter_id: 3,
+            dupe_mode: 1,
+            match_flags: IPC_MATCH_CASE | IPC_MATCH_PATH,
         };
-        assert_eq!(decode_request(&encode_request(&req)).unwrap(), req);
+        let encoded_v2 = encode_request(&req);
+        assert_eq!(encoded_v2[0], TAG_REQ_SEARCH_V2);
+        assert_eq!(decode_request(&encoded_v2).unwrap(), req);
+
+        // Verify legacy TAG_REQ_SEARCH decodes cleanly with zeroed extended fields.
+        let mut legacy = Vec::new();
+        legacy.push(TAG_REQ_SEARCH);
+        put_str(&mut legacy, "foo");
+        legacy.push(1);
+        legacy.push(0);
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        legacy.extend_from_slice(&50u32.to_le_bytes());
+        legacy.push(1);
+        assert_eq!(
+            decode_request(&legacy).unwrap(),
+            IpcRequest::Search {
+                query: "foo".into(),
+                sort_col: 1,
+                sort_desc: false,
+                offset: 0,
+                limit: 50,
+                pinyin_enabled: true,
+                filter_id: 0,
+                dupe_mode: 0,
+                match_flags: 0,
+            }
+        );
+
+        let rm_req = IpcRequest::RemoveFolder {
+            path: r"D:\proj".into(),
+        };
+        assert_eq!(decode_request(&encode_request(&rm_req)).unwrap(), rm_req);
+        let ue_req = IpcRequest::UnloadEfu {
+            path: r"D:\old.efu".into(),
+        };
+        assert_eq!(decode_request(&encode_request(&ue_req)).unwrap(), ue_req);
+        assert_eq!(
+            decode_request(&encode_request(&IpcRequest::GetSources)).unwrap(),
+            IpcRequest::GetSources
+        );
+        let src_resp = IpcResponse::Sources {
+            exclusions: vec![r"\target\".into()],
+            folders: vec![r"D:\work".into()],
+            efu_files: vec![r"E:\list.efu".into()],
+        };
+        assert_eq!(decode_response(&encode_response(&src_resp)).unwrap(), src_resp);
+
+        // Zero-copy view framing matches encode_response_framed byte-for-byte.
+        let views = [
+            ("main.rs", r"C:\proj\src", 4096u64, 100i64, 90i64, 0x20u32, false),
+            ("src", r"C:\proj", 0u64, 100i64, 90i64, 0x10u32, true),
+        ];
+        let zero_copy_framed = encode_search_v2_framed_from_views(2, 55, 7, &views);
+        let typed_resp = IpcResponse::SearchResult {
+            total_matches: 2,
+            elapsed_us: 55,
+            index_version: 7,
+            rows: vec![
+                IpcRow {
+                    name: "main.rs".into(),
+                    parent_path: r"C:\proj\src".into(),
+                    full_path: r"C:\proj\src\main.rs".into(),
+                    extension: "rs".into(),
+                    size: 4096,
+                    mtime: 100,
+                    ctime: 90,
+                    is_dir: false,
+                    file_attributes: 0x20,
+                },
+                IpcRow {
+                    name: "src".into(),
+                    parent_path: r"C:\proj".into(),
+                    full_path: r"C:\proj\src".into(),
+                    extension: String::new(),
+                    size: 0,
+                    mtime: 100,
+                    ctime: 90,
+                    is_dir: true,
+                    file_attributes: 0x10,
+                },
+            ],
+        };
+        assert_eq!(zero_copy_framed, encode_response_framed(&typed_resp));
 
         let ex_req = IpcRequest::SetExclusions {
             fragments: vec![r"\node_modules\".into(), r"\.git\".into()],

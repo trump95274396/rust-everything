@@ -1,17 +1,19 @@
 use crate::error::Result;
 use crate::query::{
-    CompiledQuery, DupeMode, QueryCancelToken, QueryCoordinator, SearchOptions, SearchResult,
-    SortColumn, SortOrder, lowercase_key_cow, search_volume,
+    CompiledQuery, DupeMode, QueryCancelToken, QueryCoordinator, QuerySpec, SearchOptions,
+    SearchResult, SortColumn, SortOrder, lowercase_key_cow, search_volume,
     search_volume_with_options_and_exclusions,
 };
+use crate::snapshot::{PreparedSnapshot, prepare_snapshot_clean};
 use crate::store::{
     ApplyUsnStats, ExclusionBitmap, NO_PARENT, VolumeIndex, cmp_name_ci, has_cased_unicode,
 };
 use ntfs_core::{FileRef, MftEntry, UsnChange};
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -611,8 +613,65 @@ impl MultiVolumeEngine {
 
     pub fn volume_epochs(&self) -> Arc<[u64]> {
         let guard = self.volumes.read();
-        let epochs: Vec<u64> = guard.iter().map(|v| v.read().compaction_epoch()).collect();
+        let epochs: Vec<u64> = guard
+            .iter()
+            .map(|v| {
+                let g = v.read();
+                ((g.volume_id() as u64) << 48) | (g.compaction_epoch() & 0x0000_FFFF_FFFF_FFFF)
+            })
+            .collect();
         Arc::from(epochs.into_boxed_slice())
+    }
+
+    /// Removes the volume whose `volume_guid` matches `volume_guid`, bumping `index_version`.
+    pub fn remove_volume_by_guid(&self, volume_guid: &str) -> bool {
+        let mut guard = self.volumes.write();
+        let Some(pos) = guard
+            .iter()
+            .position(|v| v.read().identity().volume_guid == volume_guid)
+        else {
+            return false;
+        };
+        guard.remove(pos);
+        drop(guard);
+        *self.live_roots_cache.write() = None;
+        self.bump_version();
+        true
+    }
+
+    /// Prepares a snapshot for `volume_guid` while minimizing write-lock duration:
+    /// compacts under write lock only if needed, then immediately downgrades to a shared read lock
+    /// for payload serialization.
+    pub fn prepare_volume_snapshot_by_guid(
+        &self,
+        volume_guid: &str,
+    ) -> Result<Option<(String, PreparedSnapshot)>> {
+        let target = {
+            let guard = self.volumes.read();
+            guard
+                .iter()
+                .find(|v_arc| v_arc.read().identity().volume_guid == volume_guid)
+                .cloned()
+        };
+        let Some(v_arc) = target else {
+            return Ok(None);
+        };
+        let read_guard = {
+            let rg = v_arc.read();
+            if !rg.needs_compaction() {
+                rg
+            } else {
+                drop(rg);
+                let mut wg = v_arc.write();
+                if wg.needs_compaction() {
+                    wg.compact_and_resort()?;
+                }
+                RwLockWriteGuard::downgrade(wg)
+            }
+        };
+        let mount = read_guard.identity().mount_point.clone();
+        let snap = prepare_snapshot_clean(&read_guard)?;
+        Ok(Some((mount, snap)))
     }
 
     pub fn upsert_volume(&self, mut index: VolumeIndex) -> usize {
@@ -824,28 +883,48 @@ impl MultiVolumeEngine {
         options: SearchOptions,
         cancel: &QueryCancelToken,
     ) -> MultiSearchIds {
+        self.search_ids_spec(&QuerySpec::from_raw(raw_query), options, cancel)
+    }
+
+    pub fn search_ids_spec(
+        &self,
+        spec: &QuerySpec,
+        options: SearchOptions,
+        cancel: &QueryCancelToken,
+    ) -> MultiSearchIds {
+        let compiled = CompiledQuery::compile(spec);
+        self.search_ids_compiled(compiled, options, cancel)
+    }
+
+    pub fn search_ids_compiled(
+        &self,
+        compiled: CompiledQuery,
+        options: SearchOptions,
+        cancel: &QueryCancelToken,
+    ) -> MultiSearchIds {
         let outer = self.volumes.read();
         let guards: Vec<RwLockReadGuard<'_, VolumeIndex>> =
             outer.iter().map(|v| v.read()).collect();
         let excl = self.exclusions.read();
         let ver = self.index_version();
-        Self::search_ids_locked(&guards, &excl, ver, raw_query, options, cancel)
+        Self::search_ids_locked(&guards, &excl, ver, compiled, options, cancel)
     }
 
     fn search_ids_locked(
         guards: &[RwLockReadGuard<'_, VolumeIndex>],
         excl: &ExclusionState,
         ver: u64,
-        raw_query: &str,
+        compiled: CompiledQuery,
         options: SearchOptions,
         cancel: &QueryCancelToken,
     ) -> MultiSearchIds {
         let started = Instant::now();
-        let compiled = CompiledQuery::parse(raw_query);
         let volume_epochs: Arc<[u64]> = Arc::from(
             guards
                 .iter()
-                .map(|g| g.compaction_epoch())
+                .map(|g| {
+                    ((g.volume_id() as u64) << 48) | (g.compaction_epoch() & 0x0000_FFFF_FFFF_FFFF)
+                })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         );
@@ -911,6 +990,7 @@ impl MultiVolumeEngine {
                 sort_col: SortColumn::Name,
                 sort_order: SortOrder::Asc,
                 pinyin_enabled: options.pinyin_enabled,
+                content_io: options.content_io.clone(),
             };
 
             let results: Vec<SearchResult> = guards
@@ -920,7 +1000,7 @@ impl MultiVolumeEngine {
                     search_volume_with_options_and_exclusions(
                         vol,
                         &per_vol_query,
-                        per_vol_opts,
+                        per_vol_opts.clone(),
                         bm.as_deref(),
                         cancel,
                     )
@@ -960,52 +1040,125 @@ impl MultiVolumeEngine {
 
             let target_take = need_end.unwrap_or(total_matches).min(total_matches);
             let out_cap = options.limit.unwrap_or(total_matches).min(total_matches);
-            let mut cursors = vec![0usize; per_vol_hits.len()];
             let mut merged = Vec::with_capacity(out_cap);
 
-            for emitted in 0..target_take {
-                let mut best_v: Option<usize> = None;
-                for v in 0..per_vol_hits.len() {
-                    let c = cursors[v];
-                    if c >= per_vol_hits[v].len() {
-                        continue;
-                    }
-                    let cand_eid = per_vol_hits[v][c];
-                    best_v = match best_v {
-                        None => Some(v),
-                        Some(bv) => {
-                            let best_eid = per_vol_hits[bv][cursors[bv]];
-                            let va = &guards[v];
-                            let vb = &guards[bv];
-                            let ha = va.hot_entry(cand_eid);
-                            let hb = vb.hot_entry(best_eid);
-                            let ord = match hb.is_dir().cmp(&ha.is_dir()) {
-                                std::cmp::Ordering::Equal => cmp_name_ci(
-                                    va.name_of(cand_eid),
-                                    ha.has_cased_unicode(),
-                                    vb.name_of(best_eid),
-                                    hb.has_cased_unicode(),
-                                ),
-                                other => other,
-                            };
-                            if ord == std::cmp::Ordering::Less {
-                                Some(v)
-                            } else {
-                                Some(bv)
-                            }
-                        }
-                    };
+            if per_vol_hits.len() > 4 {
+                struct HeapItem<'a> {
+                    vol_idx: usize,
+                    cursor: usize,
+                    eid: u32,
+                    is_dir: bool,
+                    name: &'a str,
+                    cased_uni: bool,
                 }
-                let Some(bv) = best_v else {
-                    break;
-                };
-                let eid = per_vol_hits[bv][cursors[bv]];
-                cursors[bv] += 1;
-                if emitted >= options.offset {
-                    merged.push(GlobalEntryId {
-                        volume_idx: bv as u16,
-                        entry_id: eid,
-                    });
+                impl Eq for HeapItem<'_> {}
+                impl PartialEq for HeapItem<'_> {
+                    fn eq(&self, other: &Self) -> bool {
+                        self.cmp(other) == std::cmp::Ordering::Equal
+                    }
+                }
+                impl Ord for HeapItem<'_> {
+                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                        match other.is_dir.cmp(&self.is_dir) {
+                            std::cmp::Ordering::Equal => {
+                                cmp_name_ci(self.name, self.cased_uni, other.name, other.cased_uni)
+                                    .then_with(|| self.vol_idx.cmp(&other.vol_idx))
+                            }
+                            ord => ord,
+                        }
+                    }
+                }
+                impl PartialOrd for HeapItem<'_> {
+                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                        Some(self.cmp(other))
+                    }
+                }
+                let mut heap: BinaryHeap<Reverse<HeapItem<'_>>> =
+                    BinaryHeap::with_capacity(per_vol_hits.len());
+                for (v, hits) in per_vol_hits.iter().enumerate() {
+                    if let Some(&eid) = hits.first() {
+                        let g = &guards[v];
+                        let h = g.hot_entry(eid);
+                        heap.push(Reverse(HeapItem {
+                            vol_idx: v,
+                            cursor: 0,
+                            eid,
+                            is_dir: h.is_dir(),
+                            name: g.name_of(eid),
+                            cased_uni: h.has_cased_unicode(),
+                        }));
+                    }
+                }
+                for emitted in 0..target_take {
+                    let Some(Reverse(top)) = heap.pop() else {
+                        break;
+                    };
+                    if emitted >= options.offset {
+                        merged.push(GlobalEntryId {
+                            volume_idx: top.vol_idx as u16,
+                            entry_id: top.eid,
+                        });
+                    }
+                    let next_c = top.cursor + 1;
+                    if let Some(&next_eid) = per_vol_hits[top.vol_idx].get(next_c) {
+                        let g = &guards[top.vol_idx];
+                        let h = g.hot_entry(next_eid);
+                        heap.push(Reverse(HeapItem {
+                            vol_idx: top.vol_idx,
+                            cursor: next_c,
+                            eid: next_eid,
+                            is_dir: h.is_dir(),
+                            name: g.name_of(next_eid),
+                            cased_uni: h.has_cased_unicode(),
+                        }));
+                    }
+                }
+            } else {
+                let mut cursors = vec![0usize; per_vol_hits.len()];
+                for emitted in 0..target_take {
+                    let mut best_v: Option<usize> = None;
+                    for v in 0..per_vol_hits.len() {
+                        let c = cursors[v];
+                        if c >= per_vol_hits[v].len() {
+                            continue;
+                        }
+                        let cand_eid = per_vol_hits[v][c];
+                        best_v = match best_v {
+                            None => Some(v),
+                            Some(bv) => {
+                                let best_eid = per_vol_hits[bv][cursors[bv]];
+                                let va = &guards[v];
+                                let vb = &guards[bv];
+                                let ha = va.hot_entry(cand_eid);
+                                let hb = vb.hot_entry(best_eid);
+                                let ord = match hb.is_dir().cmp(&ha.is_dir()) {
+                                    std::cmp::Ordering::Equal => cmp_name_ci(
+                                        va.name_of(cand_eid),
+                                        ha.has_cased_unicode(),
+                                        vb.name_of(best_eid),
+                                        hb.has_cased_unicode(),
+                                    ),
+                                    other => other,
+                                };
+                                if ord == std::cmp::Ordering::Less {
+                                    Some(v)
+                                } else {
+                                    Some(bv)
+                                }
+                            }
+                        };
+                    }
+                    let Some(bv) = best_v else {
+                        break;
+                    };
+                    let eid = per_vol_hits[bv][cursors[bv]];
+                    cursors[bv] += 1;
+                    if emitted >= options.offset {
+                        merged.push(GlobalEntryId {
+                            volume_idx: bv as u16,
+                            entry_id: eid,
+                        });
+                    }
                 }
             }
 
@@ -1027,6 +1180,7 @@ impl MultiVolumeEngine {
             sort_col: SortColumn::Name,
             sort_order: SortOrder::Asc,
             pinyin_enabled: options.pinyin_enabled,
+            content_io: options.content_io,
         };
         let results: Vec<SearchResult> = guards
             .par_iter()
@@ -1035,7 +1189,7 @@ impl MultiVolumeEngine {
                 search_volume_with_options_and_exclusions(
                     vol,
                     &per_vol_query,
-                    per_vol_opts,
+                    per_vol_opts.clone(),
                     bm.as_deref(),
                     cancel,
                 )
@@ -1138,31 +1292,40 @@ impl MultiVolumeEngine {
 
         let desc = options.sort_order == SortOrder::Desc;
 
-        // Precompute cached parent paths once per unique `(volume_idx, parent_id)` when sorting by Path,
-        // avoiding O(N log N) path reconstructions and string allocations inside the comparator.
-        let path_cache: HashMap<(u16, u32), (String, bool)> =
-            if options.sort_col == SortColumn::Path {
-                let mut cache: HashMap<(u16, u32), (String, bool)> = HashMap::new();
-                for &gid in &all_hits {
-                    let vol = &guards[gid.volume_idx as usize];
-                    let pid = vol.parent_of(gid.entry_id);
-                    let key = if pid == NO_PARENT && gid.entry_id == vol.root_entry_id() {
-                        (gid.volume_idx, NO_PARENT)
-                    } else if pid == NO_PARENT {
-                        (gid.volume_idx, u32::MAX - 1)
-                    } else {
-                        (gid.volume_idx, pid)
-                    };
-                    cache.entry(key).or_insert_with(|| {
-                        let p = vol.parent_path(gid.entry_id);
-                        let cu = has_cased_unicode(&p);
-                        (p, cu)
-                    });
-                }
-                cache
-            } else {
-                HashMap::new()
-            };
+        // Precompute dense lexicographical `u32` ranks for unique `(volume_idx, parent_id)` keys in parallel
+        // so sorting `all_hits` by Path becomes a single integer comparison!
+        let path_ranks: HashMap<(u16, u32), u32> = if options.sort_col == SortColumn::Path {
+            let mut unique_keys: HashMap<(u16, u32), u32> = HashMap::new();
+            for &gid in &all_hits {
+                let vol = &guards[gid.volume_idx as usize];
+                let pid = vol.parent_of(gid.entry_id);
+                let key = if pid == NO_PARENT && gid.entry_id == vol.root_entry_id() {
+                    (gid.volume_idx, NO_PARENT)
+                } else if pid == NO_PARENT {
+                    (gid.volume_idx, u32::MAX - 1)
+                } else {
+                    (gid.volume_idx, pid)
+                };
+                unique_keys.entry(key).or_insert(gid.entry_id);
+            }
+            let mut entries: Vec<((u16, u32), String, bool)> = unique_keys
+                .into_par_iter()
+                .map(|(key, sample_eid)| {
+                    let vol = &guards[key.0 as usize];
+                    let p = vol.parent_path(sample_eid);
+                    let cu = has_cased_unicode(&p);
+                    (key, p, cu)
+                })
+                .collect();
+            entries.par_sort_unstable_by(|(_, pa, ca), (_, pb, cb)| cmp_name_ci(pa, *ca, pb, *cb));
+            let mut ranks = HashMap::with_capacity(entries.len());
+            for (rank, (key, _, _)) in entries.into_iter().enumerate() {
+                ranks.insert(key, rank as u32);
+            }
+            ranks
+        } else {
+            HashMap::new()
+        };
 
         let cmp = |a: &GlobalEntryId, b: &GlobalEntryId| {
             let va = &guards[a.volume_idx as usize];
@@ -1233,15 +1396,9 @@ impl MultiVolumeEngine {
                             (b.volume_idx, pid)
                         }
                     };
-                    let (pa, ca) = path_cache
-                        .get(&ka)
-                        .map(|(s, c)| (s.as_str(), *c))
-                        .unwrap_or(("", false));
-                    let (pb, cb) = path_cache
-                        .get(&kb)
-                        .map(|(s, c)| (s.as_str(), *c))
-                        .unwrap_or(("", false));
-                    let o = cmp_name_ci(pa, ca, pb, cb);
+                    let ra = path_ranks.get(&ka).copied().unwrap_or(0);
+                    let rb = path_ranks.get(&kb).copied().unwrap_or(0);
+                    let o = ra.cmp(&rb);
                     if desc { o.reverse() } else { o }
                 }
             };
@@ -1281,6 +1438,19 @@ impl MultiVolumeEngine {
     }
 
     pub fn search_rows(&self, raw_query: &str, options: SearchOptions) -> MultiSearchResult {
+        self.search_rows_spec(&QuerySpec::from_raw(raw_query), options)
+    }
+
+    pub fn search_rows_spec(&self, spec: &QuerySpec, options: SearchOptions) -> MultiSearchResult {
+        let compiled = CompiledQuery::compile(spec);
+        self.search_rows_compiled(compiled, options)
+    }
+
+    pub fn search_rows_compiled(
+        &self,
+        compiled: CompiledQuery,
+        options: SearchOptions,
+    ) -> MultiSearchResult {
         let token = QueryCancelToken::never();
         // Hold per-volume read guards across both ID search and row materialization so concurrent
         // `compact_and_resort()` or `upsert_volume()` cannot invalidate `GlobalEntryId` slots.
@@ -1289,7 +1459,7 @@ impl MultiVolumeEngine {
             outer.iter().map(|v| v.read()).collect();
         let excl = self.exclusions.read();
         let ver = self.index_version();
-        let ids = Self::search_ids_locked(&guards, &excl, ver, raw_query, options, &token);
+        let ids = Self::search_ids_locked(&guards, &excl, ver, compiled, options, &token);
         let mut scratch = String::new();
         let rows = ids
             .hits
@@ -1308,7 +1478,60 @@ impl MultiVolumeEngine {
             index_version: ids.index_version,
         }
     }
+
+    /// Runs a compiled query and invokes `on_views` with borrowed zero-allocation [`EntryRenderView`]
+    /// tuples while holding volume read locks (eliminating intermediate `SearchRow` / `IpcRow` cloning).
+    pub fn search_with_views<R>(
+        &self,
+        compiled: CompiledQuery,
+        options: SearchOptions,
+        cancel: &QueryCancelToken,
+        on_views: impl FnOnce(usize, u64, u64, &[EntryRenderViewTuple<'_>]) -> R,
+    ) -> R {
+        let outer = self.volumes.read();
+        let guards: Vec<RwLockReadGuard<'_, VolumeIndex>> =
+            outer.iter().map(|v| v.read()).collect();
+        let excl = self.exclusions.read();
+        let ver = self.index_version();
+        let ids = Self::search_ids_locked(&guards, &excl, ver, compiled, options, cancel);
+        let mut parents_buf = Vec::with_capacity(ids.hits.len());
+        let mut metas = Vec::with_capacity(ids.hits.len());
+        for gid in ids.hits {
+            let Some(vol) = guards.get(gid.volume_idx as usize) else {
+                continue;
+            };
+            if (gid.entry_id as usize) >= vol.len_slots() {
+                continue;
+            }
+            let h = vol.hot_entry(gid.entry_id);
+            if h.is_deleted() {
+                continue;
+            }
+            parents_buf.push(vol.parent_path(gid.entry_id));
+            metas.push((gid.volume_idx as usize, gid.entry_id, h.is_dir()));
+        }
+        let views: Vec<EntryRenderViewTuple<'_>> = metas
+            .iter()
+            .zip(parents_buf.iter())
+            .map(|(&(vi, eid, is_dir), parent_path)| {
+                let vol = &guards[vi];
+                (
+                    vol.name_of(eid),
+                    parent_path.as_str(),
+                    vol.size_of(eid),
+                    vol.mtime_of(eid),
+                    vol.ctime_of(eid),
+                    vol.file_attrs_of(eid),
+                    is_dir,
+                )
+            })
+            .collect();
+        on_views(ids.total_matches, ids.elapsed_us, ids.index_version, &views)
+    }
 }
+
+/// Borrowed IPC-friendly row tuple `(name, parent_path, size, mtime, ctime, file_attrs, is_dir)`.
+pub type EntryRenderViewTuple<'a> = (&'a str, &'a str, u64, i64, i64, u32, bool);
 
 #[cfg(test)]
 mod tests {
@@ -1351,6 +1574,77 @@ mod tests {
             0,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_remove_volume_epoch_invalidation_and_heap_kway_merge() {
+        let engine = MultiVolumeEngine::new();
+        for i in 0..6u8 {
+            let letter = (b'C' + i) as char;
+            let mount = format!("{letter}:");
+            let guid = format!("vol-guid-{i}");
+            let mut v = mk_test_vol(&mount, &guid, &[&format!("item_{i}.txt"), "shared.log"]);
+            v.set_volume_id(i);
+            engine.upsert_volume(v);
+        }
+        let epochs_before = engine.volume_epochs();
+        assert_eq!(epochs_before.len(), 6);
+
+        // > 4 volumes triggers BinaryHeap K-way merge!
+        let res = engine.search_rows(
+            "item_",
+            SearchOptions {
+                limit: Some(10),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.total_matches, 6);
+        let names: Vec<&str> = res.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "item_0.txt",
+                "item_1.txt",
+                "item_2.txt",
+                "item_3.txt",
+                "item_4.txt",
+                "item_5.txt"
+            ]
+        );
+
+        // Remove 1 volume and add 1 new volume (same length=6): mixed volume_id MUST differ in epoch!
+        assert!(engine.remove_volume_by_guid("vol-guid-1"));
+        assert!(!engine.remove_volume_by_guid("nonexistent"));
+        let mut replacement = mk_test_vol("Z:", "vol-guid-z", &["z.txt"]);
+        replacement.set_volume_id(9);
+        engine.upsert_volume(replacement);
+        let epochs_after = engine.volume_epochs();
+        assert_eq!(epochs_after.len(), 6);
+        assert_ne!(epochs_before.as_ref(), epochs_after.as_ref());
+
+        // Snapshot downgrade path works on clean and dirty volumes.
+        engine.with_volume_by_guid_mut("vol-guid-z", |v| {
+            v.apply_usn_changes(
+                &[UsnChange::Create {
+                    file_ref: FileRef::new(900, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "dirty.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    timestamp: 123,
+                }],
+                Some(10),
+            )
+            .unwrap();
+        });
+        let (mount, snap) = engine
+            .prepare_volume_snapshot_by_guid("vol-guid-z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(mount, "Z:");
+        let tmp = std::env::temp_dir().join(format!("re-snap-dg-{}.db", std::process::id()));
+        crate::snapshot::write_prepared_snapshot(snap, &tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

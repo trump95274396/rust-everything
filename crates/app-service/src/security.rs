@@ -168,25 +168,37 @@ impl WorkerPool {
         if st.closed || st.active + st.queue.len() >= self.max_workers {
             return Err(arg);
         }
-        st.queue.push_back(Box::new(move || job(arg)));
         let should_spawn =
-            st.spawned < self.max_workers && (st.active + st.queue.len() > st.spawned);
+            st.spawned < self.max_workers && (st.active + st.queue.len() + 1 > st.spawned);
         if should_spawn {
             st.spawned += 1;
         }
+        let arg_slot = Arc::new(Mutex::new(Some(arg)));
+        let arg_for_job = Arc::clone(&arg_slot);
+        st.queue.push_back(Box::new(move || {
+            if let Some(val) = arg_for_job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                job(val);
+            }
+        }));
         drop(st);
 
         if should_spawn {
             let shared = Arc::clone(&self.inner);
             let name = self.name_prefix;
-            if std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || worker_loop(shared))
-                .is_err()
             {
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.spawned = st.spawned.saturating_sub(1);
-                tracing::warn!(pool = name, "failed to spawn reusable worker thread");
+                tracing::warn!(pool = name, error = %err, "failed to spawn reusable worker thread");
+                if st.spawned == 0
+                    && st.active == 0
+                    && let Some(recovered) = arg_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    st.queue.clear();
+                    return Err(recovered);
+                }
             }
         }
         cv.notify_one();
@@ -656,67 +668,6 @@ fn percent_encode_rfc5987(s: &str) -> String {
         }
     }
     out
-}
-
-/// Atomically writes `content` to `path` using a unique sibling temporary file and atomic replace.
-pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "state".into());
-    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let write_res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(content)?;
-        f.flush()?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = atomic_replace(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn atomic_replace(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    use windows::core::PCWSTR;
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: Atomically replaces `dst` with fully flushed `src` on the same volume.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src_w.as_ptr()),
-            PCWSTR(dst_w.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(|e| io::Error::other(e.to_string()))
-}
-
-#[cfg(not(windows))]
-fn atomic_replace(src: &Path, dst: &Path) -> io::Result<()> {
-    std::fs::rename(src, dst)
 }
 
 /// Atomically writes `content` to `path` with a protected LocalSystem/Administrators-only DACL

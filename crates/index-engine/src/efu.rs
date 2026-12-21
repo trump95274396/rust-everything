@@ -1,3 +1,4 @@
+use crate::engine::SearchRow;
 use crate::error::Result;
 use crate::store::VolumeIndex;
 use crate::time_util::{format_filetime, local_utc_offset_secs};
@@ -6,8 +7,11 @@ use ntfs_core::{
 };
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+
+/// Maximum `.efu` file size accepted by [`import_efu`] (512 MiB).
+const MAX_EFU_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Row data used when exporting search results to `.efu`, `.csv`, or `.txt`.
 #[derive(Debug, Clone)]
@@ -18,6 +22,19 @@ pub struct ExportRow {
     pub ctime: i64,
     pub file_attributes: u32,
     pub is_dir: bool,
+}
+
+impl From<&SearchRow> for ExportRow {
+    fn from(r: &SearchRow) -> Self {
+        Self {
+            full_path: r.full_path.clone(),
+            size: r.size,
+            mtime: r.mtime,
+            ctime: r.ctime,
+            file_attributes: r.file_attributes,
+            is_dir: r.is_dir,
+        }
+    }
 }
 
 /// Supported streaming export file formats.
@@ -202,16 +219,6 @@ pub fn export_txt(rows: &[ExportRow], path: &Path) -> Result<usize> {
     exp.finish()
 }
 
-struct ParsedEfuRow {
-    root_prefix: String,
-    rel_segs: Vec<String>,
-    size: u64,
-    mtime: i64,
-    ctime: i64,
-    attrs: u32,
-    is_dir: bool,
-}
-
 /// Splits a normalized Windows or UNC path into `(root_prefix, relative_segments)`.
 /// - `C:\Dir\file.txt` -> `("C:", ["Dir", "file.txt"])`
 /// - `\\server\share\Dir\a.txt` -> `("\\\\server\\share", ["Dir", "a.txt"])`
@@ -250,19 +257,42 @@ fn split_efu_root_and_segs(raw_path: &str) -> Option<(String, Vec<String>)> {
     }
 }
 
-/// Imports a Voidtools Everything `.efu` CSV file list into a searchable in-memory [`VolumeIndex`].
+/// Imports a Voidtools Everything `.efu` CSV file list into a searchable in-memory [`VolumeIndex`]
+/// using a streaming 64 KiB `BufReader` (single-pass tree construction, capped at 512 MiB).
 pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
-    let mut raw_bytes = Vec::new();
-    File::open(path)?.read_to_end(&mut raw_bytes)?;
-    let text = String::from_utf8_lossy(&raw_bytes);
-    let content = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-    let records = parse_csv_records(content);
-
-    let mut parsed_rows: Vec<ParsedEfuRow> = Vec::with_capacity(records.len());
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_EFU_FILE_BYTES {
+        return Err(crate::error::EngineError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "EFU file exceeds {} MiB safety limit",
+                MAX_EFU_FILE_BYTES / (1024 * 1024)
+            ),
+        )));
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut entries: Vec<MftEntry> = Vec::with_capacity(1024);
+    let mut dir_map: HashMap<String, (u64, usize)> = HashMap::new();
     let mut distinct_roots: Vec<String> = Vec::new();
+    let mut root_entry_frns: HashMap<String, u64> = HashMap::new();
+    let mut next_frn: u64 = 100;
     let mut saw_first_non_empty = false;
+    let mut strip_bom = true;
 
-    for cols in records {
+    entries.push(MftEntry {
+        file_ref: FileRef::new(MFT_RECORD_ROOT, 1),
+        parent_ref: FileRef::new(MFT_RECORD_ROOT, 1),
+        name: ".".to_string(),
+        is_dir: true,
+        file_attributes: FILE_ATTR_DIRECTORY,
+        size: 0,
+        mtime: 0,
+        ctime: 0,
+    });
+
+    let mut cols: Vec<String> = Vec::with_capacity(6);
+    while read_csv_record_streaming(&mut reader, &mut cols, &mut strip_bom)? {
         if cols.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
@@ -297,80 +327,53 @@ pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
             || (!has_attrs_col && size_str.is_empty() && (cols.len() >= 2 || ends_with_sep))
             || (has_attrs_col && attrs == 0 && size_str.is_empty());
 
-        if !distinct_roots
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(&root_prefix))
-        {
+        let effective_attrs = if attrs != 0 {
+            attrs | if is_dir { FILE_ATTR_DIRECTORY } else { 0 }
+        } else if is_dir {
+            FILE_ATTR_DIRECTORY
+        } else {
+            FILE_ATTR_ARCHIVE
+        };
+
+        let root_lower = root_prefix.to_lowercase();
+        let root_frn = if let Some(&frn) = root_entry_frns.get(&root_lower) {
+            frn
+        } else {
             distinct_roots.push(root_prefix.clone());
-        }
+            let frn = next_frn;
+            next_frn += 1;
+            let entry_idx = entries.len();
+            dir_map.insert(root_lower.clone(), (frn, entry_idx));
+            root_entry_frns.insert(root_lower.clone(), frn);
+            entries.push(MftEntry {
+                file_ref: FileRef::new(frn, 1),
+                parent_ref: FileRef::new(MFT_RECORD_ROOT, 1),
+                name: root_prefix.clone(),
+                is_dir: true,
+                file_attributes: FILE_ATTR_DIRECTORY,
+                size: 0,
+                mtime: 0,
+                ctime: 0,
+            });
+            frn
+        };
 
-        parsed_rows.push(ParsedEfuRow {
-            root_prefix,
-            rel_segs,
-            size,
-            mtime,
-            ctime,
-            attrs,
-            is_dir,
-        });
-    }
-
-    let multi_root = distinct_roots.len() > 1;
-    let mount = if multi_root {
-        String::new()
-    } else if let Some(single) = distinct_roots.into_iter().next() {
-        single
-    } else {
-        path.file_stem()
-            .map(|s| format!("EFU:{}", s.to_string_lossy()))
-            .unwrap_or_else(|| "EFU:".into())
-    };
-
-    let mut entries: Vec<MftEntry> = Vec::with_capacity(parsed_rows.len() + 1);
-    // Maps lowercase full path key -> (frn, index in `entries`).
-    let mut dir_map: HashMap<String, (u64, usize)> = HashMap::new();
-    let mut next_frn: u64 = 100;
-
-    entries.push(MftEntry {
-        file_ref: FileRef::new(MFT_RECORD_ROOT, 1),
-        parent_ref: FileRef::new(MFT_RECORD_ROOT, 1),
-        name: ".".to_string(),
-        is_dir: true,
-        file_attributes: FILE_ATTR_DIRECTORY,
-        size: 0,
-        mtime: 0,
-        ctime: 0,
-    });
-
-    for row in parsed_rows {
-        let mut full_segs: Vec<String> = Vec::with_capacity(row.rel_segs.len() + 1);
-        if multi_root {
-            full_segs.push(row.root_prefix.clone());
-        }
-        full_segs.extend(row.rel_segs);
-
-        if full_segs.is_empty() {
-            // Explicit row for the single root itself: refresh root metadata.
-            entries[0].mtime = row.mtime;
-            entries[0].ctime = row.ctime;
-            if row.attrs != 0 {
-                entries[0].file_attributes = row.attrs | FILE_ATTR_DIRECTORY;
+        if rel_segs.is_empty() {
+            if let Some(&(_, idx)) = dir_map.get(&root_lower) {
+                entries[idx].mtime = mtime;
+                entries[idx].ctime = ctime;
+                if attrs != 0 {
+                    entries[idx].file_attributes = attrs | FILE_ATTR_DIRECTORY;
+                }
             }
             continue;
         }
 
-        let mut parent_frn = MFT_RECORD_ROOT;
-        let mut accum_key = if multi_root {
-            String::new()
-        } else {
-            row.root_prefix.to_lowercase()
-        };
+        let mut parent_frn = root_frn;
+        let mut accum_key = root_lower;
 
-        // Ensure intermediate ancestor directories exist cleanly.
-        for anc in &full_segs[..full_segs.len() - 1] {
-            if !accum_key.is_empty() {
-                accum_key.push('\\');
-            }
+        for anc in &rel_segs[..rel_segs.len() - 1] {
+            accum_key.push('\\');
             accum_key.push_str(&anc.to_lowercase());
             if let Some(&(existing_frn, _)) = dir_map.get(&accum_key) {
                 parent_frn = existing_frn;
@@ -393,27 +396,15 @@ pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
             }
         }
 
-        let leaf = &full_segs[full_segs.len() - 1];
-        if !accum_key.is_empty() {
-            accum_key.push('\\');
-        }
+        let leaf = &rel_segs[rel_segs.len() - 1];
+        accum_key.push('\\');
         accum_key.push_str(&leaf.to_lowercase());
 
-        let effective_attrs = if row.attrs != 0 {
-            row.attrs | if row.is_dir { FILE_ATTR_DIRECTORY } else { 0 }
-        } else if row.is_dir {
-            FILE_ATTR_DIRECTORY
-        } else {
-            FILE_ATTR_ARCHIVE
-        };
-
-        if row.is_dir
+        if is_dir
             && let Some(&(_, existing_idx)) = dir_map.get(&accum_key)
         {
-            // Explicit directory row arrived after one of its children synthesized it:
-            // preserve real mtime, ctime, and attributes!
-            entries[existing_idx].mtime = row.mtime;
-            entries[existing_idx].ctime = row.ctime;
+            entries[existing_idx].mtime = mtime;
+            entries[existing_idx].ctime = ctime;
             entries[existing_idx].file_attributes = effective_attrs;
             continue;
         }
@@ -421,20 +412,45 @@ pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
         let frn = next_frn;
         next_frn += 1;
         let entry_idx = entries.len();
-        if row.is_dir {
+        if is_dir {
             dir_map.insert(accum_key, (frn, entry_idx));
         }
         entries.push(MftEntry {
             file_ref: FileRef::new(frn, 1),
             parent_ref: FileRef::new(parent_frn, 1),
             name: leaf.clone(),
-            is_dir: row.is_dir,
+            is_dir,
             file_attributes: effective_attrs,
-            size: if row.is_dir { 0 } else { row.size },
-            mtime: row.mtime,
-            ctime: row.ctime,
+            size: if is_dir { 0 } else { size },
+            mtime,
+            ctime,
         });
     }
+
+    let mount = if distinct_roots.len() == 1 {
+        // Single-root EFU: promote the single synthetic drive/UNC node directly into root slot 0
+        // so `full_path` omits an extra synthetic container layer and `mount_point` holds the drive.
+        let single_root = distinct_roots.pop().unwrap();
+        let single_lower = single_root.to_lowercase();
+        let promoted_frn = root_entry_frns[&single_lower];
+        let promoted_idx = dir_map[&single_lower].1;
+        entries[0].mtime = entries[promoted_idx].mtime;
+        entries[0].ctime = entries[promoted_idx].ctime;
+        entries[0].file_attributes = entries[promoted_idx].file_attributes;
+        for e in entries.iter_mut().skip(1) {
+            if e.parent_ref.record_index() == promoted_frn {
+                e.parent_ref = FileRef::new(MFT_RECORD_ROOT, 1);
+            }
+        }
+        entries.remove(promoted_idx);
+        single_root
+    } else if distinct_roots.len() > 1 {
+        String::new()
+    } else {
+        path.file_stem()
+            .map(|s| format!("EFU:{}", s.to_string_lossy()))
+            .unwrap_or_else(|| "EFU:".into())
+    };
 
     let guid = format!("efu:{}", path.display());
     let identity = VolumeIdentity {
@@ -451,50 +467,101 @@ pub fn import_efu(path: &Path, volume_id: u8) -> Result<VolumeIndex> {
     VolumeIndex::from_mft_entries(identity, None, entries, volume_id)
 }
 
-/// RFC 4180 CSV record parser supporting quoted fields containing commas, escaped `""`, and embedded newlines.
-fn parse_csv_records(content: &str) -> Vec<Vec<String>> {
-    let mut records: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
+/// Streaming RFC 4180 CSV record reader over a buffered reader (supports quotes, `""`, and multiline fields).
+fn read_csv_record_streaming<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<String>,
+    strip_bom: &mut bool,
+) -> std::io::Result<bool> {
+    out.clear();
     let mut field = String::new();
-    let mut chars = content.chars().peekable();
     let mut in_quotes = false;
     let mut field_started = false;
+    let mut saw_any_byte = false;
+    let mut pending_quote = false;
+    let mut pending_cr = false;
+    let mut line_buf = Vec::with_capacity(256);
 
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            match ch {
-                '"' => {
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            if saw_any_byte && (field_started || !field.is_empty() || !out.is_empty() || pending_cr)
+            {
+                out.push(field);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        saw_any_byte = true;
+        let mut slice = line_buf.as_slice();
+        if *strip_bom {
+            *strip_bom = false;
+            if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                slice = &slice[3..];
+            }
+        }
+        let line_str = String::from_utf8_lossy(slice);
+        let mut chars = line_str.chars().peekable();
+        if pending_cr {
+            pending_cr = false;
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                out.push(std::mem::take(&mut field));
+                return Ok(true);
+            }
+        }
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if pending_quote {
+                    pending_quote = false;
+                    if ch == '"' {
+                        field.push('"');
+                        continue;
+                    }
+                    in_quotes = false;
+                    // Fall through to unquoted handling for `ch`!
+                } else if ch == '"' {
                     if chars.peek() == Some(&'"') {
                         field.push('"');
                         chars.next();
+                    } else if chars.peek().is_none() {
+                        pending_quote = true;
                     } else {
                         in_quotes = false;
                     }
+                    continue;
+                } else {
+                    field.push(ch);
+                    continue;
                 }
-                c => field.push(c),
             }
-        } else {
+
             match ch {
                 '"' if !field_started => {
                     in_quotes = true;
                     field_started = true;
                 }
                 ',' => {
-                    row.push(std::mem::take(&mut field));
+                    out.push(std::mem::take(&mut field));
                     field_started = false;
                 }
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
+                        out.push(std::mem::take(&mut field));
+                        return Ok(true);
                     }
-                    row.push(std::mem::take(&mut field));
-                    records.push(std::mem::take(&mut row));
-                    field_started = false;
+                    if chars.peek().is_none() {
+                        pending_cr = true;
+                    } else {
+                        out.push(std::mem::take(&mut field));
+                        return Ok(true);
+                    }
                 }
                 '\n' => {
-                    row.push(std::mem::take(&mut field));
-                    records.push(std::mem::take(&mut row));
-                    field_started = false;
+                    out.push(std::mem::take(&mut field));
+                    return Ok(true);
                 }
                 c => {
                     field.push(c);
@@ -502,14 +569,14 @@ fn parse_csv_records(content: &str) -> Vec<Vec<String>> {
                 }
             }
         }
+        if !in_quotes {
+            if pending_cr {
+                continue;
+            }
+            out.push(std::mem::take(&mut field));
+            return Ok(true);
+        }
     }
-
-    if field_started || !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        records.push(row);
-    }
-
-    records
 }
 
 #[cfg(test)]
@@ -632,7 +699,13 @@ mod tests {
         assert_eq!(unc_idx.full_path(clip), r"\\nas\media\clip.mp4");
 
         // 3. RFC 4180 multiline quoted CSV parsing.
-        let recs = parse_csv_records("\"a\nb\",123\n\"c\"\"d\",456\n");
+        let mut cursor = std::io::Cursor::new("\"a\nb\",123\n\"c\"\"d\",456\n");
+        let mut recs = Vec::new();
+        let mut row = Vec::new();
+        let mut strip_bom = true;
+        while read_csv_record_streaming(&mut cursor, &mut row, &mut strip_bom).unwrap() {
+            recs.push(row.clone());
+        }
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0], vec!["a\nb", "123"]);
         assert_eq!(recs[1], vec!["c\"d", "456"]);

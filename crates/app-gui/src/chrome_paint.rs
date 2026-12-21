@@ -26,14 +26,14 @@ impl AppState {
     ) {
         self.paint_chrome(hdc, client, paint_rc);
 
-        if self.thumb_mode && rects_intersect(&paint_rc, &self.list_area_rect) {
-            let area = self.list_area_rect;
-            let dpi = self.dpi;
-            let palette = self.palette;
-            let font_small = self.font_small;
-            let sys_il = self.sys_imagelist;
-            let active = self.active_tab;
-            let tab = &mut self.tabs[active];
+        if self.thumb_mode && rects_intersect(&paint_rc, &self.chrome.list_area_rect) {
+            let area = self.chrome.list_area_rect;
+            let dpi = self.chrome.dpi;
+            let palette = self.gdi.palette;
+            let font_small = self.gdi.font_small;
+            let sys_il = self.gdi.sys_imagelist;
+            let active = self.workspace.active_tab;
+            let tab = &mut self.workspace.tabs[active];
             tab.thumb_grid.paint(
                 hdc,
                 area,
@@ -43,27 +43,27 @@ impl AppState {
                 &self.backend,
                 &mut tab.results,
                 &self.thumbs,
-                &mut self.icons,
+                &mut self.gdi.icons,
                 sys_il,
             );
         }
 
-        if self.preview_visible {
-            if rects_intersect(&paint_rc, &self.splitter_rect) {
+        if self.chrome.preview_visible {
+            if rects_intersect(&paint_rc, &self.chrome.splitter_rect) {
                 unsafe {
-                    FillRect(hdc, &self.splitter_rect, self.brushes.chrome_bg);
+                    FillRect(hdc, &self.chrome.splitter_rect, self.gdi.brushes.chrome_bg);
                 }
             }
-            if rects_intersect(&paint_rc, &self.preview_rect)
+            if rects_intersect(&paint_rc, &self.chrome.preview_rect)
                 && let Ok(pv) = preview_cell.try_borrow()
             {
                 pv.paint(
                     hdc,
-                    self.palette,
-                    self.font_bold,
-                    self.font_small,
+                    self.gdi.palette,
+                    self.gdi.font_bold,
+                    self.gdi.font_small,
                     &self.thumbs,
-                    self.dpi,
+                    self.chrome.dpi,
                 );
             }
         }
@@ -71,40 +71,40 @@ impl AppState {
 
     pub fn paint_chrome(&mut self, hdc: HDC, client: RECT, paint_rc: RECT) {
         let w = client.right.max(1);
-        let top_h = self.top_chrome_bottom.max(1);
+        let top_h = self.chrome.top_chrome_bottom.max(1);
         let top_rc = RECT {
             left: 0,
             top: 0,
             right: w,
             bottom: top_h,
         };
-        let status_h = (self.status_rect.bottom - self.status_rect.top).max(1);
+        let status_h = (self.chrome.status_rect.bottom - self.chrome.status_rect.top).max(1);
 
-        if rects_intersect(&paint_rc, &top_rc) && self.top_strip.ensure(hdc, w, top_h) {
-            if self.top_strip.dirty {
+        if rects_intersect(&paint_rc, &top_rc) && self.gdi.top_strip.ensure(hdc, w, top_h) {
+            if self.gdi.top_strip.dirty {
                 self.render_top_strip(w, top_h);
-                self.top_strip.dirty = false;
+                self.gdi.top_strip.dirty = false;
             }
             unsafe {
-                let _ = BitBlt(hdc, 0, 0, w, top_h, Some(self.top_strip.dc), 0, 0, SRCCOPY);
+                let _ = BitBlt(hdc, 0, 0, w, top_h, Some(self.gdi.top_strip.dc), 0, 0, SRCCOPY);
             }
         }
 
-        if rects_intersect(&paint_rc, &self.status_rect)
-            && self.status_strip.ensure(hdc, w, status_h)
+        if rects_intersect(&paint_rc, &self.chrome.status_rect)
+            && self.gdi.status_strip.ensure(hdc, w, status_h)
         {
-            if self.status_strip.dirty {
+            if self.gdi.status_strip.dirty {
                 self.render_status_strip(w, status_h);
-                self.status_strip.dirty = false;
+                self.gdi.status_strip.dirty = false;
             }
             unsafe {
                 let _ = BitBlt(
                     hdc,
                     0,
-                    self.status_rect.top,
+                    self.chrome.status_rect.top,
                     w,
                     status_h,
-                    Some(self.status_strip.dc),
+                    Some(self.gdi.status_strip.dc),
                     0,
                     0,
                     SRCCOPY,
@@ -114,7 +114,7 @@ impl AppState {
     }
 
     fn render_top_strip(&self, w: i32, top_h: i32) {
-        let mem_dc = self.top_strip.dc;
+        let mem_dc = self.gdi.top_strip.dc;
         unsafe {
             let full = RECT {
                 left: 0,
@@ -122,22 +122,22 @@ impl AppState {
                 right: w,
                 bottom: top_h,
             };
-            FillRect(mem_dc, &full, self.brushes.chrome_bg);
+            FillRect(mem_dc, &full, self.gdi.brushes.chrome_bg);
 
             let cap_pen = if self.search_focused {
-                self.brushes.input_focus_pen
+                self.gdi.brushes.input_focus_pen
             } else {
-                self.brushes.input_border_pen
+                self.gdi.brushes.input_border_pen
             };
             let old_pen = SelectObject(mem_dc, cap_pen.into());
-            let old_br = SelectObject(mem_dc, self.brushes.input_bg.into());
+            let old_br = SelectObject(mem_dc, self.gdi.brushes.input_bg.into());
             let radius = self.s(12);
             let _ = RoundRect(
                 mem_dc,
-                self.search_capsule_rect.left,
-                self.search_capsule_rect.top,
-                self.search_capsule_rect.right,
-                self.search_capsule_rect.bottom,
+                self.chrome.search_capsule_rect.left,
+                self.chrome.search_capsule_rect.top,
+                self.chrome.search_capsule_rect.right,
+                self.chrome.search_capsule_rect.bottom,
                 radius,
                 radius,
             );
@@ -146,15 +146,16 @@ impl AppState {
 
             // Vector magnifying glass icon inside search capsule.
             let icon_pen = if self.search_focused {
-                self.brushes.accent_pen
+                self.gdi.brushes.accent_pen
             } else {
-                self.brushes.divider_pen
+                self.gdi.brushes.divider_pen
             };
             let old_ip = SelectObject(mem_dc, icon_pen.into());
-            let old_ib = SelectObject(mem_dc, self.brushes.input_bg.into());
-            let cx = self.search_capsule_rect.left + self.s(17);
-            let cy =
-                (self.search_capsule_rect.top + self.search_capsule_rect.bottom) / 2 - self.s(1);
+            let old_ib = SelectObject(mem_dc, self.gdi.brushes.input_bg.into());
+            let cx = self.chrome.search_capsule_rect.left + self.s(17);
+            let cy = (self.chrome.search_capsule_rect.top + self.chrome.search_capsule_rect.bottom)
+                / 2
+                - self.s(1);
             let r = self.s(5);
             let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
             let _ = MoveToEx(mem_dc, cx + self.s(4), cy + self.s(4), None);
@@ -163,18 +164,18 @@ impl AppState {
             let _ = SelectObject(mem_dc, old_ip);
 
             SetBkMode(mem_dc, TRANSPARENT);
-            let old_f = SelectObject(mem_dc, self.font_small.into());
+            let old_f = SelectObject(mem_dc, self.gdi.font_small.into());
 
             if !self.tab().raw_query.is_empty() {
                 SetTextColor(
                     mem_dc,
-                    if self.hovered_pill == Some(PillAction::ClearSearch) {
-                        self.palette.text_fg
+                    if self.chrome.hovered_pill == Some(PillAction::ClearSearch) {
+                        self.gdi.palette.text_fg
                     } else {
-                        self.palette.muted_fg
+                        self.gdi.palette.muted_fg
                     },
                 );
-                let mut crc = self.clear_btn_rect;
+                let mut crc = self.chrome.clear_btn_rect;
                 let _ = draw_text_safe(
                     mem_dc,
                     "×",
@@ -184,13 +185,13 @@ impl AppState {
             }
             SetTextColor(
                 mem_dc,
-                if self.hovered_pill == Some(PillAction::History) {
-                    self.palette.text_fg
+                if self.chrome.hovered_pill == Some(PillAction::History) {
+                    self.gdi.palette.text_fg
                 } else {
-                    self.palette.muted_fg
+                    self.gdi.palette.muted_fg
                 },
             );
-            let mut hrc = self.history_btn_rect;
+            let mut hrc = self.chrome.history_btn_rect;
             let _ = draw_text_safe(
                 mem_dc,
                 "▾",
@@ -199,14 +200,14 @@ impl AppState {
             );
 
             let pr = self.s(10);
-            for pill in &self.pills {
+            for pill in &self.chrome.pills {
                 if matches!(pill.action, PillAction::TabClose(_)) {
                     SetTextColor(
                         mem_dc,
-                        if self.hovered_pill == Some(pill.action) {
-                            self.palette.text_fg
+                        if self.chrome.hovered_pill == Some(pill.action) {
+                            self.gdi.palette.text_fg
                         } else {
-                            self.palette.muted_fg
+                            self.gdi.palette.muted_fg
                         },
                     );
                     let mut trc = pill.rect;
@@ -220,25 +221,25 @@ impl AppState {
                 }
 
                 let active = self.is_pill_active(pill.action);
-                let hovered = self.hovered_pill == Some(pill.action);
+                let hovered = self.chrome.hovered_pill == Some(pill.action);
                 let p_br = if active {
-                    self.brushes.pill_active_bg
+                    self.gdi.brushes.pill_active_bg
                 } else if hovered {
-                    self.brushes.pill_hover
+                    self.gdi.brushes.pill_hover
                 } else {
-                    self.brushes.pill_bg
+                    self.gdi.brushes.pill_bg
                 };
                 let p_pen = if active {
-                    self.brushes.accent_pen
+                    self.gdi.brushes.accent_pen
                 } else {
-                    self.brushes.divider_pen
+                    self.gdi.brushes.divider_pen
                 };
                 let fg = if active {
-                    self.palette.pill_active_fg
+                    self.gdi.palette.pill_active_fg
                 } else if hovered {
-                    self.palette.text_fg
+                    self.gdi.palette.text_fg
                 } else {
-                    self.palette.muted_fg
+                    self.gdi.palette.muted_fg
                 };
 
                 let op = SelectObject(mem_dc, p_pen.into());
@@ -274,7 +275,7 @@ impl AppState {
                 let _ = draw_text_safe(mem_dc, &pill.label, &mut trc, flags);
             }
 
-            let op = SelectObject(mem_dc, self.brushes.divider_pen.into());
+            let op = SelectObject(mem_dc, self.gdi.brushes.divider_pen.into());
             let _ = MoveToEx(mem_dc, 0, top_h - 1, None);
             let _ = LineTo(mem_dc, w, top_h - 1);
             let _ = SelectObject(mem_dc, op);
@@ -283,7 +284,7 @@ impl AppState {
     }
 
     fn render_status_strip(&self, w: i32, status_h: i32) {
-        let mem_dc = self.status_strip.dc;
+        let mem_dc = self.gdi.status_strip.dc;
         unsafe {
             let full = RECT {
                 left: 0,
@@ -291,14 +292,14 @@ impl AppState {
                 right: w,
                 bottom: status_h,
             };
-            FillRect(mem_dc, &full, self.brushes.chrome_bg);
-            let op = SelectObject(mem_dc, self.brushes.divider_pen.into());
+            FillRect(mem_dc, &full, self.gdi.brushes.chrome_bg);
+            let op = SelectObject(mem_dc, self.gdi.brushes.divider_pen.into());
             let _ = MoveToEx(mem_dc, 0, 0, None);
             let _ = LineTo(mem_dc, w, 0);
             let _ = SelectObject(mem_dc, op);
 
             SetBkMode(mem_dc, TRANSPARENT);
-            let old_f = SelectObject(mem_dc, self.font_small.into());
+            let old_f = SelectObject(mem_dc, self.gdi.font_small.into());
 
             let right_str = format!("{}    ·    Ctrl+Alt+F", self.backend.mode_info().label());
             let sz = text_extent_safe(mem_dc, &right_str);
@@ -341,7 +342,7 @@ impl AppState {
                 )
             };
 
-            SetTextColor(mem_dc, self.palette.muted_fg);
+            SetTextColor(mem_dc, self.gdi.palette.muted_fg);
             let mut left_rc = RECT {
                 left: self.s(14),
                 top: 1,
@@ -361,8 +362,8 @@ impl AppState {
                 DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
 
-            let odp = SelectObject(mem_dc, self.brushes.status_dot_pen.into());
-            let odb = SelectObject(mem_dc, self.brushes.status_ok_dot.into());
+            let odp = SelectObject(mem_dc, self.gdi.brushes.status_dot_pen.into());
+            let odb = SelectObject(mem_dc, self.gdi.brushes.status_ok_dot.into());
             let _ = Ellipse(
                 mem_dc,
                 dot_cx - dot_r,
@@ -378,13 +379,13 @@ impl AppState {
 
     pub fn draw_header_custom(&self, nmcd: &NMCUSTOMDRAW) -> LRESULT {
         let hdc = nmcd.hdc;
-        let col_count = self.visible_columns.len();
+        let col_count = self.workspace.visible_columns.len();
         unsafe {
             if nmcd.dwDrawStage == CDDS_PREPAINT {
                 let mut hdr_rc = RECT::default();
                 let _ = GetClientRect(self.header_hwnd, &mut hdr_rc);
-                FillRect(hdc, &hdr_rc, self.brushes.header_bg);
-                let op = SelectObject(hdc, self.brushes.divider_pen.into());
+                FillRect(hdc, &hdr_rc, self.gdi.brushes.header_bg);
+                let op = SelectObject(hdc, self.gdi.brushes.divider_pen.into());
                 let _ = MoveToEx(hdc, 0, hdr_rc.bottom - 1, None);
                 let _ = LineTo(hdc, hdr_rc.right, hdr_rc.bottom - 1);
                 let _ = SelectObject(hdc, op);
@@ -407,8 +408,8 @@ impl AppState {
                         right: hdr_rc.right,
                         bottom: hdr_rc.bottom,
                     };
-                    FillRect(hdc, &tail, self.brushes.header_bg);
-                    let op = SelectObject(hdc, self.brushes.divider_pen.into());
+                    FillRect(hdc, &tail, self.gdi.brushes.header_bg);
+                    let op = SelectObject(hdc, self.gdi.brushes.divider_pen.into());
                     let _ = MoveToEx(hdc, tail.left, tail.bottom - 1, None);
                     let _ = LineTo(hdc, tail.right, tail.bottom - 1);
                     let _ = SelectObject(hdc, op);
@@ -421,8 +422,8 @@ impl AppState {
                 let rc = nmcd.rc;
                 let mut hdr_rc = RECT::default();
                 let _ = GetClientRect(self.header_hwnd, &mut hdr_rc);
-                let visual_last = if !self.cached_col_order.is_empty() {
-                    self.cached_col_order.last().copied()
+                let visual_last = if !self.workspace.cached_col_order.is_empty() {
+                    self.workspace.cached_col_order.last().copied()
                 } else {
                     col_count.checked_sub(1)
                 };
@@ -435,9 +436,9 @@ impl AppState {
                 } else {
                     rc
                 };
-                FillRect(hdc, &fill_rc, self.brushes.header_bg);
+                FillRect(hdc, &fill_rc, self.gdi.brushes.header_bg);
 
-                let op = SelectObject(hdc, self.brushes.divider_pen.into());
+                let op = SelectObject(hdc, self.gdi.brushes.divider_pen.into());
                 let _ = MoveToEx(hdc, fill_rc.left, fill_rc.bottom - 1, None);
                 let _ = LineTo(hdc, fill_rc.right, fill_rc.bottom - 1);
                 if !is_last {
@@ -447,6 +448,7 @@ impl AppState {
                 let _ = SelectObject(hdc, op);
 
                 let col_kind = self
+                    .workspace
                     .visible_columns
                     .get(col_idx)
                     .copied()
@@ -469,12 +471,12 @@ impl AppState {
                 SetTextColor(
                     hdc,
                     if is_sorted {
-                        self.palette.accent_fg
+                        self.gdi.palette.accent_fg
                     } else {
-                        self.palette.muted_fg
+                        self.gdi.palette.muted_fg
                     },
                 );
-                let old_f = SelectObject(hdc, self.font_small.into());
+                let old_f = SelectObject(hdc, self.gdi.font_small.into());
                 let mut text_rc = RECT {
                     left: rc.left + self.s(12),
                     top: rc.top,

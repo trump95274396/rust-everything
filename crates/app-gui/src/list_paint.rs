@@ -19,10 +19,10 @@ impl AppState {
         let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
 
         self.sync_col_metrics_cache();
-        if !self.row_strip.ensure(dis.hDC, w, h) {
+        if !self.gdi.row_strip.ensure(dis.hDC, w, h) {
             return;
         }
-        let mem = self.row_strip.dc;
+        let mem = self.gdi.row_strip.dc;
         let local_rc = RECT {
             left: 0,
             top: 0,
@@ -32,11 +32,11 @@ impl AppState {
 
         unsafe {
             let bg_brush = if selected {
-                self.brushes.row_selected
+                self.gdi.brushes.row_selected
             } else if row_idx.is_multiple_of(2) {
-                self.brushes.surface_bg
+                self.gdi.brushes.surface_bg
             } else {
-                self.brushes.row_alt
+                self.gdi.brushes.row_alt
             };
             FillRect(mem, &local_rc, bg_brush);
 
@@ -49,44 +49,52 @@ impl AppState {
                     right: self.s(2) + bar_w,
                     bottom: h - bar_pad,
                 };
-                FillRect(mem, &bar_rc, self.brushes.accent_fg);
+                FillRect(mem, &bar_rc, self.gdi.brushes.accent_fg);
             }
 
             SetBkMode(mem, TRANSPARENT);
-            let active = self.active_tab;
+            let active = self.workspace.active_tab;
             let tz_off = self.utc_offset_secs;
-            let sys_il = self.sys_imagelist;
-            let font_main = self.font_main;
-            let font_bold = self.font_bold;
-            let font_small = self.font_small;
-            let text_fg = self.palette.text_fg;
-            let muted_fg = self.palette.muted_fg;
-            let match_fg = self.palette.match_fg;
-            let dpi = self.dpi;
+            let sys_il = self.gdi.sys_imagelist;
+            let icon_w = self.gdi.sys_icon_w.max(16);
+            let icon_h = self.gdi.sys_icon_h.max(16);
+            let font_main = self.gdi.font_main;
+            let font_bold = self.gdi.font_bold;
+            let font_small = self.gdi.font_small;
+            let text_fg = self.gdi.palette.text_fg;
+            let muted_fg = self.gdi.palette.muted_fg;
+            let match_fg = self.gdi.palette.match_fg;
+            let dpi = self.chrome.dpi;
             let sc = |px: i32| (px * dpi as i32) / 96;
 
-            let highlight_terms = std::mem::take(&mut self.tabs[active].results.highlight_terms);
+            let highlight_terms =
+                std::mem::take(&mut self.workspace.tabs[active].results.highlight_terms);
             let drawn = self.backend.with_row_view(
-                &mut self.tabs[active].results,
+                &mut self.workspace.tabs[active].results,
                 row_idx,
                 &mut self.path_scratch,
                 |row| {
-                    let icon_idx = self.icons.icon_for(row.name, row.is_dir);
+                    let icon_idx = self.gdi.icons.icon_for(row.name, row.is_dir);
                     let mut x = 0i32;
                     let mut size_buf = [0u8; 32];
                     let mut time_buf = [0u8; 32];
 
-                    for &col_idx in &self.cached_col_order {
-                        let Some(&col_kind) = self.visible_columns.get(col_idx) else {
+                    for &col_idx in &self.workspace.cached_col_order {
+                        let Some(&col_kind) = self.workspace.visible_columns.get(col_idx) else {
                             continue;
                         };
-                        let cw = self.cached_col_widths.get(col_idx).copied().unwrap_or(0);
+                        let cw = self
+                            .workspace
+                            .cached_col_widths
+                            .get(col_idx)
+                            .copied()
+                            .unwrap_or(0);
                         let col_right = x + cw;
 
                         match col_kind {
                             SortColumn::Name => {
                                 if !sys_il.is_invalid() && icon_idx >= 0 {
-                                    let icon_y = (h - 16) / 2;
+                                    let icon_y = (h - icon_h).max(0) / 2;
                                     let _ = ImageList_Draw(
                                         sys_il,
                                         icon_idx,
@@ -96,10 +104,11 @@ impl AppState {
                                         ILD_TRANSPARENT,
                                     );
                                 }
+                                let text_left = x + sc(12) + icon_w + sc(6);
                                 let text_rc = RECT {
-                                    left: x + sc(34),
+                                    left: text_left,
                                     top: 0,
-                                    right: (col_right - sc(8)).max(x + sc(34)),
+                                    right: (col_right - sc(8)).max(text_left),
                                     bottom: h,
                                 };
                                 draw_highlighted_name(
@@ -196,7 +205,7 @@ impl AppState {
                     }
                 },
             );
-            self.tabs[active].results.highlight_terms = highlight_terms;
+            self.workspace.tabs[active].results.highlight_terms = highlight_terms;
             let _ = drawn;
             let _ = BitBlt(dis.hDC, rc.left, rc.top, w, h, Some(mem), 0, 0, SRCCOPY);
         }

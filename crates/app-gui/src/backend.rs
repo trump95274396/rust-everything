@@ -1,12 +1,12 @@
 use index_engine::{
-    EntryRenderView, ExclusionRules, ExportFormat, GlobalEntryId, MultiVolumeEngine,
-    QueryCancelToken, SearchOptions, SearchRow, SortColumn, SortOrder, StreamExporter, VolumeIndex,
-    folder_volume_guid, import_efu, load_snapshot, save_snapshot, scan_directory_tree,
+    CompiledQuery, DupeMode, EntryRenderView, ExclusionRules, ExportFormat, GlobalEntryId,
+    MultiVolumeEngine, QueryCancelToken, QuerySpec, SearchOptions, SearchRow, SortColumn,
+    SortOrder, StreamExporter, folder_volume_guid, scan_directory_tree,
 };
-use ipc_protocol::{DEFAULT_PIPE_NAME, IpcClient, IpcRequest, IpcResponse};
-use ntfs_core::{
-    MftAssembleOptions, NtfsVolume, UsnCancelHandle, UsnNormalizer, enumerate_ntfs_volumes,
-    normalize_usn_records,
+use index_runtime::{IndexRuntime, RuntimeOptions, UsnCancelHandle};
+use ipc_protocol::{
+    DEFAULT_PIPE_NAME, IPC_MATCH_CASE, IPC_MATCH_PATH, IPC_MATCH_REGEX, IPC_MATCH_WHOLE_WORD,
+    IpcClient, IpcRequest, IpcResponse,
 };
 use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
@@ -30,10 +30,50 @@ const EXPORT_IPC_PAGE_SIZE: u32 = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct QueryParams {
-    pub text: String,
+    pub spec: QuerySpec,
     pub sort_col: SortColumn,
     pub sort_order: SortOrder,
     pub pinyin_enabled: bool,
+}
+
+impl QueryParams {
+    #[inline]
+    pub fn to_ipc_search(&self, offset: u32, limit: u32) -> IpcRequest {
+        let mut match_flags = 0u8;
+        if self.spec.flags.case_sensitive {
+            match_flags |= IPC_MATCH_CASE;
+        }
+        if self.spec.flags.whole_word {
+            match_flags |= IPC_MATCH_WHOLE_WORD;
+        }
+        if self.spec.flags.match_path {
+            match_flags |= IPC_MATCH_PATH;
+        }
+        if self.spec.flags.is_regex {
+            match_flags |= IPC_MATCH_REGEX;
+        }
+        let dupe_mode = match self.spec.dupe_mode {
+            DupeMode::None => 0,
+            DupeMode::Name => 1,
+            DupeMode::Size => 2,
+            DupeMode::DateModified => 3,
+        };
+        IpcRequest::Search {
+            query: self.spec.text.clone(),
+            sort_col: self.sort_col as u8,
+            sort_desc: self.sort_order == SortOrder::Desc,
+            offset,
+            limit,
+            pinyin_enabled: self.pinyin_enabled,
+            filter_id: self.spec.filter as u8,
+            dupe_mode,
+            match_flags,
+        }
+    }
+}
+
+pub fn query_spec_has_content(spec: &QuerySpec) -> bool {
+    !spec.flags.is_regex && CompiledQuery::compile(spec).has_content()
 }
 
 /// Completed async IPC page payload ready for installation on the UI thread.
@@ -56,12 +96,10 @@ pub struct ActiveResults {
 }
 
 pub enum ResultBacking {
-    /// Zero-allocation ID list into in-process `MultiVolumeEngine`, pinned by volume compaction epochs.
     LocalIds {
         ids: Vec<GlobalEntryId>,
         volume_epochs: Arc<[u64]>,
     },
-    /// Async LRU-paged IPC row cache (8 pages × 256 rows) so `WM_DRAWITEM` never blocks on Named Pipe I/O.
     IpcPaged {
         tab_id: u64,
         search_gen: u64,
@@ -145,19 +183,28 @@ enum WorkerCmd {
         path: PathBuf,
         notify: bool,
     },
+    RemoveFolder {
+        path: PathBuf,
+        notify: bool,
+    },
     LoadEfu {
+        path: PathBuf,
+        notify: bool,
+    },
+    UnloadEfu {
         path: PathBuf,
         notify: bool,
     },
     Shutdown,
 }
 
-/// Manages background indexing, persistent Named Pipe IPC sessions, per-generation USN watchers,
-/// live exclusions/sources, async page caching, and off-thread search.
+/// Manages background indexing (`IndexRuntime` fallback or persistent Named Pipe IPC sessions),
+/// live exclusions/sources convergence, async page caching, and off-thread search.
 #[derive(Clone)]
 pub struct GuiBackend {
     hwnd_raw: usize,
     local_engine: MultiVolumeEngine,
+    local_runtime: Arc<Mutex<Option<Arc<IndexRuntime>>>>,
     mode: Arc<Mutex<ModeInfo>>,
     latest_results: Arc<Mutex<Option<(u64, u64, ActiveResults)>>>,
     ready_pages: Arc<Mutex<VecDeque<ReadyPage>>>,
@@ -169,7 +216,6 @@ pub struct GuiBackend {
     watched_folders: Arc<Mutex<Vec<String>>>,
     efu_files: Arc<Mutex<Vec<String>>>,
     tx: Sender<WorkerCmd>,
-    usn_cancel: Arc<Mutex<Option<UsnCancelHandle>>>,
 }
 
 impl GuiBackend {
@@ -185,6 +231,7 @@ impl GuiBackend {
                 excluded_path_fragments: initial_exclusions.clone(),
             });
         }
+        let local_runtime: Arc<Mutex<Option<Arc<IndexRuntime>>>> = Arc::new(Mutex::new(None));
         let mode = Arc::new(Mutex::new(ModeInfo::Initializing));
         let latest_results: Arc<Mutex<Option<(u64, u64, ActiveResults)>>> =
             Arc::new(Mutex::new(None));
@@ -198,10 +245,10 @@ impl GuiBackend {
         let exclusions = Arc::new(Mutex::new(initial_exclusions));
         let watched_folders = Arc::new(Mutex::new(initial_folders));
         let efu_files = Arc::new(Mutex::new(initial_efus));
-        let usn_cancel: Arc<Mutex<Option<UsnCancelHandle>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
 
         let eng_bg = local_engine.clone();
+        let rt_bg = Arc::clone(&local_runtime);
         let mode_bg = Arc::clone(&mode);
         let res_bg = Arc::clone(&latest_results);
         let pages_bg = Arc::clone(&ready_pages);
@@ -212,7 +259,6 @@ impl GuiBackend {
         let excl_bg = Arc::clone(&exclusions);
         let folders_bg = Arc::clone(&watched_folders);
         let efus_bg = Arc::clone(&efu_files);
-        let cancel_bg = Arc::clone(&usn_cancel);
         let hwnd_raw = hwnd.0 as usize;
 
         let _ = std::thread::Builder::new()
@@ -231,16 +277,21 @@ impl GuiBackend {
                             let live_excl = excl_bg.lock().clone();
                             let live_folders = folders_bg.lock().clone();
                             let live_efus = efus_bg.lock().clone();
-                            let (connected, persistent) = bootstrap_backend(
+                            let (connected, persistent, synced_sources) = bootstrap_backend(
                                 &eng_bg,
+                                &rt_bg,
                                 &mode_bg,
                                 &idx_ver_bg,
-                                &cancel_bg,
                                 force_rescan,
                                 &live_excl,
                                 &live_folders,
                                 &live_efus,
                             );
+                            if let Some((se, sf, sefu)) = synced_sources {
+                                *excl_bg.lock() = se;
+                                *folders_bg.lock() = sf;
+                                *efus_bg.lock() = sefu;
+                            }
                             *is_svc = connected;
                             *ipc_client = persistent;
                             svc_flag_bg.store(*is_svc, Ordering::Release);
@@ -298,11 +349,21 @@ impl GuiBackend {
                                     &IpcRequest::SetExclusions { fragments },
                                     250,
                                 );
+                            } else if let Some(rt) = rt_bg.lock().clone() {
+                                rt.set_exclusions(fragments);
                             }
                             true
                         }
                         WorkerCmd::AddFolder { path, notify } => {
-                            let outcome = add_folder_sync(&eng_bg, *is_svc, ipc_client, &path);
+                            let outcome = add_folder_sync(&rt_bg, *is_svc, ipc_client, &path);
+                            sync_sources_mirror(
+                                &rt_bg,
+                                *is_svc,
+                                ipc_client,
+                                &excl_bg,
+                                &folders_bg,
+                                &efus_bg,
+                            );
                             match outcome {
                                 Ok(msg) => {
                                     if notify {
@@ -320,8 +381,37 @@ impl GuiBackend {
                             }
                             true
                         }
+                        WorkerCmd::RemoveFolder { path, notify } => {
+                            let outcome = remove_folder_sync(&rt_bg, *is_svc, ipc_client, &path);
+                            sync_sources_mirror(
+                                &rt_bg,
+                                *is_svc,
+                                ipc_client,
+                                &excl_bg,
+                                &folders_bg,
+                                &efus_bg,
+                            );
+                            if notify {
+                                let (t, m) = match outcome {
+                                    Ok(msg) => ("已移除监控目录".into(), msg),
+                                    Err(err) => ("移除目录失败".into(), err),
+                                };
+                                ops_bg.lock().push_back((t, m));
+                                post_ui(hwnd_raw, WM_APP_OP_DONE);
+                            }
+                            post_ui(hwnd_raw, WM_APP_INDEX_READY);
+                            true
+                        }
                         WorkerCmd::LoadEfu { path, notify } => {
-                            let outcome = load_efu_sync(&eng_bg, *is_svc, ipc_client, &path);
+                            let outcome = load_efu_sync(&rt_bg, *is_svc, ipc_client, &path);
+                            sync_sources_mirror(
+                                &rt_bg,
+                                *is_svc,
+                                ipc_client,
+                                &excl_bg,
+                                &folders_bg,
+                                &efus_bg,
+                            );
                             match outcome {
                                 Ok(msg) => {
                                     if notify {
@@ -339,7 +429,33 @@ impl GuiBackend {
                             }
                             true
                         }
-                        WorkerCmd::Shutdown => false,
+                        WorkerCmd::UnloadEfu { path, notify } => {
+                            let outcome = unload_efu_sync(&rt_bg, *is_svc, ipc_client, &path);
+                            sync_sources_mirror(
+                                &rt_bg,
+                                *is_svc,
+                                ipc_client,
+                                &excl_bg,
+                                &folders_bg,
+                                &efus_bg,
+                            );
+                            if notify {
+                                let (t, m) = match outcome {
+                                    Ok(msg) => ("已卸载 EFU".into(), msg),
+                                    Err(err) => ("卸载 EFU 失败".into(), err),
+                                };
+                                ops_bg.lock().push_back((t, m));
+                                post_ui(hwnd_raw, WM_APP_OP_DONE);
+                            }
+                            post_ui(hwnd_raw, WM_APP_INDEX_READY);
+                            true
+                        }
+                        WorkerCmd::Shutdown => {
+                            if let Some(rt) = rt_bg.lock().take() {
+                                rt.shutdown_and_flush();
+                            }
+                            false
+                        }
                         WorkerCmd::Search { .. } => true,
                     }
                 };
@@ -378,8 +494,7 @@ impl GuiBackend {
 
                             let next_res = if is_svc {
                                 let highlight_terms =
-                                    index_engine::CompiledQuery::parse(&params.text)
-                                        .highlight_terms;
+                                    CompiledQuery::compile(&params.spec).highlight_terms;
                                 match query_service_page_persistent(
                                     &mut ipc_client,
                                     &params,
@@ -425,14 +540,15 @@ impl GuiBackend {
                                     },
                                 }
                             } else {
-                                let ids = eng_bg.search_ids(
-                                    &params.text,
+                                let ids = eng_bg.search_ids_spec(
+                                    &params.spec,
                                     SearchOptions {
                                         offset: 0,
                                         limit: None,
                                         sort_col: params.sort_col,
                                         sort_order: params.sort_order,
                                         pinyin_enabled: params.pinyin_enabled,
+                                        ..Default::default()
                                     },
                                     &token,
                                 );
@@ -466,6 +582,7 @@ impl GuiBackend {
         let backend = Self {
             hwnd_raw,
             local_engine,
+            local_runtime,
             mode,
             latest_results,
             ready_pages,
@@ -477,12 +594,19 @@ impl GuiBackend {
             watched_folders,
             efu_files,
             tx,
-            usn_cancel,
         };
         let _ = backend.tx.send(WorkerCmd::Bootstrap {
             force_rescan: false,
         });
         backend
+    }
+
+    pub fn active_sources(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        (
+            self.exclusions.lock().clone(),
+            self.watched_folders.lock().clone(),
+            self.efu_files.lock().clone(),
+        )
     }
 
     pub fn request_search(&self, tab_id: u64, search_gen: u64, params: QueryParams) {
@@ -504,17 +628,14 @@ impl GuiBackend {
         post_ui(self.hwnd_raw, WM_APP_OP_DONE);
     }
 
-    /// Takes the latest completed `(tab_id, search_gen, results)` if present.
     pub fn take_results(&self) -> Option<(u64, u64, ActiveResults)> {
         self.latest_results.lock().take()
     }
 
-    /// Drains completed async IPC page fetches ready for UI installation.
     pub fn take_ready_pages(&self) -> Vec<ReadyPage> {
         self.ready_pages.lock().drain(..).collect()
     }
 
-    /// Drains pending background operation notifications (`AddFolder`/`LoadEfu`/async export/rename).
     pub fn take_op_notifications(&self) -> Vec<(String, String)> {
         self.op_notifications.lock().drain(..).collect()
     }
@@ -534,7 +655,6 @@ impl GuiBackend {
         }
     }
 
-    /// Returns the latest observed index revision across IPC or in-process engines.
     pub fn current_index_version(&self) -> u64 {
         if self.use_service.load(Ordering::Acquire) {
             self.known_index_version.load(Ordering::Acquire)
@@ -543,7 +663,6 @@ impl GuiBackend {
         }
     }
 
-    /// Returns `false` if a tab's local `GlobalEntryId` cache was invalidated by volume compaction or replacement.
     pub fn is_backing_valid(&self, results: &ActiveResults) -> bool {
         match &results.source {
             ResultBacking::LocalIds { volume_epochs, .. } => {
@@ -557,7 +676,6 @@ impl GuiBackend {
         }
     }
 
-    /// Lightweight index revision poll reusing a persistent `IpcClient` on `gui-live-refresh`.
     pub fn poll_index_version_persistent(
         &self,
         client_slot: &mut Option<IpcClient>,
@@ -585,7 +703,6 @@ impl GuiBackend {
         }
     }
 
-    /// Updates path exclusion rules in live shared state, the local engine, and the running service (off-thread).
     pub fn set_exclusions(&self, fragments: Vec<String>) {
         *self.exclusions.lock() = fragments.clone();
         self.local_engine.set_exclusions(ExclusionRules {
@@ -594,31 +711,44 @@ impl GuiBackend {
         let _ = self.tx.send(WorkerCmd::PushExclusions { fragments });
     }
 
-    /// Queues mounting an offline `.efu` file list onto the background worker thread.
     pub fn request_load_efu(&self, path: PathBuf, notify: bool) {
         let p_str = path.to_string_lossy().into_owned();
         {
             let mut efus = self.efu_files.lock();
-            if !efus.contains(&p_str) {
+            if !efus.iter().any(|s| s.eq_ignore_ascii_case(&p_str)) {
                 efus.push(p_str);
             }
         }
         let _ = self.tx.send(WorkerCmd::LoadEfu { path, notify });
     }
 
-    /// Queues indexing a watched folder onto the background worker thread.
+    pub fn request_unload_efu(&self, path: PathBuf, notify: bool) {
+        let p_str = path.to_string_lossy().into_owned();
+        self.efu_files
+            .lock()
+            .retain(|s| !s.eq_ignore_ascii_case(&p_str));
+        let _ = self.tx.send(WorkerCmd::UnloadEfu { path, notify });
+    }
+
     pub fn request_add_folder(&self, path: PathBuf, notify: bool) {
         let p_str = path.to_string_lossy().into_owned();
         {
             let mut folders = self.watched_folders.lock();
-            if !folders.contains(&p_str) {
+            if !folders.iter().any(|s| s.eq_ignore_ascii_case(&p_str)) {
                 folders.push(p_str);
             }
         }
         let _ = self.tx.send(WorkerCmd::AddFolder { path, notify });
     }
 
-    /// Synchronous query helper used by Voidtools `WM_COPYDATA` IPC and bulk selections.
+    pub fn request_remove_folder(&self, path: PathBuf, notify: bool) {
+        let p_str = path.to_string_lossy().into_owned();
+        self.watched_folders
+            .lock()
+            .retain(|s| !s.eq_ignore_ascii_case(&p_str));
+        let _ = self.tx.send(WorkerCmd::RemoveFolder { path, notify });
+    }
+
     pub fn sync_search(
         &self,
         params: &QueryParams,
@@ -626,14 +756,7 @@ impl GuiBackend {
         limit: usize,
     ) -> (usize, Vec<SearchRow>) {
         if self.use_service.load(Ordering::Acquire) {
-            let req = IpcRequest::Search {
-                query: params.text.clone(),
-                sort_col: params.sort_col as u8,
-                sort_desc: params.sort_order == SortOrder::Desc,
-                offset: offset as u32,
-                limit: limit.min(50_000) as u32,
-                pinyin_enabled: params.pinyin_enabled,
-            };
+            let req = params.to_ipc_search(offset as u32, limit.min(50_000) as u32);
             if let Ok(client) = IpcClient::connect(DEFAULT_PIPE_NAME, 250)
                 && let Ok(IpcResponse::SearchResult {
                     total_matches,
@@ -659,21 +782,21 @@ impl GuiBackend {
             }
             (0, Vec::new())
         } else {
-            let res = self.local_engine.search_rows(
-                &params.text,
+            let res = self.local_engine.search_rows_spec(
+                &params.spec,
                 SearchOptions {
                     offset,
                     limit: Some(limit.min(50_000)),
                     sort_col: params.sort_col,
                     sort_order: params.sort_order,
                     pinyin_enabled: params.pinyin_enabled,
+                    ..Default::default()
                 },
             );
             (res.total_matches, res.rows)
         }
     }
 
-    /// Streams unlimited search results directly to disk using `StreamExporter`.
     pub fn export_streaming(&self, params: &QueryParams, out_path: &Path) -> Result<usize, String> {
         let fmt = ExportFormat::from_path(out_path);
         if self.use_service.load(Ordering::Acquire) {
@@ -686,14 +809,7 @@ impl GuiBackend {
                 let mut restarted = false;
 
                 loop {
-                    let req = IpcRequest::Search {
-                        query: params.text.clone(),
-                        sort_col: params.sort_col as u8,
-                        sort_desc: params.sort_order == SortOrder::Desc,
-                        offset: cur_offset,
-                        limit: EXPORT_IPC_PAGE_SIZE,
-                        pinyin_enabled: params.pinyin_enabled,
-                    };
+                    let req = params.to_ipc_search(cur_offset, EXPORT_IPC_PAGE_SIZE);
                     let resp = ipc_request_with_reconnect(&mut client, &req, 2_000)
                         .ok_or_else(|| "无法连接到后台服务 everything-svc".to_string())?;
                     match resp {
@@ -742,14 +858,15 @@ impl GuiBackend {
                 return exp.finish().map_err(|e| e.to_string());
             }
         } else {
-            let res = self.local_engine.search_ids(
-                &params.text,
+            let res = self.local_engine.search_ids_spec(
+                &params.spec,
                 SearchOptions {
                     offset: 0,
                     limit: None,
                     sort_col: params.sort_col,
                     sort_order: params.sort_order,
                     pinyin_enabled: params.pinyin_enabled,
+                    ..Default::default()
                 },
                 &QueryCancelToken::never(),
             );
@@ -800,7 +917,6 @@ impl GuiBackend {
         }
     }
 
-    /// Installs a completed async IPC page into `results`'s 8-page LRU cache.
     pub fn apply_ready_page(&self, results: &mut ActiveResults, page: ReadyPage) {
         if let ResultBacking::IpcPaged {
             pages,
@@ -833,9 +949,6 @@ impl GuiBackend {
         }
     }
 
-    /// Zero-allocation borrow helper for hot paint paths (`WM_DRAWITEM`).
-    /// For local indices, reads straight from `VolumeIndex` with zero String cloning;
-    /// for IPC paged results, serves from the 8-page LRU cache or queues an async page fetch.
     pub fn with_row_view<R>(
         &self,
         results: &mut ActiveResults,
@@ -861,7 +974,6 @@ impl GuiBackend {
                 if let Some(pos) = pages.iter().position(|(off, rows)| {
                     row_idx >= *off && row_idx < off.saturating_add(rows.len())
                 }) {
-                    // Promote hit page to MRU back.
                     let entry = pages.remove(pos)?;
                     let local_i = row_idx - entry.0;
                     let res = entry.1.get(local_i).map(|r| {
@@ -901,8 +1013,6 @@ impl GuiBackend {
         }
     }
 
-    /// Resolves a materialized `SearchRow` without blocking the UI thread on IPC page misses
-    /// (queues async prefetch for preview probing during rapid selection changes).
     pub fn get_row_nonblocking(
         &self,
         results: &mut ActiveResults,
@@ -948,9 +1058,6 @@ impl GuiBackend {
         }
     }
 
-    /// Resolves a materialized `SearchRow` for explicit user actions (open, reveal, drag, copy,
-    /// rename, delete, properties). On an IPC LRU cache miss, synchronously fetches the single
-    /// missing page and caches it so off-cache rows are never silently dropped.
     pub fn get_row(&self, results: &mut ActiveResults, row_idx: usize) -> Option<SearchRow> {
         match &mut results.source {
             ResultBacking::LocalIds { ids, volume_epochs } => {
@@ -1044,16 +1151,37 @@ impl GuiBackend {
     }
 
     pub fn shutdown(&self) {
-        if let Some(handle) = self.usn_cancel.lock().take() {
-            handle.cancel();
+        if let Some(rt) = self.local_runtime.lock().take() {
+            rt.shutdown_and_flush();
         }
         let _ = self.tx.send(WorkerCmd::Shutdown);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_local_test(engine: MultiVolumeEngine) -> Self {
+        let (tx, _rx) = mpsc::channel();
+        Self {
+            hwnd_raw: 0,
+            local_engine: engine,
+            local_runtime: Arc::new(Mutex::new(None)),
+            mode: Arc::new(Mutex::new(ModeInfo::DirectNtfs { volumes: 1 })),
+            latest_results: Arc::new(Mutex::new(None)),
+            ready_pages: Arc::new(Mutex::new(VecDeque::new())),
+            in_flight_pages: Arc::new(Mutex::new(HashSet::new())),
+            op_notifications: Arc::new(Mutex::new(VecDeque::new())),
+            use_service: Arc::new(AtomicBool::new(false)),
+            known_index_version: Arc::new(AtomicU64::new(1)),
+            exclusions: Arc::new(Mutex::new(Vec::new())),
+            watched_folders: Arc::new(Mutex::new(Vec::new())),
+            efu_files: Arc::new(Mutex::new(Vec::new())),
+            tx,
+        }
     }
 }
 
 fn ipc_failure_backoff(consecutive_failures: u32) -> Duration {
     let shift = consecutive_failures.saturating_sub(1).min(4);
-    Duration::from_millis(250u64 << shift) // 250ms, 500ms, 1s, 2s, 4s
+    Duration::from_millis(250u64 << shift)
 }
 
 pub fn post_ui(hwnd_raw: usize, msg: u32) {
@@ -1080,8 +1208,35 @@ fn ipc_request_with_reconnect(
     Some(resp)
 }
 
+fn sync_sources_mirror(
+    rt_slot: &Arc<Mutex<Option<Arc<IndexRuntime>>>>,
+    is_svc: bool,
+    ipc_client: &mut Option<IpcClient>,
+    excl_slot: &Arc<Mutex<Vec<String>>>,
+    folders_slot: &Arc<Mutex<Vec<String>>>,
+    efus_slot: &Arc<Mutex<Vec<String>>>,
+) {
+    if is_svc {
+        if let Some(IpcResponse::Sources {
+            exclusions,
+            folders,
+            efu_files,
+        }) = ipc_request_with_reconnect(ipc_client, &IpcRequest::GetSources, 250)
+        {
+            *excl_slot.lock() = exclusions;
+            *folders_slot.lock() = folders;
+            *efus_slot.lock() = efu_files;
+        }
+    } else if let Some(rt) = rt_slot.lock().clone() {
+        let snap = rt.sources_snapshot();
+        *excl_slot.lock() = snap.exclusions;
+        *folders_slot.lock() = snap.folders;
+        *efus_slot.lock() = snap.efu_files;
+    }
+}
+
 fn add_folder_sync(
-    engine: &MultiVolumeEngine,
+    rt_slot: &Arc<Mutex<Option<Arc<IndexRuntime>>>>,
     is_svc: bool,
     ipc_client: &mut Option<IpcClient>,
     path: &Path,
@@ -1100,18 +1255,47 @@ fn add_folder_sync(
             IpcResponse::Error { message } => Err(message),
             other => Err(format!("unexpected response: {other:?}")),
         }
+    } else if let Some(rt) = rt_slot.lock().clone() {
+        let (canon, n) = rt.add_folder(path)?;
+        Ok(format!("已索引目录 {}（{} 个对象）", canon.display(), n))
     } else {
-        let guid = folder_volume_guid(path);
-        let vol_idx = engine.allocate_volume_id_for_guid(&guid);
-        let idx = scan_directory_tree(path, vol_idx, None).map_err(|e| e.to_string())?;
-        let n = idx.live_len();
-        engine.upsert_volume(idx);
-        Ok(format!("已索引目录 {}（{} 个对象）", path.display(), n))
+        Err("本地索引运行时未初始化".into())
+    }
+}
+
+fn remove_folder_sync(
+    rt_slot: &Arc<Mutex<Option<Arc<IndexRuntime>>>>,
+    is_svc: bool,
+    ipc_client: &mut Option<IpcClient>,
+    path: &Path,
+) -> Result<String, String> {
+    if is_svc {
+        let resp = ipc_request_with_reconnect(
+            ipc_client,
+            &IpcRequest::RemoveFolder {
+                path: path.to_string_lossy().into_owned(),
+            },
+            300,
+        )
+        .ok_or_else(|| "无法连接到后台服务 everything-svc".to_string())?;
+        match resp {
+            IpcResponse::Ack { message } => Ok(message),
+            IpcResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected response: {other:?}")),
+        }
+    } else if let Some(rt) = rt_slot.lock().clone() {
+        if rt.remove_folder(path) {
+            Ok(format!("已移除监控目录 {}", path.display()))
+        } else {
+            Err(format!("未找到目录源 {}", path.display()))
+        }
+    } else {
+        Err("本地索引运行时未初始化".into())
     }
 }
 
 fn load_efu_sync(
-    engine: &MultiVolumeEngine,
+    rt_slot: &Arc<Mutex<Option<Arc<IndexRuntime>>>>,
     is_svc: bool,
     ipc_client: &mut Option<IpcClient>,
     path: &Path,
@@ -1130,13 +1314,42 @@ fn load_efu_sync(
             IpcResponse::Error { message } => Err(message),
             other => Err(format!("unexpected response: {other:?}")),
         }
-    } else {
-        let guid = format!("efu:{}", path.display());
-        let vol_idx = engine.allocate_volume_id_for_guid(&guid);
-        let idx = import_efu(path, vol_idx).map_err(|e| e.to_string())?;
-        let n = idx.live_len();
-        engine.upsert_volume(idx);
+    } else if let Some(rt) = rt_slot.lock().clone() {
+        let (_, n) = rt.load_efu(path)?;
         Ok(format!("已加载 {n} 条 EFU 记录"))
+    } else {
+        Err("本地索引运行时未初始化".into())
+    }
+}
+
+fn unload_efu_sync(
+    rt_slot: &Arc<Mutex<Option<Arc<IndexRuntime>>>>,
+    is_svc: bool,
+    ipc_client: &mut Option<IpcClient>,
+    path: &Path,
+) -> Result<String, String> {
+    if is_svc {
+        let resp = ipc_request_with_reconnect(
+            ipc_client,
+            &IpcRequest::UnloadEfu {
+                path: path.to_string_lossy().into_owned(),
+            },
+            300,
+        )
+        .ok_or_else(|| "无法连接到后台服务 everything-svc".to_string())?;
+        match resp {
+            IpcResponse::Ack { message } => Ok(message),
+            IpcResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected response: {other:?}")),
+        }
+    } else if let Some(rt) = rt_slot.lock().clone() {
+        if rt.unload_efu(path) {
+            Ok(format!("已卸载 EFU {}", path.display()))
+        } else {
+            Err(format!("未找到 EFU 源 {}", path.display()))
+        }
+    } else {
+        Err("本地索引运行时未初始化".into())
     }
 }
 
@@ -1147,14 +1360,7 @@ fn query_service_page_persistent(
     limit: usize,
     connect_timeout_ms: u32,
 ) -> Option<(usize, u64, u64, Vec<SearchRow>)> {
-    let req = IpcRequest::Search {
-        query: params.text.clone(),
-        sort_col: params.sort_col as u8,
-        sort_desc: params.sort_order == SortOrder::Desc,
-        offset: offset as u32,
-        limit: limit as u32,
-        pinyin_enabled: params.pinyin_enabled,
-    };
+    let req = params.to_ipc_search(offset as u32, limit as u32);
     let IpcResponse::SearchResult {
         index_version,
         total_matches,
@@ -1182,43 +1388,67 @@ fn query_service_page_persistent(
     Some((total_matches as usize, elapsed_us, index_version, page_rows))
 }
 
+type SyncedSources = (Vec<String>, Vec<String>, Vec<String>);
+
 #[allow(clippy::too_many_arguments)]
 fn bootstrap_backend(
     engine: &MultiVolumeEngine,
+    rt_slot: &Arc<Mutex<Option<Arc<IndexRuntime>>>>,
     mode: &Arc<Mutex<ModeInfo>>,
     known_index_version: &Arc<AtomicU64>,
-    usn_cancel_slot: &Arc<Mutex<Option<UsnCancelHandle>>>,
     force_rescan: bool,
     live_exclusions: &[String],
     saved_folders: &[String],
     saved_efus: &[String],
-) -> (bool, Option<IpcClient>) {
-    // Always cancel any prior generation's USN watcher threads before re-bootstrapping.
-    if let Some(old_cancel) = usn_cancel_slot.lock().take() {
-        old_cancel.cancel();
+) -> (bool, Option<IpcClient>, Option<SyncedSources>) {
+    if let Some(old_rt) = rt_slot.lock().take() {
+        old_rt.shutdown_and_flush();
     }
 
     if let Ok(client) = IpcClient::connect_default() {
         if force_rescan {
             let _ = client.request(&IpcRequest::RescanAll);
         }
-        let _ = client.request(&IpcRequest::SetExclusions {
-            fragments: live_exclusions.to_vec(),
-        });
-        for folder in saved_folders {
-            let p = Path::new(folder);
-            if p.exists() {
-                let _ = client.request(&IpcRequest::AddFolder {
-                    path: folder.clone(),
-                });
+
+        // Source-of-truth convergence: adopt service sources when populated; migrate local config only once if service is empty.
+        let mut adopted: Option<SyncedSources> = None;
+        if let Ok(IpcResponse::Sources {
+            exclusions,
+            folders,
+            efu_files,
+        }) = client.request(&IpcRequest::GetSources)
+        {
+            if exclusions.is_empty() && folders.is_empty() && efu_files.is_empty() {
+                if !live_exclusions.is_empty() {
+                    let _ = client.request(&IpcRequest::SetExclusions {
+                        fragments: live_exclusions.to_vec(),
+                    });
+                }
+                for folder in saved_folders {
+                    if Path::new(folder).exists() {
+                        let _ = client.request(&IpcRequest::AddFolder {
+                            path: folder.clone(),
+                        });
+                    }
+                }
+                for efu in saved_efus {
+                    if Path::new(efu).exists() {
+                        let _ = client.request(&IpcRequest::LoadEfu { path: efu.clone() });
+                    }
+                }
+                if let Ok(IpcResponse::Sources {
+                    exclusions: se,
+                    folders: sf,
+                    efu_files: sefu,
+                }) = client.request(&IpcRequest::GetSources)
+                {
+                    adopted = Some((se, sf, sefu));
+                }
+            } else {
+                adopted = Some((exclusions, folders, efu_files));
             }
         }
-        for efu in saved_efus {
-            let p = Path::new(efu);
-            if p.exists() {
-                let _ = client.request(&IpcRequest::LoadEfu { path: efu.clone() });
-            }
-        }
+
         if let Ok(IpcResponse::Pong {
             service_pid,
             total_entries,
@@ -1233,124 +1463,76 @@ fn bootstrap_backend(
                 volumes: volume_count,
                 entries: total_entries,
             };
-            return (true, Some(client));
+            return (true, Some(client), adopted);
         }
     }
 
-    engine.set_exclusions(ExclusionRules {
-        excluded_path_fragments: live_exclusions.to_vec(),
-    });
-
+    // Standalone local fallback powered by unified `IndexRuntime`.
     let cache_dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("rust-everything")
         .join("cache");
-    let _ = std::fs::create_dir_all(&cache_dir);
-
-    let generation_cancel = UsnCancelHandle::new().ok();
-    if let Some(ref h) = generation_cancel {
-        *usn_cancel_slot.lock() = Some(h.clone());
-    }
-
-    let mut ntfs_ok = 0usize;
-    if let Ok(vols) = enumerate_ntfs_volumes() {
-        for vid in vols {
-            if let Ok(vol) = NtfsVolume::open(&vid.mount_point) {
-                let db_path = cache_dir.join(format!(
-                    "vol_{}_{:08x}.db",
-                    vid.mount_point.trim_end_matches(':'),
-                    vid.serial_number
-                ));
-
-                let assigned_id = engine.allocate_volume_id_for_guid(&vid.volume_guid);
-                let mut loaded_opt = None;
-                if !force_rescan
-                    && db_path.exists()
-                    && let Ok((mut loaded, _)) = load_snapshot(&db_path)
-                    && loaded.identity().volume_guid == vid.volume_guid
-                    && let (Some(jid), Some(usn)) = (loaded.usn_journal_id(), loaded.last_usn())
-                    && let Ok((next_usn, recs)) = vol.read_usn_delta(jid, usn)
-                {
-                    let changes = normalize_usn_records(&recs);
-                    if loaded.apply_usn_changes(&changes, Some(next_usn)).is_ok() {
-                        loaded.set_volume_id(assigned_id);
-                        loaded_opt = Some(loaded);
-                    }
-                }
-
-                let idx_opt = loaded_opt.or_else(|| {
-                    let scan = vol.scan_mft_raw(MftAssembleOptions::default()).ok()?;
-                    let mut idx = VolumeIndex::from_mft_entries(
-                        scan.identity,
-                        scan.usn_anchor,
-                        scan.entries,
-                        assigned_id,
-                    )
-                    .ok()?;
-                    let _ = save_snapshot(&mut idx, &db_path);
-                    Some(idx)
-                });
-
-                if let Some(idx) = idx_opt {
-                    let mount = idx.identity().mount_point.clone();
-                    let jid_opt = idx.usn_journal_id();
-                    let usn_opt = idx.last_usn();
-                    engine.upsert_volume(idx);
-                    ntfs_ok += 1;
-
-                    if let (Some(jid), Some(usn), Some(c_w)) =
-                        (jid_opt, usn_opt, generation_cancel.clone())
-                    {
-                        let eng_w = engine.clone();
-                        let drv = mount.clone();
-                        let _ = std::thread::Builder::new()
-                            .name(format!("gui-usn-{drv}"))
-                            .spawn(move || {
-                                if let Ok(v) = NtfsVolume::open(&drv) {
-                                    let mut normalizer = UsnNormalizer::new();
-                                    let _ = v.watch_usn_journal(jid, usn, c_w, |next, recs| {
-                                        let ch = normalizer.normalize_batch(&recs);
-                                        if !ch.is_empty() {
-                                            eng_w.with_volume_mut(&drv, |vi| {
-                                                let _ = vi.apply_usn_changes(&ch, Some(next));
-                                            });
-                                        }
-                                    });
-                                }
-                            });
-                    }
-                }
-            }
+    let cancel = match UsnCancelHandle::new() {
+        Ok(c) => c,
+        Err(e) => {
+            *mode.lock() = ModeInfo::Degraded {
+                reason: e.to_string(),
+            };
+            return (false, None, None);
         }
-    }
+    };
+    let rt = match IndexRuntime::new(
+        engine.clone(),
+        cancel,
+        RuntimeOptions {
+            cache_dir: Some(cache_dir),
+            restrict_cache_dacl: false,
+            enable_checkpointing: true,
+            rescan_cooldown: Duration::from_secs(5),
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            *mode.lock() = ModeInfo::Degraded {
+                reason: e.to_string(),
+            };
+            return (false, None, None);
+        }
+    };
+
+    rt.set_exclusions(live_exclusions.to_vec());
+    let ntfs_ok = if force_rescan {
+        rt.rescan_all(true).unwrap_or(0)
+    } else {
+        rt.bootstrap_ntfs(&[])
+    };
 
     let mut extra_mounted = 0usize;
-    let mut no_ipc: Option<IpcClient> = None;
     for folder in saved_folders {
         let p = Path::new(folder);
-        if p.exists() && add_folder_sync(engine, false, &mut no_ipc, p).is_ok() {
+        if p.exists() && rt.add_folder(p).is_ok() {
             extra_mounted += 1;
         }
     }
     for efu in saved_efus {
         let p = Path::new(efu);
-        if p.exists() && load_efu_sync(engine, false, &mut no_ipc, p).is_ok() {
+        if p.exists() && rt.load_efu(p).is_ok() {
             extra_mounted += 1;
         }
     }
+    *rt_slot.lock() = Some(Arc::clone(&rt));
 
     if ntfs_ok > 0 {
         *mode.lock() = ModeInfo::DirectNtfs { volumes: ntfs_ok };
-        return (false, None);
+        return (false, None, None);
     }
 
     let user_dir = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let fallback_vid =
-        engine.allocate_volume_id_for_guid(&folder_volume_guid(Path::new(&user_dir)));
-    match scan_directory_tree(Path::new(&user_dir), fallback_vid, Some(250_000)) {
+    let fallback_vid = engine.allocate_volume_id_for_guid(&folder_volume_guid(&user_dir));
+    match scan_directory_tree(&user_dir, fallback_vid, Some(250_000)) {
         Ok(idx) => {
             engine.upsert_volume(idx);
             *mode.lock() = ModeInfo::FolderFallback {
@@ -1369,7 +1551,7 @@ fn bootstrap_backend(
             }
         }
     }
-    (false, None)
+    (false, None, None)
 }
 
 #[cfg(test)]
@@ -1393,5 +1575,53 @@ mod tests {
         };
         assert!(!matches!(m, ModeInfo::Initializing));
         assert!(m.label().contains("access denied"));
+    }
+
+    #[test]
+    fn test_query_params_to_ipc_search_preserves_flags() {
+        use index_engine::{BuiltInFilter, MatchFlags};
+        let qp = QueryParams {
+            spec: QuerySpec {
+                text: r"^foo\s+bar$".into(),
+                filter: BuiltInFilter::Document,
+                dupe_mode: DupeMode::Size,
+                flags: MatchFlags {
+                    case_sensitive: true,
+                    whole_word: true,
+                    match_path: true,
+                    is_regex: true,
+                },
+            },
+            sort_col: SortColumn::Size,
+            sort_order: SortOrder::Desc,
+            pinyin_enabled: false,
+        };
+        match qp.to_ipc_search(10, 50) {
+            IpcRequest::Search {
+                query,
+                sort_col,
+                sort_desc,
+                offset,
+                limit,
+                pinyin_enabled,
+                filter_id,
+                dupe_mode,
+                match_flags,
+            } => {
+                assert_eq!(query, r"^foo\s+bar$");
+                assert_eq!(sort_col, SortColumn::Size as u8);
+                assert!(sort_desc);
+                assert_eq!(offset, 10);
+                assert_eq!(limit, 50);
+                assert!(!pinyin_enabled);
+                assert_eq!(filter_id, BuiltInFilter::Document as u8);
+                assert_eq!(dupe_mode, 2);
+                assert_eq!(
+                    match_flags,
+                    IPC_MATCH_CASE | IPC_MATCH_WHOLE_WORD | IPC_MATCH_PATH | IPC_MATCH_REGEX
+                );
+            }
+            _ => panic!("expected Search"),
+        }
     }
 }

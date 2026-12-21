@@ -22,14 +22,17 @@ use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, HIMAGELIST, MEASUREITEMSTRUCT, ODT_MENU};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, HIMAGELIST, ImageList_GetIconSize, MEASUREITEMSTRUCT, ODT_MENU,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, DROPFILES, DefSubclassProc,
     IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, RemoveWindowSubclass,
-    SEE_MASK_INVOKEIDLIST, SHBindToParent, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_SMALLICON,
-    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHOpenFolderAndSelectItems,
-    SHParseDisplayName, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
+    SEE_MASK_INVOKEIDLIST, SHBindToParent, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_LARGEICON,
+    SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, SetWindowSubclass, ShellExecuteExW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
@@ -46,8 +49,15 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Retrieves the shared Windows System Small Icon ImageList handle for ListView (`LVM_SETIMAGELIST`).
-pub fn system_small_image_list() -> HIMAGELIST {
+/// Retrieves the shared Windows System ImageList handle and icon dimensions for the target DPI.
+/// Switches to large (32px) icons when `dpi >= 144` (150%+) and keeps small (16px) icons below.
+pub fn system_image_list_for_dpi(dpi: u32) -> (HIMAGELIST, i32, i32) {
+    let large = dpi >= 144;
+    let size_flag = if large {
+        SHGFI_LARGEICON
+    } else {
+        SHGFI_SMALLICON
+    };
     let mut sfi = SHFILEINFOW::default();
     // SAFETY: Queries system image list handle without touching disk (`SHGFI_USEFILEATTRIBUTES`).
     let raw = unsafe {
@@ -56,27 +66,51 @@ pub fn system_small_image_list() -> HIMAGELIST {
             FILE_ATTRIBUTE_NORMAL,
             Some(&mut sfi),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+            SHGFI_SYSICONINDEX | size_flag | SHGFI_USEFILEATTRIBUTES,
         )
     };
-    HIMAGELIST(raw as isize)
+    let il = HIMAGELIST(raw as isize);
+    let fallback = if large { 32 } else { 16 };
+    if il.is_invalid() {
+        return (il, fallback, fallback);
+    }
+    let mut w = 0i32;
+    let mut h = 0i32;
+    let ok = unsafe { ImageList_GetIconSize(il, Some(&mut w), Some(&mut h)).as_bool() };
+    if ok && w > 0 && h > 0 {
+        (il, w, h)
+    } else {
+        (il, fallback, fallback)
+    }
 }
 
 /// Zero-disk-I/O extension-keyed system icon index cache for 60/120fps Virtual ListView scrolling.
 pub struct IconCache {
+    large_icons: bool,
     folder_icon: i32,
     default_file_icon: i32,
     by_ext: HashMap<String, i32>,
 }
 
 impl IconCache {
-    pub fn new() -> Self {
-        let folder_icon = query_sys_icon_index("folder", true);
-        let default_file_icon = query_sys_icon_index("file", false);
+    pub fn new_for_dpi(dpi: u32) -> Self {
+        let large_icons = dpi >= 144;
+        let folder_icon = query_sys_icon_index("folder", true, large_icons);
+        let default_file_icon = query_sys_icon_index("file", false, large_icons);
         Self {
+            large_icons,
             folder_icon,
             default_file_icon,
             by_ext: HashMap::with_capacity(128),
+        }
+    }
+
+    pub fn set_large_icons(&mut self, large: bool) {
+        if self.large_icons != large {
+            self.large_icons = large;
+            self.by_ext.clear();
+            self.folder_icon = query_sys_icon_index("folder", true, large);
+            self.default_file_icon = query_sys_icon_index("file", false, large);
         }
     }
 
@@ -106,7 +140,7 @@ impl IconCache {
             fake_buf[1..1 + raw_ext.len()].copy_from_slice(&buf[..raw_ext.len()]);
             let fake_name =
                 unsafe { std::str::from_utf8_unchecked(&fake_buf[..1 + raw_ext.len()]) };
-            let idx = query_sys_icon_index(fake_name, false);
+            let idx = query_sys_icon_index(fake_name, false, self.large_icons);
             self.by_ext.insert(ext_str.to_string(), idx);
             return idx;
         }
@@ -115,19 +149,24 @@ impl IconCache {
             return idx;
         }
         let fake_name = format!("f{ext}");
-        let idx = query_sys_icon_index(&fake_name, false);
+        let idx = query_sys_icon_index(&fake_name, false, self.large_icons);
         self.by_ext.insert(ext, idx);
         idx
     }
 }
 
-fn query_sys_icon_index(pseudo_name: &str, is_dir: bool) -> i32 {
+fn query_sys_icon_index(pseudo_name: &str, is_dir: bool, large: bool) -> i32 {
     let wide = to_wide_null(pseudo_name);
     let mut sfi = SHFILEINFOW::default();
     let attrs = if is_dir {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
         FILE_ATTRIBUTE_NORMAL
+    };
+    let size_flag = if large {
+        SHGFI_LARGEICON
+    } else {
+        SHGFI_SMALLICON
     };
     // SAFETY: Pure attribute lookup (`SHGFI_USEFILEATTRIBUTES`), zero disk I/O.
     let res = unsafe {
@@ -136,7 +175,7 @@ fn query_sys_icon_index(pseudo_name: &str, is_dir: bool) -> i32 {
             attrs,
             Some(&mut sfi),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+            SHGFI_SYSICONINDEX | size_flag | SHGFI_USEFILEATTRIBUTES,
         )
     };
     if res != 0 { sfi.iIcon } else { -1 }

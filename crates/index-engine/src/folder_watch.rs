@@ -63,7 +63,8 @@ fn extract_win32_file_attributes(_meta: &std::fs::Metadata, is_dir: bool, is_sym
 
 fn canonical_folder_mount_point(root: &Path) -> String {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let root_str = strip_verbatim_prefix(&canonical.to_string_lossy());
+    let lossy = canonical.to_string_lossy();
+    let root_str = crate::util::strip_verbatim_prefix(&lossy);
     root_str.trim_end_matches(['\\', '/']).to_string()
 }
 
@@ -174,16 +175,6 @@ pub fn scan_directory_tree(
     };
 
     VolumeIndex::from_mft_entries(identity, None, entries, volume_id)
-}
-
-fn strip_verbatim_prefix(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        s.to_string()
-    }
 }
 
 /// Normalizes a watch root path so bare Windows drive letters like `"C:"` become `"C:\"`

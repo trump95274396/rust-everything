@@ -2,8 +2,9 @@ use crate::arena::{MAX_CHUNKS, NameArena, NameLoc};
 use crate::error::{EngineError, Result};
 use crate::store::{
     ExclusionCacheSlot, FLAG_HAS_CASED_UNICODE, FLAG_IS_ASCII, FrnLookup, HotEntry, NO_PARENT,
-    VolumeIndex, has_cased_unicode,
+    SparsePinyinMasks, VolumeIndex, has_cased_unicode,
 };
+use crate::util::atomic_replace_file;
 use ntfs_core::{MFT_RECORD_ROOT, VolumeIdentity};
 use std::collections::HashSet;
 use std::fs::File;
@@ -103,26 +104,34 @@ fn make_tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(tmp_os)
 }
 
-/// Phase 1 (under index write lock): compact if needed and capture serialized payload bytes.
-pub fn prepare_snapshot(index: &mut VolumeIndex) -> Result<PreparedSnapshot> {
-    if index.deleted_count > 0
-        || !index.dirty_sorted_ids.is_empty()
-        || index.sorted_prefix_len != index.hot.len()
-    {
-        index.compact_and_resort()?;
+/// Phase 1 (under shared read lock when already compacted): capture serialized payload bytes.
+pub fn prepare_snapshot_clean(index: &VolumeIndex) -> Result<PreparedSnapshot> {
+    if index.needs_compaction() {
+        return Err(EngineError::InvalidSnapshot(
+            "cannot prepare snapshot from uncompacted index under read lock",
+        ));
     }
 
     let est = index.arena.used_bytes() + index.hot.len() * BYTES_PER_ENTRY_RECORD + 256;
-    let mut payload = Vec::with_capacity(est);
-    let mut sink = CrcCountingWriter::new(&mut payload);
-    encode_payload(index, &mut sink)?;
-    let (_, uncompressed_bytes, payload_crc) = sink.finish();
+    let payload = Vec::with_capacity(est);
+    let mut bw = BufWriter::with_capacity(64 * 1024, CrcCountingWriter::new(payload));
+    encode_payload(index, &mut bw)?;
+    let crc_writer = bw.into_inner().map_err(|e| e.into_error())?;
+    let (payload, uncompressed_bytes, payload_crc) = crc_writer.finish();
     Ok(PreparedSnapshot {
         payload,
         entries: index.live_len(),
         uncompressed_bytes,
         payload_crc,
     })
+}
+
+/// Phase 1 (under index write lock): compact if needed and capture serialized payload bytes.
+pub fn prepare_snapshot(index: &mut VolumeIndex) -> Result<PreparedSnapshot> {
+    if index.needs_compaction() {
+        index.compact_and_resort()?;
+    }
+    prepare_snapshot_clean(index)
 }
 
 /// Phase 2 (lock-free): LZ4-compress a prepared payload directly to `.tmp`, rewrite header, fsync, and atomically replace.
@@ -153,7 +162,7 @@ pub fn write_prepared_snapshot(snap: PreparedSnapshot, path: &Path) -> Result<Sn
         file.write_all(&header)?;
         file.sync_all()?;
         drop(file);
-        atomic_replace(&tmp_path, path)?;
+        atomic_replace_file(&tmp_path, path)?;
         Ok(compressed_bytes)
     })();
     let compressed_bytes = match write_res {
@@ -212,7 +221,7 @@ pub fn save_snapshot(index: &mut VolumeIndex, path: &Path) -> Result<SnapshotIoS
         file.write_all(&header)?;
         file.sync_all()?;
         drop(file);
-        atomic_replace(&tmp_path, path)?;
+        atomic_replace_file(&tmp_path, path)?;
         Ok((uncompressed_bytes, compressed_bytes))
     })();
 
@@ -364,27 +373,64 @@ fn encode_payload<W: Write>(index: &VolumeIndex, out: &mut W) -> Result<()> {
         out.write_all(&h.name_loc.0.to_le_bytes())?;
         out.write_all(&h.meta_pack.to_le_bytes())?;
     }
-    for &p in &index.parents {
-        out.write_all(&p.to_le_bytes())?;
-    }
-    for &r in &index.frn_records {
-        out.write_all(&r.to_le_bytes())?;
-    }
-    for &s in &index.frn_seqs {
-        out.write_all(&s.to_le_bytes())?;
-    }
+    write_u32_slice_le(out, &index.parents)?;
+    write_u32_slice_le(out, &index.frn_records)?;
+    write_u16_slice_le(out, &index.frn_seqs)?;
+    let mut sz_buf = [0u8; 4096];
+    let mut sz_pos = 0usize;
     for (i, &sz) in index.sizes.iter().enumerate() {
         let raw_sz = if index.hot[i].is_dir() { 0 } else { sz };
-        out.write_all(&raw_sz.to_le_bytes())?;
+        sz_buf[sz_pos..sz_pos + 8].copy_from_slice(&raw_sz.to_le_bytes());
+        sz_pos += 8;
+        if sz_pos == sz_buf.len() {
+            out.write_all(&sz_buf)?;
+            sz_pos = 0;
+        }
     }
-    for &mt in &index.mtimes {
-        out.write_all(&mt.to_le_bytes())?;
+    if sz_pos > 0 {
+        out.write_all(&sz_buf[..sz_pos])?;
     }
-    for &ct in &index.ctimes {
-        out.write_all(&ct.to_le_bytes())?;
+    write_i64_slice_le(out, &index.mtimes)?;
+    write_i64_slice_le(out, &index.ctimes)?;
+    write_u32_slice_le(out, &index.file_attrs)?;
+    Ok(())
+}
+
+fn write_u32_slice_le<W: Write>(out: &mut W, vals: &[u32]) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    for chunk in vals.chunks(buf.len() / 4) {
+        let mut off = 0usize;
+        for &v in chunk {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        out.write_all(&buf[..off])?;
     }
-    for &fa in &index.file_attrs {
-        out.write_all(&fa.to_le_bytes())?;
+    Ok(())
+}
+
+fn write_u16_slice_le<W: Write>(out: &mut W, vals: &[u16]) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    for chunk in vals.chunks(buf.len() / 2) {
+        let mut off = 0usize;
+        for &v in chunk {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+            off += 2;
+        }
+        out.write_all(&buf[..off])?;
+    }
+    Ok(())
+}
+
+fn write_i64_slice_le<W: Write>(out: &mut W, vals: &[i64]) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    for chunk in vals.chunks(buf.len() / 8) {
+        let mut off = 0usize;
+        for &v in chunk {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            off += 8;
+        }
+        out.write_all(&buf[..off])?;
     }
     Ok(())
 }
@@ -580,7 +626,7 @@ fn decode_payload(buf: &[u8]) -> Result<VolumeIndex> {
         file_attrs,
         child_counts: Vec::new(),
         depths: Vec::new(),
-        pinyin_masks: Vec::new(),
+        pinyin_masks: SparsePinyinMasks::default(),
         root_entry_id,
         sorted_prefix_len,
         dirty_sorted_ids: HashSet::new(),
@@ -657,33 +703,6 @@ impl<'a> CursorSlice<'a> {
             .map(|s| s.to_string())
             .map_err(|_| EngineError::InvalidSnapshot("invalid UTF-8 string in snapshot"))
     }
-}
-
-#[cfg(windows)]
-fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    use windows::core::PCWSTR;
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src_w.as_ptr()),
-            PCWSTR(dst_w.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::rename(src, dst)?;
-    Ok(())
 }
 
 #[cfg(test)]

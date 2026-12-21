@@ -1,3 +1,4 @@
+use crate::util::{atomic_write_file, escape_ini_val, unescape_ini_val};
 use std::path::{Path, PathBuf};
 
 /// Saved user bookmark matching Voidtools Everything Bookmarks.
@@ -244,23 +245,7 @@ impl AppConfig {
             ));
         }
 
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_os);
-        let write_res: std::io::Result<()> = (|| {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp_path)?;
-            file.write_all(out.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            atomic_replace_file(&tmp_path, path)?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        Ok(())
+        atomic_write_file(path, out.as_bytes())
     }
 
     pub fn push_history(&mut self, query: &str) {
@@ -271,53 +256,6 @@ impl AppConfig {
         self.search_history.retain(|h| !h.eq_ignore_ascii_case(q));
         self.search_history.insert(0, q.to_string());
         self.search_history.truncate(40);
-    }
-}
-
-/// Percent-escapes delimiter/control characters (`%`, `|`, `;`, `\r`, `\n`) without disturbing
-/// Windows backslashes (keeping backward compatibility with existing config files).
-fn escape_ini_val(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            '|' => out.push_str("%7C"),
-            ';' => out.push_str("%3B"),
-            '\r' => out.push_str("%0D"),
-            '\n' => out.push_str("%0A"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// Reverses `escape_ini_val`, leaving unrecognized `%` sequences untouched for legacy configs.
-fn unescape_ini_val(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -335,32 +273,6 @@ fn split_semi_escaped(v: &str) -> Vec<String> {
         .map(|s| unescape_ini_val(s.trim()))
         .filter(|s| !s.is_empty())
         .collect()
-}
-
-#[cfg(windows)]
-fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    use windows::core::PCWSTR;
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: Null-terminated UTF-16 source and destination paths remain live for `MoveFileExW`.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src_w.as_ptr()),
-            PCWSTR(dst_w.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }
-    .map_err(|e| std::io::Error::other(e.to_string()))
-}
-
-#[cfg(not(windows))]
-fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(src, dst)
 }
 
 #[cfg(test)]

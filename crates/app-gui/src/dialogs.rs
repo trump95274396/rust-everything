@@ -112,12 +112,16 @@ const ID_OPT_COL_ATTR: usize = 4107;
 const ID_OPT_EXCL: usize = 4108;
 const ID_OPT_ADD_FOLDER: usize = 4109;
 const ID_OPT_LOAD_EFU: usize = 4110;
+const ID_OPT_SOURCES_LIST: usize = 4111;
+const ID_OPT_REMOVE_SOURCE: usize = 4112;
 
 /// Committed output of the Options dialog (returned only when the user clicks Save).
 pub struct OptionsResult {
     pub config: AppConfig,
     pub added_folders: Vec<PathBuf>,
     pub added_efus: Vec<PathBuf>,
+    pub removed_folders: Vec<PathBuf>,
+    pub removed_efus: Vec<PathBuf>,
     pub startup_enabled: bool,
 }
 
@@ -125,6 +129,10 @@ struct OptionsState {
     cfg: AppConfig,
     staged_folders: Vec<PathBuf>,
     staged_efus: Vec<PathBuf>,
+    removed_folders: Vec<PathBuf>,
+    removed_efus: Vec<PathBuf>,
+    /// `(is_folder, path_string)` aligned 1:1 with `list_sources` rows.
+    source_items: Vec<(bool, String)>,
     palette: ThemePalette,
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
@@ -137,9 +145,49 @@ struct OptionsState {
     chk_col_dc: HWND,
     chk_col_attr: HWND,
     edit_excl: HWND,
+    list_sources: HWND,
     lbl_staged: HWND,
     result: Option<OptionsResult>,
     done: bool,
+}
+
+impl OptionsState {
+    fn format_summary(&self) -> String {
+        format!(
+            "已配置：{} 个目录（+{} / -{}）、{} 个 EFU（+{} / -{}），点击「保存并应用」生效",
+            self.cfg.watched_folders.len(),
+            self.staged_folders.len(),
+            self.removed_folders.len(),
+            self.cfg.efu_files.len(),
+            self.staged_efus.len(),
+            self.removed_efus.len(),
+        )
+    }
+
+    fn update_summary_label(&self) {
+        let w = to_wide_null(&self.format_summary());
+        unsafe {
+            let _ = SetWindowTextW(self.lbl_staged, PCWSTR(w.as_ptr()));
+        }
+    }
+
+    fn append_source_row(&mut self, is_folder: bool, path: &str) {
+        let label = if is_folder {
+            format!("[目录] {path}")
+        } else {
+            format!("[EFU] {path}")
+        };
+        let lw = to_wide_null(&label);
+        unsafe {
+            SendMessageW(
+                self.list_sources,
+                LB_ADDSTRING,
+                None,
+                Some(LPARAM(lw.as_ptr() as isize)),
+            );
+        }
+        self.source_items.push((is_folder, path.to_string()));
+    }
 }
 
 impl Drop for OptionsState {
@@ -181,7 +229,7 @@ pub fn show_options_dialog(
         let _ = RegisterClassExW(&wc);
 
         let w_px = sc(560);
-        let h_px = sc(515);
+        let h_px = sc(605);
         let (x_px, y_px) = centered_over(parent, w_px, h_px);
 
         let dlg = CreateWindowExW(
@@ -209,6 +257,9 @@ pub fn show_options_dialog(
             cfg: initial_cfg.clone(),
             staged_folders: Vec::new(),
             staged_efus: Vec::new(),
+            removed_folders: Vec::new(),
+            removed_efus: Vec::new(),
+            source_items: Vec::new(),
             palette,
             bg_brush,
             input_brush,
@@ -221,6 +272,7 @@ pub fn show_options_dialog(
             chk_col_dc: HWND::default(),
             chk_col_attr: HWND::default(),
             edit_excl: HWND::default(),
+            list_sources: HWND::default(),
             lbl_staged: HWND::default(),
             result: None,
             done: false,
@@ -348,7 +400,7 @@ pub fn show_options_dialog(
                 sc(18),
                 sc(164),
                 sc(510),
-                sc(176),
+                sc(104),
                 Some(dlg),
                 Some(HMENU(ID_OPT_EXCL as *mut c_void)),
                 Some(hinst.into()),
@@ -362,6 +414,38 @@ pub fn show_options_dialog(
                 Some(LPARAM(1)),
             );
 
+            add_lbl(
+                dlg,
+                hinst.into(),
+                font,
+                "已挂载的监控文件夹与离线 EFU 列表：",
+                sc(18),
+                sc(278),
+                sc(510),
+                sc(22),
+            );
+            let list_sources = CreateWindowExW(
+                Default::default(),
+                w!("LISTBOX"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(0x0001),
+                sc(18),
+                sc(302),
+                sc(510),
+                sc(126),
+                Some(dlg),
+                Some(HMENU(ID_OPT_SOURCES_LIST as *mut c_void)),
+                Some(hinst.into()),
+                None,
+            )
+            .ok()?;
+            SendMessageW(
+                list_sources,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+
             add_btn(
                 dlg,
                 hinst.into(),
@@ -369,7 +453,7 @@ pub fn show_options_dialog(
                 "添加监控文件夹...",
                 ID_OPT_ADD_FOLDER,
                 sc(18),
-                sc(354),
+                sc(440),
                 sc(152),
                 sc(32),
                 false,
@@ -381,14 +465,26 @@ pub fn show_options_dialog(
                 "导入 .efu 文件列表...",
                 ID_OPT_LOAD_EFU,
                 sc(180),
-                sc(354),
+                sc(440),
                 sc(166),
+                sc(32),
+                false,
+            )?;
+            add_btn(
+                dlg,
+                hinst.into(),
+                font,
+                "移除选中源",
+                ID_OPT_REMOVE_SOURCE,
+                sc(356),
+                sc(440),
+                sc(172),
                 sc(32),
                 false,
             )?;
 
             let summary = format!(
-                "已配置：{} 个目录、{} 个 EFU（新增项将在点击「保存并应用」后后台加载）",
+                "已配置：{} 个目录、{} 个 EFU（点击「保存并应用」生效）",
                 initial_cfg.watched_folders.len(),
                 initial_cfg.efu_files.len()
             );
@@ -398,7 +494,7 @@ pub fn show_options_dialog(
                 font,
                 &summary,
                 sc(18),
-                sc(394),
+                sc(482),
                 sc(510),
                 sc(22),
             )?;
@@ -410,7 +506,7 @@ pub fn show_options_dialog(
                 "保存并应用",
                 ID_OPT_SAVE,
                 sc(332),
-                sc(426),
+                sc(514),
                 sc(100),
                 sc(32),
                 true,
@@ -422,7 +518,7 @@ pub fn show_options_dialog(
                 "取消",
                 ID_OPT_CANCEL,
                 sc(442),
-                sc(426),
+                sc(514),
                 sc(86),
                 sc(32),
                 false,
@@ -437,7 +533,14 @@ pub fn show_options_dialog(
             st.chk_col_dc = chk_col_dc;
             st.chk_col_attr = chk_col_attr;
             st.edit_excl = edit_excl;
+            st.list_sources = list_sources;
             st.lbl_staged = lbl_staged;
+            for f in initial_cfg.watched_folders.iter() {
+                st.append_source_row(true, f);
+            }
+            for e in initial_cfg.efu_files.iter() {
+                st.append_source_row(false, e);
+            }
             Some(())
         })();
 
@@ -500,7 +603,7 @@ unsafe extern "system" fn options_wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             if let Ok(st) = state_rc.try_borrow() {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 unsafe {
@@ -529,32 +632,23 @@ unsafe extern "system" fn options_wnd_proc(
                 ID_OPT_ADD_FOLDER => {
                     // No RefCell borrow is held across `pick_folder_dialog` or `msg_box`!
                     if let Some(folder) = pick_folder_dialog(hwnd) {
-                        let summary_update = if let Ok(mut st) = state_rc.try_borrow_mut() {
+                        if let Ok(mut st) = state_rc.try_borrow_mut() {
                             let p_str = folder.to_string_lossy().into_owned();
-                            if !st.cfg.watched_folders.contains(&p_str) {
-                                st.cfg.watched_folders.push(p_str);
+                            st.removed_folders
+                                .retain(|p| !p.to_string_lossy().eq_ignore_ascii_case(&p_str));
+                            if !st
+                                .cfg
+                                .watched_folders
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(&p_str))
+                            {
+                                st.cfg.watched_folders.push(p_str.clone());
+                                st.append_source_row(true, &p_str);
                             }
                             if !st.staged_folders.contains(&folder) {
                                 st.staged_folders.push(folder.clone());
                             }
-                            Some((
-                                st.lbl_staged,
-                                format!(
-                                    "已配置：{} 个目录（+{} 待加载）、{} 个 EFU（+{} 待加载）",
-                                    st.cfg.watched_folders.len(),
-                                    st.staged_folders.len(),
-                                    st.cfg.efu_files.len(),
-                                    st.staged_efus.len()
-                                ),
-                            ))
-                        } else {
-                            None
-                        };
-                        if let Some((lbl, txt)) = summary_update {
-                            let w = to_wide_null(&txt);
-                            unsafe {
-                                let _ = SetWindowTextW(lbl, PCWSTR(w.as_ptr()));
-                            }
+                            st.update_summary_label();
                         }
                         msg_box(
                             hwnd,
@@ -569,32 +663,23 @@ unsafe extern "system" fn options_wnd_proc(
                 ID_OPT_LOAD_EFU => {
                     // No RefCell borrow is held across `open_efu_dialog` or `msg_box`!
                     if let Some(efu) = open_efu_dialog(hwnd) {
-                        let summary_update = if let Ok(mut st) = state_rc.try_borrow_mut() {
+                        if let Ok(mut st) = state_rc.try_borrow_mut() {
                             let p_str = efu.to_string_lossy().into_owned();
-                            if !st.cfg.efu_files.contains(&p_str) {
-                                st.cfg.efu_files.push(p_str);
+                            st.removed_efus
+                                .retain(|p| !p.to_string_lossy().eq_ignore_ascii_case(&p_str));
+                            if !st
+                                .cfg
+                                .efu_files
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(&p_str))
+                            {
+                                st.cfg.efu_files.push(p_str.clone());
+                                st.append_source_row(false, &p_str);
                             }
                             if !st.staged_efus.contains(&efu) {
                                 st.staged_efus.push(efu.clone());
                             }
-                            Some((
-                                st.lbl_staged,
-                                format!(
-                                    "已配置：{} 个目录（+{} 待加载）、{} 个 EFU（+{} 待加载）",
-                                    st.cfg.watched_folders.len(),
-                                    st.staged_folders.len(),
-                                    st.cfg.efu_files.len(),
-                                    st.staged_efus.len()
-                                ),
-                            ))
-                        } else {
-                            None
-                        };
-                        if let Some((lbl, txt)) = summary_update {
-                            let w = to_wide_null(&txt);
-                            unsafe {
-                                let _ = SetWindowTextW(lbl, PCWSTR(w.as_ptr()));
-                            }
+                            st.update_summary_label();
                         }
                         msg_box(
                             hwnd,
@@ -604,6 +689,55 @@ unsafe extern "system" fn options_wnd_proc(
                                 efu.display()
                             ),
                         );
+                    }
+                }
+                ID_OPT_REMOVE_SOURCE => {
+                    if let Ok(mut st) = state_rc.try_borrow_mut() {
+                        let sel = unsafe { SendMessageW(st.list_sources, LB_GETCURSEL, None, None).0 };
+                        if sel >= 0 && (sel as usize) < st.source_items.len() {
+                            let idx = sel as usize;
+                            let (is_folder, path_str) = st.source_items.remove(idx);
+                            unsafe {
+                                SendMessageW(st.list_sources, LB_DELETESTRING, Some(WPARAM(idx)), None);
+                            }
+                            let path_buf = PathBuf::from(&path_str);
+                            if is_folder {
+                                st.cfg
+                                    .watched_folders
+                                    .retain(|p| !p.eq_ignore_ascii_case(&path_str));
+                                let was_staged = st
+                                    .staged_folders
+                                    .iter()
+                                    .position(|p| p.to_string_lossy().eq_ignore_ascii_case(&path_str));
+                                if let Some(sp) = was_staged {
+                                    st.staged_folders.remove(sp);
+                                } else if !st
+                                    .removed_folders
+                                    .iter()
+                                    .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&path_str))
+                                {
+                                    st.removed_folders.push(path_buf);
+                                }
+                            } else {
+                                st.cfg
+                                    .efu_files
+                                    .retain(|p| !p.eq_ignore_ascii_case(&path_str));
+                                let was_staged = st
+                                    .staged_efus
+                                    .iter()
+                                    .position(|p| p.to_string_lossy().eq_ignore_ascii_case(&path_str));
+                                if let Some(sp) = was_staged {
+                                    st.staged_efus.remove(sp);
+                                } else if !st
+                                    .removed_efus
+                                    .iter()
+                                    .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&path_str))
+                                {
+                                    st.removed_efus.push(path_buf);
+                                }
+                            }
+                            st.update_summary_label();
+                        }
                     }
                 }
                 ID_OPT_SAVE => {
@@ -628,10 +762,14 @@ unsafe extern "system" fn options_wnd_proc(
                         let config = st.cfg.clone();
                         let added_folders = std::mem::take(&mut st.staged_folders);
                         let added_efus = std::mem::take(&mut st.staged_efus);
+                        let removed_folders = std::mem::take(&mut st.removed_folders);
+                        let removed_efus = std::mem::take(&mut st.removed_efus);
                         st.result = Some(OptionsResult {
                             config,
                             added_folders,
                             added_efus,
+                            removed_folders,
+                            removed_efus,
                             startup_enabled: startup,
                         });
                         st.done = true;
@@ -1371,7 +1509,7 @@ unsafe extern "system" fn adv_wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             if let Ok(st) = state_rc.try_borrow() {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 unsafe {

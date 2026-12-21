@@ -4,8 +4,8 @@
 //! allowing third-party launchers (Flow Launcher, PowerToys Run, Total Commander, Listary,
 //! Everything SDK `Everything_QueryW`) to query `rust-everything` directly.
 
-use crate::backend::{GuiBackend, QueryParams};
-use index_engine::{SearchRow, SortColumn, SortOrder};
+use crate::backend::GuiBackend;
+use index_engine::{BuiltInFilter, DupeMode, MatchFlags, QuerySpec, SearchRow, SortColumn, SortOrder};
 use std::ffi::c_void;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -273,22 +273,18 @@ fn decode_utf16_z(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&u16s)
 }
 
-fn apply_search_flags(raw_q: &str, flags: u32) -> String {
-    let mut prefix = String::new();
-    if (flags & EVERYTHING_IPC_MATCHCASE) != 0 {
-        prefix.push_str("case: ");
+fn search_flags_to_query_spec(raw_q: &str, flags: u32) -> QuerySpec {
+    QuerySpec {
+        text: raw_q.to_string(),
+        filter: BuiltInFilter::All,
+        dupe_mode: DupeMode::None,
+        flags: MatchFlags {
+            case_sensitive: (flags & EVERYTHING_IPC_MATCHCASE) != 0,
+            whole_word: (flags & EVERYTHING_IPC_MATCHWHOLEWORD) != 0,
+            match_path: (flags & EVERYTHING_IPC_MATCHPATH) != 0,
+            is_regex: (flags & EVERYTHING_IPC_REGEX) != 0,
+        },
     }
-    if (flags & EVERYTHING_IPC_MATCHWHOLEWORD) != 0 {
-        prefix.push_str("ww: ");
-    }
-    if (flags & EVERYTHING_IPC_MATCHPATH) != 0 {
-        prefix.push_str("path: ");
-    }
-    if (flags & EVERYTHING_IPC_REGEX) != 0 && !raw_q.starts_with("regex:") {
-        prefix.push_str("regex:");
-    }
-    prefix.push_str(raw_q);
-    prefix.trim().to_string()
 }
 
 fn map_ipc_sort(sort_type: u32) -> (SortColumn, SortOrder) {
@@ -323,8 +319,8 @@ fn handle_query_v1(backend: &GuiBackend, bytes: &[u8]) -> Option<(HWND, usize, V
     let max_results = normalize_ipc_max_results(read_u32(bytes, 16)?);
     let raw_q = decode_utf16_z(bytes.get(20..)?);
 
-    let params = QueryParams {
-        text: apply_search_flags(&raw_q, search_flags),
+    let params = crate::backend::QueryParams {
+        spec: search_flags_to_query_spec(&raw_q, search_flags),
         sort_col: SortColumn::Name,
         sort_order: SortOrder::Asc,
         pinyin_enabled: true,
@@ -354,8 +350,8 @@ fn handle_query_v2(backend: &GuiBackend, bytes: &[u8]) -> Option<(HWND, usize, V
     let raw_q = decode_utf16_z(bytes.get(28..)?);
 
     let (sort_col, sort_order) = map_ipc_sort(sort_type);
-    let params = QueryParams {
-        text: apply_search_flags(&raw_q, search_flags),
+    let params = crate::backend::QueryParams {
+        spec: search_flags_to_query_spec(&raw_q, search_flags),
         sort_col,
         sort_order,
         pinyin_enabled: true,
@@ -567,5 +563,56 @@ mod tests {
         assert_eq!(v2.len(), 20);
         assert_eq!(u32::from_le_bytes(v2[0..4].try_into().unwrap()), 42);
         assert_eq!(u32::from_le_bytes(v2[4..8].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn test_wm_copydata_search_flags_match_case_ww_path_and_multiword_regex() {
+        let dir = std::env::temp_dir().join(format!("re-wm-ipc-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("AlphaDir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("Report Final.txt"), b"x").unwrap();
+        std::fs::write(sub.join("report-final.txt"), b"x").unwrap();
+        std::fs::write(sub.join("report_final.txt"), b"x").unwrap();
+        std::fs::write(sub.join("subreport.txt"), b"x").unwrap();
+
+        let engine = index_engine::MultiVolumeEngine::new();
+        engine.upsert_volume(index_engine::scan_directory_tree(&dir, 0, None).unwrap());
+        let backend = GuiBackend::new_local_test(engine);
+
+        let build_q2 = |flags: u32, q: &str| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&1u32.to_le_bytes()); // reply_hwnd
+            b.extend_from_slice(&0u32.to_le_bytes()); // reply_id
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // offset
+            b.extend_from_slice(&50u32.to_le_bytes()); // max_results
+            b.extend_from_slice(&EVERYTHING_IPC_QUERY2_REQUEST_NAME.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes()); // sort name asc
+            push_utf16_z(&mut b, q);
+            b
+        };
+
+        // MATCHCASE
+        let (_, _, list) = handle_query_v2(&backend, &build_q2(EVERYTHING_IPC_MATCHCASE, "Report")).unwrap();
+        assert_eq!(u32::from_le_bytes(list[0..4].try_into().unwrap()), 1);
+
+        // MATCHWHOLEWORD: matches "Report Final.txt" and "report-final.txt", excludes "report_final.txt" ('_' is a word byte) and "subreport.txt"
+        let (_, _, list) = handle_query_v2(&backend, &build_q2(EVERYTHING_IPC_MATCHWHOLEWORD, "report")).unwrap();
+        assert_eq!(u32::from_le_bytes(list[0..4].try_into().unwrap()), 2);
+
+        // MATCHPATH
+        let (_, _, list) = handle_query_v2(&backend, &build_q2(EVERYTHING_IPC_MATCHPATH, "AlphaDir Final")).unwrap();
+        assert_eq!(u32::from_le_bytes(list[0..4].try_into().unwrap()), 3);
+
+        // REGEX + MATCHCASE with spaces and parens (previously broken by string concatenation!)
+        let (_, _, list) = handle_query_v2(
+            &backend,
+            &build_q2(EVERYTHING_IPC_REGEX | EVERYTHING_IPC_MATCHCASE, r"^(Report Final)\.txt$"),
+        )
+        .unwrap();
+        assert_eq!(u32::from_le_bytes(list[0..4].try_into().unwrap()), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

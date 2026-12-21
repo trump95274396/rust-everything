@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "app-cli"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "index-engine",
  "ipc-protocol",
@@ -24,11 +24,11 @@ dependencies = [
 
 [[package]]
 name = "app-gui"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "index-engine",
+ "index-runtime",
  "ipc-protocol",
- "ntfs-core",
  "parking_lot",
  "regex",
  "windows",
@@ -37,9 +37,10 @@ dependencies = [
 
 [[package]]
 name = "app-service"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "index-engine",
+ "index-runtime",
  "ipc-protocol",
  "ntfs-core",
  "tracing",
@@ -101,7 +102,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "index-engine"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "crc32fast",
  "lz4_flex",
@@ -117,8 +118,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "index-runtime"
+version = "1.1.0"
+dependencies = [
+ "index-engine",
+ "ntfs-core",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "ipc-protocol"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "thiserror",
  "windows",
@@ -177,7 +188,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "ntfs-core"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "rayon",
  "thiserror",

@@ -831,25 +831,28 @@ fn assemble_mft_entries_internal(
         0
     };
 
-    let mut dense: Vec<Option<ParsedMftRecord>> = if max_dense_idx > 0 {
-        let mut v = Vec::with_capacity(max_dense_idx);
-        v.resize_with(max_dense_idx, || None);
-        v
+    // Compact slot table (`u32::MAX` = empty, `4 B/slot` instead of `72 B/slot` `Option<ParsedMftRecord>`).
+    let mut base_records: Vec<ParsedMftRecord> = Vec::with_capacity(approx_count);
+    let mut dense_pos: Vec<u32> = if max_dense_idx > 0 {
+        vec![u32::MAX; max_dense_idx]
     } else {
         Vec::new()
     };
-    let mut sparse: HashMap<u64, ParsedMftRecord> = HashMap::new();
+    let mut sparse_pos: HashMap<u64, u32> = HashMap::new();
     let mut extensions: Vec<ParsedMftRecord> = Vec::new();
 
     for rec in records {
         if rec.base_file_record().is_some() {
             extensions.push(rec);
         } else {
-            let idx = rec.record_index as usize;
-            if idx < dense.len() {
-                dense[idx] = Some(rec);
+            let rec_index = rec.record_index;
+            let pos = base_records.len() as u32;
+            base_records.push(rec);
+            let idx = rec_index as usize;
+            if idx < dense_pos.len() {
+                dense_pos[idx] = pos;
             } else {
-                sparse.insert(rec.record_index, rec);
+                sparse_pos.insert(rec_index, pos);
             }
         }
     }
@@ -859,12 +862,14 @@ fn assemble_mft_entries_internal(
             continue;
         };
         let base_idx = base_ref.record_index();
-        let base_opt = if (base_idx as usize) < dense.len() {
-            dense[base_idx as usize].as_mut()
+        let pos_opt = if (base_idx as usize) < dense_pos.len() {
+            let p = dense_pos[base_idx as usize];
+            (p != u32::MAX).then_some(p as usize)
         } else {
-            sparse.get_mut(&base_idx)
+            sparse_pos.get(&base_idx).map(|&p| p as usize)
         };
-        if let Some(base) = base_opt {
+        if let Some(pos) = pos_opt {
+            let base = &mut base_records[pos];
             // Verify sequence number matches to guard against stale unlinked extension records.
             if base_ref.sequence_number() != 0 && base.sequence_number != base_ref.sequence_number()
             {
@@ -883,8 +888,8 @@ fn assemble_mft_entries_internal(
     // Build compact ancestor-validation cache when excluding internal NTFS metadata (`$Extend` etc.)
     // and detached orphans. Using `u8` dense cache (`0=unknown, 1=invalid, 2=valid`) avoids a giant HashMap.
     let need_ancestor_check = validate_ancestors && !options.include_ntfs_metadata;
-    let mut dense_valid: Vec<u8> = if need_ancestor_check && !dense.is_empty() {
-        vec![0u8; dense.len()]
+    let mut dense_valid: Vec<u8> = if need_ancestor_check && !dense_pos.is_empty() {
+        vec![0u8; dense_pos.len()]
     } else {
         Vec::new()
     };
@@ -898,12 +903,18 @@ fn assemble_mft_entries_internal(
         } else {
             sparse_valid.insert(MFT_RECORD_ROOT, true);
         }
-        dir_topo_dense = dense
+        dir_topo_dense = dense_pos
             .iter()
-            .map(|opt| opt.as_ref().map(extract_dir_topology))
+            .map(|&p| {
+                if p != u32::MAX {
+                    Some(extract_dir_topology(&base_records[p as usize]))
+                } else {
+                    None
+                }
+            })
             .collect();
-        for (&k, rec) in &sparse {
-            dir_topo_sparse.insert(k, extract_dir_topology(rec));
+        for (&k, &p) in &sparse_pos {
+            dir_topo_sparse.insert(k, extract_dir_topology(&base_records[p as usize]));
         }
     }
 
@@ -1042,10 +1053,26 @@ fn assemble_mft_entries_internal(
         }
     };
 
-    for rec in dense.into_iter().flatten() {
-        emit_record(rec);
+    let empty_record = || ParsedMftRecord {
+        record_index: 0,
+        sequence_number: 0,
+        flags: 0,
+        standard_info: None,
+        has_unnamed_data_size: false,
+        unnamed_data_size: 0,
+        file_names: FileNameList::Empty,
+        extra: None,
+    };
+    for p in dense_pos {
+        if p != u32::MAX {
+            let rec = std::mem::replace(&mut base_records[p as usize], empty_record());
+            emit_record(rec);
+        }
     }
-    for (_, rec) in sparse {
+    let mut sparse_keys: Vec<(u64, u32)> = sparse_pos.into_iter().collect();
+    sparse_keys.sort_unstable_by_key(|&(k, _)| k);
+    for (_, p) in sparse_keys {
+        let rec = std::mem::replace(&mut base_records[p as usize], empty_record());
         emit_record(rec);
     }
 
@@ -1602,5 +1629,61 @@ mod tests {
             .unwrap();
         assert_eq!(dos_only.file_names.len(), 1);
         assert_eq!(dos_only.file_names[0].name, "ONLYDO~1.TXT");
+    }
+
+    #[test]
+    fn test_compact_assemble_dense_sparse_and_extensions_deterministic_order() {
+        let root = FileRef::new(MFT_RECORD_ROOT, 5);
+        let sparse_idx = (DENSE_ASSEMBLE_LIMIT as u64) + 100;
+        let sparse_ext_idx = (DENSE_ASSEMBLE_LIMIT as u64) + 101;
+
+        let mut dir_raw = MftRecordBuilder::new(1024, 2, MFT_FLAG_IN_USE | MFT_FLAG_DIRECTORY)
+            .add_file_name(root, NAMESPACE_WIN32, "DenseDir", 0, 10)
+            .build(0x7001);
+        let mut dense_file_raw = MftRecordBuilder::new(1024, 3, MFT_FLAG_IN_USE)
+            .add_file_name(FileRef::new(40, 2), NAMESPACE_WIN32, "dense.bin", 128, 10)
+            .build(0x7002);
+        let mut sparse_base_raw = MftRecordBuilder::new(1024, 4, MFT_FLAG_IN_USE)
+            .add_file_name(root, NAMESPACE_WIN32, "sparse_a.txt", 0, 20)
+            .build(0x7003);
+        let mut sparse_ext_raw = MftRecordBuilder::new(1024, 1, MFT_FLAG_IN_USE)
+            .base_file_record(FileRef::new(sparse_idx, 4))
+            .add_file_name(root, NAMESPACE_WIN32, "sparse_b.txt", 0, 20)
+            .add_non_resident_data(2048, &[0x11, 0x01, 0x20])
+            .build(0x7004);
+
+        let r_dir = parse_mft_record_in_place(&mut dir_raw, 40, ParseRecordOptions::default())
+            .unwrap()
+            .unwrap();
+        let r_dense =
+            parse_mft_record_in_place(&mut dense_file_raw, 50, ParseRecordOptions::default())
+                .unwrap()
+                .unwrap();
+        let r_sparse = parse_mft_record_in_place(
+            &mut sparse_base_raw,
+            sparse_idx,
+            ParseRecordOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let r_sparse_ext = parse_mft_record_in_place(
+            &mut sparse_ext_raw,
+            sparse_ext_idx,
+            ParseRecordOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+
+        let entries = assemble_single_file_entries(
+            vec![r_sparse_ext, r_dense, r_sparse, r_dir],
+            MftAssembleOptions::default(),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["DenseDir", "dense.bin", "sparse_a.txt", "sparse_b.txt"]
+        );
+        assert_eq!(entries[2].size, 2048);
+        assert_eq!(entries[3].size, 2048);
     }
 }

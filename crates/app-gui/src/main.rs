@@ -17,7 +17,7 @@ mod thumbnails;
 
 use crate::backend::{
     GuiBackend, WM_APP_INDEX_CHANGED, WM_APP_INDEX_READY, WM_APP_OP_DONE, WM_APP_PAGE_READY,
-    WM_APP_SEARCH_DONE, post_ui,
+    WM_APP_SEARCH_DONE, post_ui, query_spec_has_content,
 };
 use crate::commands::{
     handle_command_ctx, handle_global_key_accel, handle_pill_click_ctx, refresh_preview_ctx,
@@ -28,13 +28,16 @@ use crate::commands::{
 use crate::constants::{
     HOTKEY_TOGGLE_ID, ID_EDIT_SEARCH, ID_LISTVIEW, IDM_TRAY_EXIT, IDM_TRAY_SHOW,
     TIMER_CONTENT_DEBOUNCE, TIMER_SAVE_CONFIG, WM_APP_HEADER_RCLICK, WM_APP_TRAY, WM_MOUSELEAVE,
-    pt_in_rect, query_contains_content,
+    pt_in_rect,
 };
 use crate::everything_ipc::EverythingIpcEndpoint;
 use crate::icon::create_app_icon;
 use crate::preview::{PreviewPane, TIMER_PREVIEW_DEBOUNCE, WM_APP_PREVIEW_READY};
-use crate::shell::{IconCache, open_path, system_small_image_list, to_wide_null};
-use crate::state::{AppContext, AppState, ChromeStrip, CreateAppParams, SearchTab};
+use crate::shell::{IconCache, open_path, system_image_list_for_dpi, to_wide_null};
+use crate::state::{
+    AppContext, AppState, ChromeLayout, ChromeStrip, CreateAppParams, GdiResources, SearchTab,
+    WorkspaceTabs,
+};
 use crate::theme::{ThemeBrushes, ThemePalette, detect_system_dark_mode};
 use crate::thumbnails::{ThumbCache, WM_APP_THUMB_READY};
 use index_engine::{AppConfig, SearchRow, local_utc_offset_secs};
@@ -372,61 +375,70 @@ unsafe extern "system" fn wnd_proc(
             let thumb_mode_init = config.thumbnail_view;
             let preview_visible_init = preview.visible;
             let preview_width_init = preview.width;
+            let (sys_imagelist, sys_icon_w, sys_icon_h) = system_image_list_for_dpi(dpi);
             let mut state = AppState {
                 hwnd,
                 edit_hwnd,
                 list_hwnd,
                 header_hwnd,
-                app_icon_big,
-                owns_icon_big,
-                app_icon_small,
-                owns_icon_small,
-                sys_imagelist: system_small_image_list(),
-                font_main: HFONT::default(),
-                font_bold: HFONT::default(),
-                font_small: HFONT::default(),
+                gdi: GdiResources {
+                    app_icon_big,
+                    owns_icon_big,
+                    app_icon_small,
+                    owns_icon_small,
+                    sys_imagelist,
+                    sys_icon_w,
+                    sys_icon_h,
+                    font_main: HFONT::default(),
+                    font_bold: HFONT::default(),
+                    font_small: HFONT::default(),
+                    palette,
+                    brushes,
+                    icons: IconCache::new_for_dpi(dpi),
+                    top_strip: ChromeStrip::default(),
+                    status_strip: ChromeStrip::default(),
+                    row_strip: ChromeStrip::default(),
+                },
+                chrome: ChromeLayout {
+                    dpi,
+                    tab_bar_h: 0,
+                    top_chrome_bottom: 54,
+                    search_capsule_rect: RECT::default(),
+                    history_btn_rect: RECT::default(),
+                    clear_btn_rect: RECT::default(),
+                    list_area_rect: RECT::default(),
+                    splitter_rect: RECT::default(),
+                    dragging_splitter: false,
+                    preview_visible: preview_visible_init,
+                    preview_width: preview_width_init,
+                    preview_rect: RECT::default(),
+                    pills: Vec::new(),
+                    hovered_pill: None,
+                    tracking_mouse: false,
+                    status_rect: RECT::default(),
+                },
+                workspace: WorkspaceTabs {
+                    tabs: vec![SearchTab::new(1)],
+                    active_tab: 0,
+                    next_tab_id: 2,
+                    visible_columns: Vec::new(),
+                    cached_col_order: Vec::new(),
+                    cached_col_widths: Vec::new(),
+                    col_cache_dirty: true,
+                },
                 config,
                 config_dirty: false,
                 needs_refresh_on_show: false,
-                palette,
-                brushes,
-                icons: IconCache::new(),
                 backend,
                 thumbs,
-                preview_visible: preview_visible_init,
-                preview_width: preview_width_init,
-                preview_rect: RECT::default(),
                 _everything_ipc: everything_ipc,
                 poller_stop,
-                tabs: vec![SearchTab::new(1)],
-                active_tab: 0,
-                next_tab_id: 2,
-                visible_columns: Vec::new(),
-                cached_col_order: Vec::new(),
-                cached_col_widths: Vec::new(),
-                col_cache_dirty: true,
                 pinyin_enabled: pinyin_init,
                 thumb_mode: thumb_mode_init,
                 search_focused: true,
                 suppress_edit_change: false,
                 force_exit: false,
-                dpi,
                 utc_offset_secs: local_utc_offset_secs(),
-                tab_bar_h: 0,
-                top_chrome_bottom: 54,
-                search_capsule_rect: RECT::default(),
-                history_btn_rect: RECT::default(),
-                clear_btn_rect: RECT::default(),
-                list_area_rect: RECT::default(),
-                splitter_rect: RECT::default(),
-                dragging_splitter: false,
-                pills: Vec::new(),
-                hovered_pill: None,
-                tracking_mouse: false,
-                status_rect: RECT::default(),
-                top_strip: ChromeStrip::default(),
-                status_strip: ChromeStrip::default(),
-                row_strip: ChromeStrip::default(),
                 path_scratch: String::with_capacity(260),
             };
 
@@ -507,8 +519,8 @@ unsafe extern "system" fn wnd_proc(
                         state.trigger_search();
                     }
                     let rc = state.update_layout();
-                    let area = state.list_area_rect;
-                    let dpi = state.dpi;
+                    let area = state.chrome.list_area_rect;
+                    let dpi = state.chrome.dpi;
                     let total = state.tab().results.total_matches;
                     state.tab_mut().thumb_grid.clamp_state(total, area, dpi);
                     Some(rc)
@@ -552,9 +564,9 @@ unsafe extern "system" fn wnd_proc(
         WM_CAPTURECHANGED => {
             if let Some(ctx) = get_ctx(hwnd)
                 && let Ok(mut state) = ctx.state.try_borrow_mut()
-                && state.dragging_splitter
+                && state.chrome.dragging_splitter
             {
-                state.dragging_splitter = false;
+                state.chrome.dragging_splitter = false;
                 state.mark_config_dirty();
             }
             LRESULT(0)
@@ -569,8 +581,13 @@ unsafe extern "system" fn wnd_proc(
             };
             if let Some(ctx) = get_ctx(hwnd) {
                 if let Ok(mut state) = ctx.state.try_borrow_mut() {
-                    let old_dpi = state.dpi.max(96);
-                    state.dpi = new_dpi;
+                    let old_dpi = state.chrome.dpi.max(96);
+                    state.chrome.dpi = new_dpi;
+                    let (il, iw, ih) = system_image_list_for_dpi(new_dpi);
+                    state.gdi.sys_imagelist = il;
+                    state.gdi.sys_icon_w = iw;
+                    state.gdi.sys_icon_h = ih;
+                    state.gdi.icons.set_large_icons(new_dpi >= 144);
                     state.recreate_fonts();
                     state.rescale_column_widths(old_dpi, new_dpi);
                 }
@@ -620,10 +637,10 @@ unsafe extern "system" fn wnd_proc(
             {
                 let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
                 unsafe {
-                    windows::Win32::Graphics::Gdi::SetTextColor(hdc, state.palette.text_fg);
-                    windows::Win32::Graphics::Gdi::SetBkColor(hdc, state.palette.input_bg);
+                    windows::Win32::Graphics::Gdi::SetTextColor(hdc, state.gdi.palette.text_fg);
+                    windows::Win32::Graphics::Gdi::SetBkColor(hdc, state.gdi.palette.input_bg);
                 }
-                return LRESULT(state.brushes.input_bg.0 as isize);
+                return LRESULT(state.gdi.brushes.input_bg.0 as isize);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -636,21 +653,21 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut state) = ctx.state.try_borrow_mut() {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    if state.preview_visible && pt_in_rect(&state.splitter_rect, x, y) {
-                        state.dragging_splitter = true;
+                    if state.chrome.preview_visible && pt_in_rect(&state.chrome.splitter_rect, x, y) {
+                        state.chrome.dragging_splitter = true;
                         want_capture = true;
-                    } else if state.thumb_mode && pt_in_rect(&state.list_area_rect, x, y) {
+                    } else if state.thumb_mode && pt_in_rect(&state.chrome.list_area_rect, x, y) {
                         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                        let area = state.list_area_rect;
-                        let dpi = state.dpi;
+                        let area = state.chrome.list_area_rect;
+                        let dpi = state.chrome.dpi;
                         let total = state.tab().results.total_matches;
                         let hit = state.tab().thumb_grid.hit_test(total, area, x, y, dpi);
                         state
                             .tab_mut()
                             .thumb_grid
                             .click_item(hit, total, ctrl, shift);
-                        if state.preview_visible {
+                        if state.chrome.preview_visible {
                             preview_row_opt = Some(state.first_selected_row_nonblocking());
                         }
                         state.invalidate_content();
@@ -681,8 +698,8 @@ unsafe extern "system" fn wnd_proc(
             {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let area = state.list_area_rect;
-                let dpi = state.dpi;
+                let area = state.chrome.list_area_rect;
+                let dpi = state.chrome.dpi;
                 let total = state.tab().results.total_matches;
                 if let Some(idx) = state.tab().thumb_grid.hit_test(total, area, x, y, dpi) {
                     state.tab_mut().thumb_grid.select_single(idx, total);
@@ -708,8 +725,8 @@ unsafe extern "system" fn wnd_proc(
                 {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let area = state.list_area_rect;
-                    let dpi = state.dpi;
+                    let area = state.chrome.list_area_rect;
+                    let dpi = state.chrome.dpi;
                     let total = state.tab().results.total_matches;
                     if let Some(idx) = state.tab().thumb_grid.hit_test(total, area, x, y, dpi) {
                         if !state.tab().thumb_grid.is_selected(idx, total) {
@@ -741,8 +758,8 @@ unsafe extern "system" fn wnd_proc(
                 && state.thumb_mode
             {
                 let delta = ((wparam.0 >> 16) as i16) as i32;
-                let area = state.list_area_rect;
-                let dpi = state.dpi;
+                let area = state.chrome.list_area_rect;
+                let dpi = state.chrome.dpi;
                 let total = state.tab().results.total_matches;
                 state
                     .tab_mut()
@@ -759,25 +776,25 @@ unsafe extern "system" fn wnd_proc(
                 let splitter_update = if let Ok(mut state) = ctx.state.try_borrow_mut() {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    if state.dragging_splitter {
+                    if state.chrome.dragging_splitter {
                         let mut rc = RECT::default();
                         unsafe {
                             let _ = GetClientRect(hwnd, &mut rc);
                         }
                         let new_px =
                             (rc.right - x).clamp(state.s(220), (rc.right / 2).max(state.s(240)));
-                        let new_w = ((new_px * 96) / state.dpi.max(96) as i32).clamp(220, 680);
-                        state.preview_width = new_w;
+                        let new_w = ((new_px * 96) / state.chrome.dpi.max(96) as i32).clamp(220, 680);
+                        state.chrome.preview_width = new_w;
                         state.config.preview_width = new_w;
                         let prc = state.update_layout();
                         Some((new_w, prc))
                     } else {
                         let hit = state.hit_test_pill(x, y);
-                        if hit != state.hovered_pill {
-                            state.hovered_pill = hit;
+                        if hit != state.chrome.hovered_pill {
+                            state.chrome.hovered_pill = hit;
                             state.invalidate_chrome();
                         }
-                        if !state.tracking_mouse {
+                        if !state.chrome.tracking_mouse {
                             let mut tme = TRACKMOUSEEVENT {
                                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                                 dwFlags: TME_LEAVE,
@@ -787,7 +804,7 @@ unsafe extern "system" fn wnd_proc(
                             unsafe {
                                 let _ = TrackMouseEvent(&mut tme);
                             }
-                            state.tracking_mouse = true;
+                            state.chrome.tracking_mouse = true;
                         }
                         None
                     }
@@ -808,9 +825,9 @@ unsafe extern "system" fn wnd_proc(
             if let Some(ctx) = get_ctx(hwnd)
                 && let Ok(mut state) = ctx.state.try_borrow_mut()
             {
-                state.tracking_mouse = false;
-                if state.hovered_pill.is_some() {
-                    state.hovered_pill = None;
+                state.chrome.tracking_mouse = false;
+                if state.chrome.hovered_pill.is_some() {
+                    state.chrome.hovered_pill = None;
                     state.invalidate_chrome();
                 }
             }
@@ -826,8 +843,9 @@ unsafe extern "system" fn wnd_proc(
                     let _ = GetCursorPos(&mut pt);
                     let _ = ScreenToClient(hwnd, &mut pt);
                 }
-                if state.dragging_splitter
-                    || (state.preview_visible && pt_in_rect(&state.splitter_rect, pt.x, pt.y))
+                if state.chrome.dragging_splitter
+                    || (state.chrome.preview_visible
+                        && pt_in_rect(&state.chrome.splitter_rect, pt.x, pt.y))
                 {
                     unsafe {
                         if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
@@ -836,7 +854,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
-                if state.hovered_pill.is_some() {
+                if state.chrome.hovered_pill.is_some() {
                     unsafe {
                         if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
                             SetCursor(Some(hand));
@@ -855,8 +873,8 @@ unsafe extern "system" fn wnd_proc(
                 let mut focus_edit = None;
 
                 if let Ok(mut state) = ctx.state.try_borrow_mut() {
-                    if state.dragging_splitter {
-                        state.dragging_splitter = false;
+                    if state.chrome.dragging_splitter {
+                        state.chrome.dragging_splitter = false;
                         state.mark_config_dirty();
                         released_splitter = true;
                     } else {
@@ -864,7 +882,7 @@ unsafe extern "system" fn wnd_proc(
                         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                         if let Some(action) = state.hit_test_pill(x, y) {
                             clicked_pill = Some(action);
-                        } else if pt_in_rect(&state.search_capsule_rect, x, y) {
+                        } else if pt_in_rect(&state.chrome.search_capsule_rect, x, y) {
                             focus_edit = Some(state.edit_hwnd);
                         }
                     }
@@ -907,7 +925,7 @@ unsafe extern "system" fn wnd_proc(
                         state.needs_refresh_on_show = true;
                         state.mark_background_tabs_stale();
                     } else if !state.backend.is_backing_valid(&state.tab().results)
-                        || !query_contains_content(&state.tab().effective_query_text())
+                        || !query_spec_has_content(&state.tab().to_query_spec())
                     {
                         state.mark_background_tabs_stale();
                         state.trigger_search();
@@ -945,18 +963,21 @@ unsafe extern "system" fn wnd_proc(
                     Ok(mut state) => {
                         if let Some((tab_id, search_gen, res)) = state.backend.take_results()
                             && let Some(tab_pos) = state
+                                .workspace
                                 .tabs
                                 .iter()
                                 .position(|t| t.id == tab_id && t.search_gen == search_gen)
                         {
                             let idx_ver = res.index_version;
-                            state.tabs[tab_pos].results = res;
-                            state.tabs[tab_pos].results_index_version = idx_ver;
-                            if tab_pos == state.active_tab {
-                                let total = state.tabs[tab_pos].results.total_matches;
-                                let area = state.list_area_rect;
-                                let dpi = state.dpi;
-                                state.tabs[tab_pos].thumb_grid.clamp_state(total, area, dpi);
+                            state.workspace.tabs[tab_pos].results = res;
+                            state.workspace.tabs[tab_pos].results_index_version = idx_ver;
+                            if tab_pos == state.workspace.active_tab {
+                                let total = state.workspace.tabs[tab_pos].results.total_matches;
+                                let area = state.chrome.list_area_rect;
+                                let dpi = state.chrome.dpi;
+                                state.workspace.tabs[tab_pos]
+                                    .thumb_grid
+                                    .clamp_state(total, area, dpi);
                                 state.sync_listview_count();
                                 state.invalidate_status();
                                 if state.thumb_mode {
@@ -988,15 +1009,17 @@ unsafe extern "system" fn wnd_proc(
                 let mut want_preview_refresh = false;
                 if let Ok(mut state) = ctx.state.try_borrow_mut() {
                     let pages = state.backend.take_ready_pages();
-                    let active = state.active_tab;
+                    let active = state.workspace.active_tab;
                     for p in pages {
                         if let Some(pos) = state
+                            .workspace
                             .tabs
                             .iter()
                             .position(|t| t.id == p.tab_id && t.search_gen == p.search_gen)
                         {
                             let st = &mut *state;
-                            st.backend.apply_ready_page(&mut st.tabs[pos].results, p);
+                            st.backend
+                                .apply_ready_page(&mut st.workspace.tabs[pos].results, p);
                             if pos == active {
                                 touched_active = true;
                             }
@@ -1006,7 +1029,7 @@ unsafe extern "system" fn wnd_proc(
                         state.sync_listview_count();
                         state.invalidate_content();
                         state.invalidate_status();
-                        want_preview_refresh = state.preview_visible;
+                        want_preview_refresh = state.chrome.preview_visible;
                     }
                 } else {
                     post_ui(hwnd.0 as usize, WM_APP_PAGE_READY);
@@ -1105,7 +1128,8 @@ unsafe extern "system" fn wnd_proc(
                         let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
                         let sorted = if nmlv.iSubItem >= 0
                             && let Ok(mut state) = ctx.state.try_borrow_mut()
-                            && let Some(&col) = state.visible_columns.get(nmlv.iSubItem as usize)
+                            && let Some(&col) =
+                                state.workspace.visible_columns.get(nmlv.iSubItem as usize)
                         {
                             state.toggle_sort(col);
                             true
@@ -1127,12 +1151,12 @@ unsafe extern "system" fn wnd_proc(
                             }
                             if nmlv.iItem >= 0
                                 && (nmlv.uNewState & LVIS_SELECTED.0) != 0
-                                && state.preview_visible
+                                && state.chrome.preview_visible
                             {
                                 let st = &mut *state;
-                                let active = st.active_tab;
+                                let active = st.workspace.active_tab;
                                 Some(st.backend.get_row_nonblocking(
-                                    &mut st.tabs[active].results,
+                                    &mut st.workspace.tabs[active].results,
                                     nmlv.iItem as usize,
                                 ))
                             } else {
@@ -1170,9 +1194,12 @@ unsafe extern "system" fn wnd_proc(
                                 Ok(paths) if !paths.is_empty() => paths,
                                 _ if nmlv.iItem >= 0 => {
                                     let st = &mut *state;
-                                    let active = st.active_tab;
+                                    let active = st.workspace.active_tab;
                                     st.backend
-                                        .get_row(&mut st.tabs[active].results, nmlv.iItem as usize)
+                                        .get_row(
+                                            &mut st.workspace.tabs[active].results,
+                                            nmlv.iItem as usize,
+                                        )
                                         .map(|r| vec![r.full_path])
                                         .unwrap_or_default()
                                 }
@@ -1275,7 +1302,7 @@ unsafe extern "system" fn listview_subclass_proc(
                     || hdr.code == HDN_DIVIDERDBLCLICKW)
                     && let Ok(mut state) = ctx.state.try_borrow_mut()
                 {
-                    state.col_cache_dirty = true;
+                    state.workspace.col_cache_dirty = true;
                     unsafe {
                         let _ = InvalidateRect(Some(state.list_hwnd), None, false);
                     }
@@ -1299,19 +1326,20 @@ mod tests {
     use index_engine::{BuiltInFilter, DupeMode};
 
     #[test]
-    fn test_effective_query_wraps_user_query_when_filter_or_dupe_active() {
+    fn test_tab_to_query_spec_preserves_filter_and_dupe() {
         let mut tab = SearchTab::new(1);
-        tab.raw_query = "foo | bar".into();
-        assert_eq!(tab.effective_query_text(), "foo | bar");
+        tab.raw_query = " foo | bar ".into();
+        let spec0 = tab.to_query_spec();
+        assert_eq!(spec0.text, "foo | bar");
+        assert_eq!(spec0.filter, BuiltInFilter::All);
+        assert_eq!(spec0.dupe_mode, DupeMode::None);
 
         tab.filter = BuiltInFilter::Folder;
-        assert_eq!(tab.effective_query_text(), "folder: (foo | bar)");
-
         tab.dupe_mode = DupeMode::Size;
-        assert_eq!(tab.effective_query_text(), "folder: sizedupe: (foo | bar)");
-
-        tab.raw_query = "   ".into();
-        assert_eq!(tab.effective_query_text(), "folder: sizedupe:");
+        let spec1 = tab.to_query_spec();
+        assert_eq!(spec1.text, "foo | bar");
+        assert_eq!(spec1.filter, BuiltInFilter::Folder);
+        assert_eq!(spec1.dupe_mode, DupeMode::Size);
     }
 
     #[test]

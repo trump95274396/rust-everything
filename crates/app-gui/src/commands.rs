@@ -306,9 +306,9 @@ pub fn refresh_preview_ctx(ctx: &AppContext) {
 
 pub fn toggle_preview_pane_ctx(ctx: &AppContext) {
     let toggled = if let Ok(mut st) = ctx.state.try_borrow_mut() {
-        st.preview_visible = !st.preview_visible;
-        st.config.show_preview = st.preview_visible;
-        let vis = st.preview_visible;
+        st.chrome.preview_visible = !st.chrome.preview_visible;
+        st.config.show_preview = st.chrome.preview_visible;
+        let vis = st.chrome.preview_visible;
         let rc = st.update_layout();
         let row = if vis {
             st.preview_row_candidate().flatten()
@@ -532,7 +532,7 @@ pub fn do_rename_selected_ctx(ctx: &AppContext) {
         .state
         .try_borrow()
         .ok()
-        .map(|s| (s.hwnd, s.palette, s.backend.clone()));
+        .map(|s| (s.hwnd, s.gdi.palette, s.backend.clone()));
     let Some((hwnd, palette, backend)) = meta else {
         return;
     };
@@ -614,7 +614,14 @@ pub fn open_options_ctx(ctx: &AppContext) {
         return;
     }
     let snapshot = if let Ok(st) = ctx.state.try_borrow() {
-        Some((st.hwnd, st.config.clone(), st.palette))
+        let mut cfg = st.config.clone();
+        let (excl, folders, efus) = st.backend.active_sources();
+        if !excl.is_empty() || !folders.is_empty() || !efus.is_empty() {
+            cfg.excluded_fragments = excl;
+            cfg.watched_folders = folders;
+            cfg.efu_files = efus;
+        }
+        Some((st.hwnd, cfg, st.gdi.palette))
     } else {
         None
     };
@@ -630,6 +637,12 @@ pub fn open_options_ctx(ctx: &AppContext) {
         let rc_opt = if let Ok(mut st) = ctx.state.try_borrow_mut() {
             st.config = res.config;
             st.pinyin_enabled = st.config.pinyin_enabled;
+            for folder in res.removed_folders {
+                st.backend.request_remove_folder(folder, true);
+            }
+            for efu in res.removed_efus {
+                st.backend.request_unload_efu(efu, true);
+            }
             st.backend
                 .set_exclusions(st.config.excluded_fragments.clone());
             for folder in res.added_folders {
@@ -640,7 +653,7 @@ pub fn open_options_ctx(ctx: &AppContext) {
             }
             st.mark_config_dirty();
             let want_dark = st.config.dark_mode.unwrap_or_else(detect_system_dark_mode);
-            let rc = if want_dark != st.palette.dark {
+            let rc = if want_dark != st.gdi.palette.dark {
                 Some(st.apply_theme(want_dark))
             } else {
                 None
@@ -671,7 +684,7 @@ pub fn open_bookmarks_ctx(ctx: &AppContext) {
             st.tab().filter,
             st.tab().sort_col,
             st.tab().sort_order,
-            st.palette,
+            st.gdi.palette,
         ))
     } else {
         None
@@ -724,7 +737,7 @@ pub fn open_advanced_search_ctx(ctx: &AppContext) {
         return;
     }
     let snapshot = if let Ok(st) = ctx.state.try_borrow() {
-        Some((st.hwnd, st.palette))
+        Some((st.hwnd, st.gdi.palette))
     } else {
         None
     };
@@ -809,7 +822,7 @@ pub fn handle_command_ctx(ctx: &AppContext, hwnd: HWND, id: usize, code: u32) {
     match id {
         IDM_TAB_NEW => new_tab_ctx(ctx),
         IDM_TAB_CLOSE => {
-            let cur = ctx.state.try_borrow().ok().map(|s| s.active_tab);
+            let cur = ctx.state.try_borrow().ok().map(|s| s.workspace.active_tab);
             if let Some(c) = cur {
                 close_tab_ctx(ctx, c);
             }
@@ -909,7 +922,7 @@ pub fn handle_command_ctx(ctx: &AppContext, hwnd: HWND, id: usize, code: u32) {
         IDM_VIEW_PREVIEW => toggle_preview_pane_ctx(ctx),
         IDM_VIEW_THUMBS => toggle_thumb_mode_ctx(ctx),
         IDM_VIEW_DARK => {
-            let next_dark = ctx.state.try_borrow().ok().map(|s| !s.palette.dark);
+            let next_dark = ctx.state.try_borrow().ok().map(|s| !s.gdi.palette.dark);
             if let Some(next) = next_dark {
                 apply_theme_ctx(ctx, next, true);
             }
@@ -1175,8 +1188,8 @@ pub unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                 .state
                 .try_borrow()
                 .ok()
-                .filter(|s| s.tabs.len() > 1)
-                .map(|s| s.active_tab);
+                .filter(|s| s.workspace.tabs.len() > 1)
+                .map(|s| s.workspace.active_tab);
             if let Some(cur) = close_idx {
                 close_tab_ctx(&ctx, cur);
                 return true;
@@ -1187,8 +1200,8 @@ pub unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                 .state
                 .try_borrow()
                 .ok()
-                .filter(|s| s.tabs.len() > 1)
-                .map(|s| (s.active_tab + 1) % s.tabs.len());
+                .filter(|s| s.workspace.tabs.len() > 1)
+                .map(|s| (s.workspace.active_tab + 1) % s.workspace.tabs.len());
             if let Some(next) = next_idx {
                 switch_tab_ctx(&ctx, next);
                 return true;
@@ -1207,7 +1220,7 @@ pub unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
             return true;
         }
         if vk == VK_D.0 {
-            let next_dark = ctx.state.try_borrow().ok().map(|s| !s.palette.dark);
+            let next_dark = ctx.state.try_borrow().ok().map(|s| !s.gdi.palette.dark);
             if let Some(next) = next_dark {
                 apply_theme_ctx(&ctx, next, true);
             }
@@ -1248,14 +1261,14 @@ pub unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                         let sel_cnt = state.selected_count();
                         if state.thumb_mode {
                             let pv_row = if total > 0 && sel_cnt == 0 {
-                                let area = state.list_area_rect;
-                                let dpi = state.dpi;
+                                let area = state.chrome.list_area_rect;
+                                let dpi = state.chrome.dpi;
                                 let t = state.tab_mut();
                                 t.thumb_grid.select_single(0, total);
                                 t.thumb_grid.ensure_visible(0, total, area, dpi);
                                 state.invalidate_content();
                                 state.invalidate_status();
-                                if state.preview_visible {
+                                if state.chrome.preview_visible {
                                     Some(state.first_selected_row_nonblocking())
                                 } else {
                                     None
@@ -1290,13 +1303,13 @@ pub unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                 Ok(mut state) => {
                     let total = state.tab().results.total_matches;
                     if state.thumb_mode {
-                        let area = state.list_area_rect;
-                        let dpi = state.dpi;
+                        let area = state.chrome.list_area_rect;
+                        let dpi = state.chrome.dpi;
                         let pv_row = if total > 0 {
                             let t = state.tab_mut();
                             t.thumb_grid.select_single(0, total);
                             t.thumb_grid.ensure_visible(0, total, area, dpi);
-                            if state.preview_visible {
+                            if state.chrome.preview_visible {
                                 Some(state.first_selected_row_nonblocking())
                             } else {
                                 None
@@ -1333,9 +1346,9 @@ pub unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
             let open_target = if let Ok(mut state) = ctx.state.try_borrow_mut() {
                 let st = &mut *state;
                 st.record_history_if_needed();
-                let active = st.active_tab;
+                let active = st.workspace.active_tab;
                 st.backend
-                    .get_row(&mut st.tabs[active].results, 0)
+                    .get_row(&mut st.workspace.tabs[active].results, 0)
                     .map(|r| r.full_path)
             } else {
                 None
@@ -1443,8 +1456,8 @@ pub unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
             let nav_result = if let Ok(mut state) = ctx.state.try_borrow_mut() {
                 let total = state.tab().results.total_matches;
                 if total > 0 {
-                    let area = state.list_area_rect;
-                    let dpi = state.dpi;
+                    let area = state.chrome.list_area_rect;
+                    let dpi = state.chrome.dpi;
                     let cols = state
                         .tab()
                         .thumb_grid
@@ -1461,7 +1474,7 @@ pub unsafe fn handle_global_key_accel(main_hwnd: HWND, msg: &MSG) -> bool {
                         let t = state.tab_mut();
                         t.thumb_grid.navigate_to(nxt, total, shift);
                         t.thumb_grid.ensure_visible(nxt, total, area, dpi);
-                        let pv_row = if state.preview_visible {
+                        let pv_row = if state.chrome.preview_visible {
                             Some(state.first_selected_row_nonblocking())
                         } else {
                             None

@@ -3,7 +3,10 @@ use crate::security::{
     resolve_and_open_indexed_file, unix_secs_to_mdtm_utc, verify_credentials,
     write_sanitized_single_line,
 };
-use index_engine::{MultiVolumeEngine, SearchOptions, SortColumn, SortOrder};
+use index_engine::{
+    BuiltInFilter, CompiledQuery, ContentIoPolicy, DupeMode, MatchFlags, MultiVolumeEngine,
+    QuerySpec, SearchOptions, SortColumn, SortOrder,
+};
 use std::io::{BufReader, BufWriter, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -123,95 +126,19 @@ impl EtpSession {
         }
     }
 
-    /// Compiles ETP boolean modifiers (`CASE`, `PATH`, `WHOLE_WORD`, `REGEX`) into the exact
-    /// prefix syntax understood by `index_engine::CompiledQuery::parse` (no trailing spaces!).
-    fn effective_query(&self) -> String {
-        let raw = self.query.trim();
-        if raw.is_empty() {
-            return String::new();
-        }
-
-        let mut mod_prefix = String::new();
-        if self.match_case {
-            mod_prefix.push_str("case:");
-        }
-        if self.match_path {
-            mod_prefix.push_str("path:");
-        }
-        if self.match_whole_word {
-            mod_prefix.push_str("ww:");
-        }
-
-        if self.match_regex {
-            let pattern = strip_ascii_ci_prefix(raw, "regex:").unwrap_or(raw);
-            // Quote pattern so spaces, `|`, `(`, and `)` stay inside a single regex word token.
-            let safe_pat = pattern.replace('"', "");
-            return format!("{mod_prefix}regex:\"{safe_pat}\"");
-        }
-
-        if mod_prefix.is_empty() {
-            return raw.to_string();
-        }
-
-        attach_modifiers_to_terms(raw, &mod_prefix)
-    }
-}
-
-fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
-}
-
-/// Attaches `mod_prefix` (e.g. `case:path:ww:`) directly onto every search term in `raw`
-/// while preserving boolean operators `|`, `(`, `)`, `!`, and quoted phrase terms.
-fn attach_modifiers_to_terms(raw: &str, mod_prefix: &str) -> String {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut out = String::with_capacity(raw.len() + 32);
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch.is_whitespace() {
-            if !out.is_empty() && !out.ends_with(' ') {
-                out.push(' ');
-            }
-            i += 1;
-            continue;
-        }
-        match ch {
-            '|' | '(' | ')' | '!' => {
-                out.push(ch);
-                i += 1;
-            }
-            _ => {
-                // Capture one term (respecting double-quoted segments).
-                let start = i;
-                let mut in_quotes = false;
-                while i < chars.len() {
-                    let c = chars[i];
-                    if c == '"' {
-                        in_quotes = !in_quotes;
-                        i += 1;
-                        continue;
-                    }
-                    if !in_quotes && (c.is_whitespace() || matches!(c, '|' | '(' | ')')) {
-                        break;
-                    }
-                    i += 1;
-                }
-                let term: String = chars[start..i].iter().collect();
-                if !term.is_empty() {
-                    out.push_str(mod_prefix);
-                    out.push_str(&term);
-                }
-            }
+    fn to_query_spec(&self) -> QuerySpec {
+        QuerySpec {
+            text: self.query.trim().to_string(),
+            filter: BuiltInFilter::All,
+            dupe_mode: DupeMode::None,
+            flags: MatchFlags {
+                case_sensitive: self.match_case,
+                whole_word: self.match_whole_word,
+                match_path: self.match_path,
+                is_regex: self.match_regex,
+            },
         }
     }
-
-    out.trim().to_string()
 }
 
 fn handle_etp_session(
@@ -464,15 +391,19 @@ fn handle_everything_cmd<W: Write>(
             send_line(writer, "200 OK")
         }
         "QUERY" => {
-            let eff_q = session.effective_query();
-            let res = engine.search_rows(
-                &eff_q,
+            let compiled = CompiledQuery::compile(&session.to_query_spec());
+            if compiled.has_content() {
+                return send_line(writer, "550 content: search is disabled over ETP");
+            }
+            let res = engine.search_rows_compiled(
+                compiled,
                 SearchOptions {
                     offset: session.offset,
                     limit: Some(session.count),
                     sort_col: session.sort_col,
                     sort_order: session.sort_order,
                     pinyin_enabled: true,
+                    content_io: ContentIoPolicy::Deny,
                 },
             );
             writer.write_all(b"200-Query results\r\n")?;
@@ -621,7 +552,7 @@ mod tests {
         let mut s = EtpSession::new(false);
         s.match_case = true;
         s.query = "Report".into();
-        let res = engine.search_rows(&s.effective_query(), SearchOptions::default());
+        let res = engine.search_rows_spec(&s.to_query_spec(), SearchOptions::default());
         assert_eq!(res.total_matches, 1);
         assert_eq!(res.rows[0].name, "Report Final.txt");
 
@@ -629,7 +560,7 @@ mod tests {
         let mut s = EtpSession::new(false);
         s.match_path = true;
         s.query = "AlphaDir final".into();
-        let res = engine.search_rows(&s.effective_query(), SearchOptions::default());
+        let res = engine.search_rows_spec(&s.to_query_spec(), SearchOptions::default());
         assert_eq!(res.total_matches, 2);
         assert!(res.rows.iter().all(|r| r.parent_path.contains("AlphaDir")));
 
@@ -637,7 +568,7 @@ mod tests {
         let mut s = EtpSession::new(false);
         s.match_whole_word = true;
         s.query = "report".into();
-        let res = engine.search_rows(&s.effective_query(), SearchOptions::default());
+        let res = engine.search_rows_spec(&s.to_query_spec(), SearchOptions::default());
         assert!(res.rows.iter().all(|r| r.name != "subreport.txt"));
         assert!(res.rows.iter().any(|r| r.name == "Report Final.txt"));
 
@@ -646,7 +577,7 @@ mod tests {
         s.match_regex = true;
         s.match_case = true;
         s.query = "^Report Final\\.txt$".into();
-        let res = engine.search_rows(&s.effective_query(), SearchOptions::default());
+        let res = engine.search_rows_spec(&s.to_query_spec(), SearchOptions::default());
         assert_eq!(res.total_matches, 1);
         assert_eq!(res.rows[0].name, "Report Final.txt");
     }

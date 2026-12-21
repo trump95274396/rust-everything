@@ -9,10 +9,14 @@ license.workspace = true
 name = "es"
 path = "src/main.rs"
 
+[features]
+default = ["offline-tools"]
+offline-tools = ["dep:ntfs-core"]
+
 [dependencies]
 index-engine = { path = "../index-engine" }
 ipc-protocol = { path = "../ipc-protocol" }
-ntfs-core = { path = "../ntfs-core" }
+ntfs-core = { path = "../ntfs-core", optional = true }
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]

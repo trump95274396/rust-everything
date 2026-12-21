@@ -4,8 +4,9 @@ use crate::security::{
     verify_credentials,
 };
 use index_engine::{
-    BuiltInFilter, MultiVolumeEngine, SearchOptions, SortColumn, SortOrder, format_attributes,
-    format_filetime, local_utc_offset_secs,
+    BuiltInFilter, CompiledQuery, ContentIoPolicy, DupeMode, MatchFlags, MultiVolumeEngine,
+    QuerySpec, SearchOptions, SortColumn, SortOrder, format_attributes, format_filetime,
+    local_utc_offset_secs,
 };
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -433,7 +434,27 @@ fn handle_single_request(
                 .get("filter")
                 .and_then(|f| BuiltInFilter::from_key(f))
                 .unwrap_or(BuiltInFilter::All);
-            let effective_q = compose_filtered_query(filter, raw_q);
+            let spec = QuerySpec {
+                text: raw_q.to_string(),
+                filter,
+                dupe_mode: DupeMode::None,
+                flags: MatchFlags::default(),
+            };
+            let compiled = CompiledQuery::compile(&spec);
+            if compiled.has_content() && !cfg.allow_download {
+                let msg = br#"{"error":"content: search requires --http-download"}"#;
+                write_response_ext(
+                    stream,
+                    "403 Forbidden",
+                    "application/json; charset=utf-8",
+                    msg,
+                    cfg.cors_origin.as_deref(),
+                    keep_alive,
+                    is_head,
+                    &[("Cache-Control", "no-store")],
+                )?;
+                return Ok(keep_alive);
+            }
 
             let sort_col = params
                 .get("sort")
@@ -455,14 +476,19 @@ fn handle_single_request(
                 .min(2000);
             let pinyin_enabled = params.get("pinyin").map(|s| s.as_str()) != Some("0");
 
-            let res = engine.search_rows(
-                &effective_q,
+            let res = engine.search_rows_compiled(
+                compiled,
                 SearchOptions {
                     offset,
                     limit: Some(limit),
                     sort_col,
                     sort_order,
                     pinyin_enabled,
+                    content_io: if cfg.allow_download {
+                        ContentIoPolicy::AllowDirect
+                    } else {
+                        ContentIoPolicy::Deny
+                    },
                 },
             );
 
@@ -686,16 +712,6 @@ fn handle_single_request(
             )?;
             Ok(keep_alive)
         }
-    }
-}
-
-pub fn compose_filtered_query(filter: BuiltInFilter, raw_q: &str) -> String {
-    if filter.query_prefix().is_empty() {
-        raw_q.to_string()
-    } else if raw_q.trim().is_empty() {
-        filter.query_prefix().to_string()
-    } else {
-        format!("{} ({raw_q})", filter.query_prefix())
     }
 }
 
@@ -951,14 +967,6 @@ mod tests {
             "user",
             "pass"
         ));
-    }
-
-    #[test]
-    fn test_filter_parenthesizes_or_queries() {
-        assert_eq!(
-            compose_filtered_query(BuiltInFilter::Document, "foo | bar"),
-            format!("{} (foo | bar)", BuiltInFilter::Document.query_prefix())
-        );
     }
 
     #[test]

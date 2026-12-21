@@ -162,13 +162,65 @@ pub enum SortOrder {
     Desc = 1,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Default matching flags supplied alongside a structured [`QuerySpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MatchFlags {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub match_path: bool,
+    pub is_regex: bool,
+}
+
+/// Structured query descriptor replacing ad-hoc prefix string concatenation across IPC/HTTP/ETP/GUI/CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuerySpec {
+    pub text: String,
+    pub filter: BuiltInFilter,
+    pub dupe_mode: DupeMode,
+    pub flags: MatchFlags,
+}
+
+impl QuerySpec {
+    pub fn from_raw(raw: &str) -> Self {
+        Self {
+            text: raw.to_string(),
+            filter: BuiltInFilter::All,
+            dupe_mode: DupeMode::None,
+            flags: MatchFlags::default(),
+        }
+    }
+}
+
+/// Controls whether and how `content:` predicates may perform disk I/O on Rayon worker threads.
+///
+/// The guard returned by `WithThreadGuard` is intentionally `!Send` so OS thread impersonation
+/// (`ImpersonateLoggedOnUser` / `RevertToSelf`) always drops on the exact same OS thread that entered it.
+#[derive(Clone, Default)]
+pub enum ContentIoPolicy {
+    #[default]
+    AllowDirect,
+    Deny,
+    WithThreadGuard(Arc<dyn Fn() -> std::io::Result<Box<dyn std::any::Any>> + Send + Sync>),
+}
+
+impl std::fmt::Debug for ContentIoPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AllowDirect => f.write_str("AllowDirect"),
+            Self::Deny => f.write_str("Deny"),
+            Self::WithThreadGuard(_) => f.write_str("WithThreadGuard(...)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
     pub offset: usize,
     pub limit: Option<usize>,
     pub sort_col: SortColumn,
     pub sort_order: SortOrder,
     pub pinyin_enabled: bool,
+    pub content_io: ContentIoPolicy,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -222,8 +274,9 @@ pub struct SearchResult {
     pub elapsed_us: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DupeMode {
+    #[default]
     None,
     Name,
     Size,
@@ -618,6 +671,8 @@ enum LeafPred {
     Content {
         matcher: MatcherCore,
     },
+    /// Scoped per-volume duplicate predicate emitted inside `!` or `|` so global `dupe_mode` is never hijacked.
+    Dupe(DupeMode),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -674,6 +729,7 @@ impl Expr {
         pinyin_enabled: bool,
         child_sets: &[HashSet<u32>],
         parent_sets: &[ParentEntrySet],
+        dupe_sets: &ScopedDupeSets,
         path_scratch: &mut String,
         path_ready: &mut bool,
     ) -> bool {
@@ -685,6 +741,7 @@ impl Expr {
                     pinyin_enabled,
                     child_sets,
                     parent_sets,
+                    dupe_sets,
                     path_scratch,
                     path_ready,
                 )
@@ -696,6 +753,7 @@ impl Expr {
                     pinyin_enabled,
                     child_sets,
                     parent_sets,
+                    dupe_sets,
                     path_scratch,
                     path_ready,
                 )
@@ -706,6 +764,7 @@ impl Expr {
                 pinyin_enabled,
                 child_sets,
                 parent_sets,
+                dupe_sets,
                 path_scratch,
                 path_ready,
             ),
@@ -716,6 +775,7 @@ impl Expr {
                 pinyin_enabled,
                 child_sets,
                 parent_sets,
+                dupe_sets,
                 path_scratch,
                 path_ready,
             ),
@@ -732,6 +792,7 @@ impl Expr {
         pinyin_enabled: bool,
         child_sets: &[HashSet<u32>],
         parent_sets: &[ParentEntrySet],
+        dupe_sets: &ScopedDupeSets,
         path_scratch: &mut String,
         path_ready: &mut bool,
     ) -> TriState {
@@ -745,6 +806,7 @@ impl Expr {
                         pinyin_enabled,
                         child_sets,
                         parent_sets,
+                        dupe_sets,
                         path_scratch,
                         path_ready,
                     ) {
@@ -768,6 +830,7 @@ impl Expr {
                         pinyin_enabled,
                         child_sets,
                         parent_sets,
+                        dupe_sets,
                         path_scratch,
                         path_ready,
                     ) {
@@ -788,6 +851,7 @@ impl Expr {
                 pinyin_enabled,
                 child_sets,
                 parent_sets,
+                dupe_sets,
                 path_scratch,
                 path_ready,
             ) {
@@ -809,6 +873,7 @@ impl Expr {
                 pinyin_enabled,
                 child_sets,
                 parent_sets,
+                dupe_sets,
                 path_scratch,
                 path_ready,
             )),
@@ -824,6 +889,7 @@ impl Expr {
         pinyin_enabled: bool,
         child_sets: &[HashSet<u32>],
         parent_sets: &[ParentEntrySet],
+        dupe_sets: &ScopedDupeSets,
         path_scratch: &mut String,
         path_ready: &mut bool,
         cancel: &QueryCancelToken,
@@ -837,6 +903,7 @@ impl Expr {
                         pinyin_enabled,
                         child_sets,
                         parent_sets,
+                        dupe_sets,
                         path_scratch,
                         path_ready,
                         cancel,
@@ -850,6 +917,7 @@ impl Expr {
                         pinyin_enabled,
                         child_sets,
                         parent_sets,
+                        dupe_sets,
                         path_scratch,
                         path_ready,
                         cancel,
@@ -865,6 +933,7 @@ impl Expr {
                     pinyin_enabled,
                     child_sets,
                     parent_sets,
+                    dupe_sets,
                     path_scratch,
                     path_ready,
                     cancel,
@@ -884,6 +953,7 @@ impl Expr {
                 pinyin_enabled,
                 child_sets,
                 parent_sets,
+                dupe_sets,
                 path_scratch,
                 path_ready,
             ),
@@ -900,6 +970,21 @@ impl Expr {
             Self::Not(inner) => inner.contains_content(),
             Self::Leaf(LeafPred::Content { .. }) => true,
             Self::Leaf(_) => false,
+        }
+    }
+
+    fn collect_scoped_dupes(&self, out: &mut [bool; 3]) {
+        match self {
+            Self::And(cs) | Self::Or(cs) => {
+                for c in cs {
+                    c.collect_scoped_dupes(out);
+                }
+            }
+            Self::Not(inner) => inner.collect_scoped_dupes(out),
+            Self::Leaf(LeafPred::Dupe(DupeMode::Name)) => out[0] = true,
+            Self::Leaf(LeafPred::Dupe(DupeMode::Size)) => out[1] = true,
+            Self::Leaf(LeafPred::Dupe(DupeMode::DateModified)) => out[2] = true,
+            Self::Leaf(_) => {}
         }
     }
 }
@@ -927,6 +1012,7 @@ fn eval_leaf(
     pinyin_enabled: bool,
     child_sets: &[HashSet<u32>],
     parent_sets: &[ParentEntrySet],
+    dupe_sets: &ScopedDupeSets,
     path_scratch: &mut String,
     path_ready: &mut bool,
 ) -> bool {
@@ -1107,7 +1193,134 @@ fn eval_leaf(
             regex.is_match(text)
         }
         LeafPred::Content { .. } => false,
+        LeafPred::Dupe(mode) => dupe_sets.matches(*mode, entry_id),
     }
+}
+
+#[derive(Default)]
+struct ScopedDupeSets {
+    by_name: Option<HashSet<u32>>,
+    by_size: Option<HashSet<u32>>,
+    by_dm: Option<HashSet<u32>>,
+}
+
+impl ScopedDupeSets {
+    #[inline]
+    fn matches(&self, mode: DupeMode, entry_id: u32) -> bool {
+        match mode {
+            DupeMode::None => true,
+            DupeMode::Name => self.by_name.as_ref().is_some_and(|s| s.contains(&entry_id)),
+            DupeMode::Size => self.by_size.as_ref().is_some_and(|s| s.contains(&entry_id)),
+            DupeMode::DateModified => self.by_dm.as_ref().is_some_and(|s| s.contains(&entry_id)),
+        }
+    }
+}
+
+fn compute_scoped_dupe_sets(
+    index: &VolumeIndex,
+    needed_modes: [bool; 3],
+    cancel: &QueryCancelToken,
+) -> Option<ScopedDupeSets> {
+    let mut sets = ScopedDupeSets::default();
+    if !needed_modes[0] && !needed_modes[1] && !needed_modes[2] {
+        return Some(sets);
+    }
+    let n = index.len_slots();
+    if needed_modes[0] {
+        let mut counts: HashMap<Cow<'_, str>, u32> = HashMap::new();
+        let mut stack = [0u8; 256];
+        for i in 0..n {
+            if (i & (CANCEL_CHECK_STRIDE - 1)) == 0 && cancel.is_cancelled() {
+                return None;
+            }
+            let eid = i as u32;
+            if index.hot_entry(eid).is_deleted() || index.is_virtual_container_root(eid) {
+                continue;
+            }
+            let name = index.name_of(eid);
+            let key = lowercase_key_cow(name, &mut stack);
+            if let Some(c) = counts.get_mut(key.as_ref()) {
+                *c += 1;
+            } else {
+                let owned: Cow<'_, str> =
+                    if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+                        Cow::Borrowed(name)
+                    } else {
+                        Cow::Owned(key.into_owned())
+                    };
+                counts.insert(owned, 1);
+            }
+        }
+        let mut matched = HashSet::new();
+        for i in 0..n {
+            let eid = i as u32;
+            if index.hot_entry(eid).is_deleted() || index.is_virtual_container_root(eid) {
+                continue;
+            }
+            let key = lowercase_key_cow(index.name_of(eid), &mut stack);
+            if counts.get(key.as_ref()).copied().unwrap_or(0) > 1 {
+                matched.insert(eid);
+            }
+        }
+        sets.by_name = Some(matched);
+    }
+    if needed_modes[1] {
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        for i in 0..n {
+            if (i & (CANCEL_CHECK_STRIDE - 1)) == 0 && cancel.is_cancelled() {
+                return None;
+            }
+            let eid = i as u32;
+            let h = index.hot_entry(eid);
+            if h.is_deleted() || h.is_dir() || index.is_virtual_container_root(eid) {
+                continue;
+            }
+            let sz = index.size_of(eid);
+            if sz > 0 {
+                *counts.entry(sz).or_insert(0) += 1;
+            }
+        }
+        let mut matched = HashSet::new();
+        for i in 0..n {
+            let eid = i as u32;
+            let h = index.hot_entry(eid);
+            if h.is_deleted() || h.is_dir() || index.is_virtual_container_root(eid) {
+                continue;
+            }
+            if counts.get(&index.size_of(eid)).copied().unwrap_or(0) > 1 {
+                matched.insert(eid);
+            }
+        }
+        sets.by_size = Some(matched);
+    }
+    if needed_modes[2] {
+        let mut counts: HashMap<i64, u32> = HashMap::new();
+        for i in 0..n {
+            if (i & (CANCEL_CHECK_STRIDE - 1)) == 0 && cancel.is_cancelled() {
+                return None;
+            }
+            let eid = i as u32;
+            if index.hot_entry(eid).is_deleted() || index.is_virtual_container_root(eid) {
+                continue;
+            }
+            let mt = index.mtime_of(eid);
+            if mt > 0 {
+                *counts.entry(mt).or_insert(0) += 1;
+            }
+        }
+        let mut matched = HashSet::new();
+        for i in 0..n {
+            let eid = i as u32;
+            if index.hot_entry(eid).is_deleted() || index.is_virtual_container_root(eid) {
+                continue;
+            }
+            if counts.get(&index.mtime_of(eid)).copied().unwrap_or(0) > 1 {
+                matched.insert(eid);
+            }
+        }
+        sets.by_dm = Some(matched);
+    }
+    Some(sets)
 }
 
 /// Compiled Everything query AST supporting full boolean algebra, 20+ search functions, Pinyin, `content:`, and dupes.
@@ -1120,31 +1333,116 @@ pub struct CompiledQuery {
     parent_targets: Vec<(String, bool)>,
     /// Whether the AST contains at least one `content:<text>` predicate requiring lazy disk scanning.
     has_content: bool,
+    /// Precomputed bitmask of scoped per-volume `LeafPred::Dupe` modes (`[name, size, dm]`).
+    scoped_dupes: [bool; 3],
     pub highlight_terms: Vec<String>,
 }
 
 impl CompiledQuery {
     pub fn parse(raw: &str) -> Self {
-        let tokens = lex_query(raw);
+        Self::compile(&QuerySpec::from_raw(raw))
+    }
+
+    /// Compiles a structured [`QuerySpec`] without string concatenation hacks.
+    pub fn compile(spec: &QuerySpec) -> Self {
+        let mut dupe_mode = spec.dupe_mode;
+        let (mut root, mut child_matchers, mut parent_targets, highlight_terms) =
+            if spec.flags.is_regex {
+                let expr = if spec.text.is_empty() {
+                    Expr::Leaf(LeafPred::MatchAll)
+                } else {
+                    match RegexBuilder::new(&spec.text)
+                        .case_insensitive(!spec.flags.case_sensitive)
+                        .build()
+                    {
+                        Ok(re) => Expr::Leaf(LeafPred::Regex {
+                            regex: Box::new(re),
+                            match_path: spec.flags.match_path,
+                        }),
+                        Err(_) => Expr::Leaf(LeafPred::MatchNone),
+                    }
+                };
+                (expr, Vec::new(), Vec::new(), Vec::new())
+            } else {
+                let tokens = lex_query(&spec.text);
+                let mut parser = Parser {
+                    tokens: &tokens,
+                    pos: 0,
+                    depth: 0,
+                    default_flags: spec.flags,
+                    allow_global_dupe: true,
+                    dupe_mode,
+                    child_matchers: Vec::new(),
+                    parent_targets: Vec::new(),
+                    highlight_terms: Vec::new(),
+                };
+                let parsed_root = parser.parse_top_level();
+                dupe_mode = parser.dupe_mode;
+                (
+                    parsed_root,
+                    parser.child_matchers,
+                    parser.parent_targets,
+                    parser.highlight_terms,
+                )
+            };
+
+        // Intersect structured `BuiltInFilter` directly into the AST (zero string concatenation).
+        if spec.filter != BuiltInFilter::All {
+            let filter_q = Self::parse_filter_ast(spec.filter);
+            child_matchers.extend(filter_q.child_matchers);
+            parent_targets.extend(filter_q.parent_targets);
+            root = if root.is_match_all() {
+                filter_q.root
+            } else if filter_q.root.is_match_all() {
+                root
+            } else {
+                collapse_and(vec![filter_q.root, root])
+            };
+        }
+
+        let has_content = root.contains_content();
+        let mut scoped_dupes = [false; 3];
+        root.collect_scoped_dupes(&mut scoped_dupes);
+        Self {
+            root,
+            dupe_mode,
+            child_matchers,
+            parent_targets,
+            has_content,
+            scoped_dupes,
+            highlight_terms,
+        }
+    }
+
+    fn parse_filter_ast(filter: BuiltInFilter) -> Self {
+        let prefix = filter.query_prefix();
+        let tokens = lex_query(prefix);
         let mut parser = Parser {
             tokens: &tokens,
             pos: 0,
             depth: 0,
+            default_flags: MatchFlags::default(),
+            allow_global_dupe: false,
             dupe_mode: DupeMode::None,
             child_matchers: Vec::new(),
             parent_targets: Vec::new(),
             highlight_terms: Vec::new(),
         };
         let root = parser.parse_top_level();
-        let has_content = root.contains_content();
         Self {
             root,
-            dupe_mode: parser.dupe_mode,
+            dupe_mode: DupeMode::None,
             child_matchers: parser.child_matchers,
             parent_targets: parser.parent_targets,
-            has_content,
-            highlight_terms: parser.highlight_terms,
+            has_content: false,
+            scoped_dupes: [false; 3],
+            highlight_terms: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn has_content(&self) -> bool {
+        self.has_content
     }
 
     pub(crate) fn into_for_multi_volume(self) -> (Self, DupeMode, Vec<String>) {
@@ -1157,6 +1455,7 @@ impl CompiledQuery {
                 child_matchers: self.child_matchers,
                 parent_targets: self.parent_targets,
                 has_content: self.has_content,
+                scoped_dupes: self.scoped_dupes,
                 highlight_terms: Vec::new(),
             },
             dupe,
@@ -1169,6 +1468,7 @@ impl CompiledQuery {
             && self.child_matchers.is_empty()
             && self.parent_targets.is_empty()
             && !self.has_content
+            && !self.scoped_dupes.iter().any(|&v| v)
             && self.root.is_match_all()
     }
 
@@ -1187,6 +1487,8 @@ impl CompiledQuery {
         let parent_sets =
             compute_parent_entry_sets(index, &self.parent_targets, &QueryCancelToken::never())
                 .unwrap_or_default();
+        let dupe_sets = compute_scoped_dupe_sets(index, self.scoped_dupes, &QueryCancelToken::never())
+            .unwrap_or_default();
         let mut path_ready = false;
         if self.has_content {
             let never = QueryCancelToken::never();
@@ -1196,6 +1498,7 @@ impl CompiledQuery {
                 pinyin_enabled,
                 child_sets,
                 &parent_sets,
+                &dupe_sets,
                 path_scratch,
                 &mut path_ready,
                 &never,
@@ -1207,6 +1510,7 @@ impl CompiledQuery {
                 pinyin_enabled,
                 child_sets,
                 &parent_sets,
+                &dupe_sets,
                 path_scratch,
                 &mut path_ready,
             )
@@ -1368,6 +1672,8 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     depth: usize,
+    default_flags: MatchFlags,
+    allow_global_dupe: bool,
     dupe_mode: DupeMode,
     child_matchers: Vec<MatcherCore>,
     parent_targets: Vec<(String, bool)>,
@@ -1392,6 +1698,11 @@ impl<'a> Parser<'a> {
     fn parse_top_level(&mut self) -> Expr {
         let mut or_branches: Vec<Expr> = Vec::new();
         let mut cur_and: Vec<Expr> = Vec::new();
+        let has_or = self.tokens.iter().any(|t| matches!(t, Token::Or));
+        let prev_allow = self.allow_global_dupe;
+        if has_or {
+            self.allow_global_dupe = false;
+        }
 
         while let Some(tok) = self.peek() {
             match tok {
@@ -1420,6 +1731,7 @@ impl<'a> Parser<'a> {
         if !cur_and.is_empty() {
             or_branches.push(collapse_and(cur_and));
         }
+        self.allow_global_dupe = prev_allow;
 
         match or_branches.len() {
             0 => Expr::Leaf(LeafPred::MatchAll),
@@ -1429,6 +1741,29 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_or(&mut self) -> Option<Expr> {
+        let prev_allow = self.allow_global_dupe;
+        // Peek ahead inside this parenthesized group up to matching ')' to see if there is an `|`.
+        let mut depth = 0usize;
+        let mut group_has_or = false;
+        for t in &self.tokens[self.pos..] {
+            match t {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Token::Or if depth == 0 => {
+                    group_has_or = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if group_has_or {
+            self.allow_global_dupe = false;
+        }
         let first = self.parse_and()?;
         let mut items = vec![first];
         while matches!(self.peek(), Some(Token::Or)) {
@@ -1437,6 +1772,7 @@ impl<'a> Parser<'a> {
                 items.push(rhs);
             }
         }
+        self.allow_global_dupe = prev_allow;
         if items.len() == 1 {
             items.pop()
         } else {
@@ -1472,7 +1808,12 @@ impl<'a> Parser<'a> {
             self.next();
             negated = !negated;
         }
+        let prev_allow = self.allow_global_dupe;
+        if negated {
+            self.allow_global_dupe = false;
+        }
         let inner = self.parse_primary()?;
+        self.allow_global_dupe = prev_allow;
         if negated {
             Some(Expr::Not(Box::new(inner)))
         } else {
@@ -1540,9 +1881,9 @@ impl<'a> Parser<'a> {
 
     fn parse_word(&mut self, raw: &str) -> Expr {
         let mut rest = raw;
-        let mut case_sensitive = false;
-        let mut match_full_path = false;
-        let mut whole_word = false;
+        let mut case_sensitive = self.default_flags.case_sensitive;
+        let mut match_full_path = self.default_flags.match_path;
+        let mut whole_word = self.default_flags.whole_word;
         let mut exact_name = false;
         let mut is_regex = false;
         let mut force_pinyin = false;
@@ -1576,18 +1917,28 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Duplicate modes.
+        // Duplicate modes: promote to global cross-volume dupe mode ONLY on positive top-level AND spine;
+        // inside `!` or `|`, emit a scoped `LeafPred::Dupe` so boolean semantics are preserved!
         if rest.eq_ignore_ascii_case("dupe:") {
-            self.dupe_mode = DupeMode::Name;
-            return Expr::Leaf(LeafPred::MatchAll);
+            if self.allow_global_dupe {
+                self.dupe_mode = DupeMode::Name;
+                return Expr::Leaf(LeafPred::MatchAll);
+            }
+            return Expr::Leaf(LeafPred::Dupe(DupeMode::Name));
         }
         if rest.eq_ignore_ascii_case("sizedupe:") {
-            self.dupe_mode = DupeMode::Size;
-            return Expr::Leaf(LeafPred::Kind(KindFilter::FilesOnly));
+            if self.allow_global_dupe {
+                self.dupe_mode = DupeMode::Size;
+                return Expr::Leaf(LeafPred::Kind(KindFilter::FilesOnly));
+            }
+            return Expr::Leaf(LeafPred::Dupe(DupeMode::Size));
         }
         if rest.eq_ignore_ascii_case("dmdupe:") {
-            self.dupe_mode = DupeMode::DateModified;
-            return Expr::Leaf(LeafPred::MatchAll);
+            if self.allow_global_dupe {
+                self.dupe_mode = DupeMode::DateModified;
+                return Expr::Leaf(LeafPred::MatchAll);
+            }
+            return Expr::Leaf(LeafPred::Dupe(DupeMode::DateModified));
         }
 
         // Kind / empty / root shortcuts.
@@ -2513,6 +2864,14 @@ pub(crate) fn search_volume_with_options_and_exclusions(
             elapsed_us: started.elapsed().as_micros() as u64,
         };
     };
+    let Some(dupe_sets) = compute_scoped_dupe_sets(index, query.scoped_dupes, cancel) else {
+        return SearchResult {
+            hits: Vec::new(),
+            total_matches: 0,
+            cancelled: true,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        };
+    };
 
     let eval_stage1 = |eid: u32, path_scratch: &mut String| -> Option<(u32, bool)> {
         if index.hot_entry(eid).is_deleted() || index.is_virtual_container_root(eid) {
@@ -2531,6 +2890,7 @@ pub(crate) fn search_volume_with_options_and_exclusions(
                 options.pinyin_enabled,
                 &child_sets,
                 &parent_sets,
+                &dupe_sets,
                 path_scratch,
                 &mut path_ready,
             ) {
@@ -2546,6 +2906,7 @@ pub(crate) fn search_volume_with_options_and_exclusions(
                 options.pinyin_enabled,
                 &child_sets,
                 &parent_sets,
+                &dupe_sets,
                 path_scratch,
                 &mut path_ready,
             ) {
@@ -2686,35 +3047,97 @@ pub(crate) fn search_volume_with_options_and_exclusions(
         main_candidates
     };
 
-    // Stage 2: lazily evaluate AST nodes with `content:` in parallel ONLY for `TriState::Unknown` survivors.
+    // Stage 2: lazily evaluate AST nodes with `content:` in parallel ONLY for `TriState::Unknown` survivors,
+    // strictly honoring `options.content_io` (impersonation guard acquired/dropped per OS worker thread chunk).
     let mut hits: Vec<u32> = if query.has_content {
-        let resolved: Vec<u32> = merged_candidates
-            .into_par_iter()
-            .filter_map(|(eid, needs_io)| {
-                if cancel.is_cancelled() {
-                    return None;
+        let resolved: Vec<u32> = match &options.content_io {
+            ContentIoPolicy::Deny => merged_candidates
+                .into_iter()
+                .filter_map(|(eid, needs_io)| (!needs_io).then_some(eid))
+                .collect(),
+            ContentIoPolicy::AllowDirect => merged_candidates
+                .into_par_iter()
+                .filter_map(|(eid, needs_io)| {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    if !needs_io {
+                        return Some(eid);
+                    }
+                    let mut scratch = String::new();
+                    let mut path_ready = false;
+                    query
+                        .root
+                        .eval_with_io(
+                            index,
+                            eid,
+                            options.pinyin_enabled,
+                            &child_sets,
+                            &parent_sets,
+                            &dupe_sets,
+                            &mut scratch,
+                            &mut path_ready,
+                            cancel,
+                        )
+                        .then_some(eid)
+                })
+                .collect(),
+            ContentIoPolicy::WithThreadGuard(acquire_guard) => {
+                let mut chunks: Vec<Vec<u32>> = merged_candidates
+                    .par_chunks(32)
+                    .map(|chunk| {
+                        let mut local = Vec::new();
+                        let mut _guard: Option<Box<dyn std::any::Any>> = None;
+                        let mut guard_failed = false;
+                        let mut scratch = String::new();
+                        for &(eid, needs_io) in chunk {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            if !needs_io {
+                                local.push(eid);
+                                continue;
+                            }
+                            if guard_failed {
+                                continue;
+                            }
+                            if _guard.is_none() {
+                                match acquire_guard() {
+                                    Ok(g) => _guard = Some(g),
+                                    Err(_) => {
+                                        // Fail closed: never read disk as elevated service account!
+                                        guard_failed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            let mut path_ready = false;
+                            if query.root.eval_with_io(
+                                index,
+                                eid,
+                                options.pinyin_enabled,
+                                &child_sets,
+                                &parent_sets,
+                                &dupe_sets,
+                                &mut scratch,
+                                &mut path_ready,
+                                cancel,
+                            ) {
+                                local.push(eid);
+                            }
+                        }
+                        // `_guard` drops right here on the exact OS worker thread that acquired it.
+                        local
+                    })
+                    .collect();
+                let total: usize = chunks.iter().map(|c| c.len()).sum();
+                let mut flat = Vec::with_capacity(total);
+                for mut c in chunks.drain(..) {
+                    flat.append(&mut c);
                 }
-                if !needs_io {
-                    return Some(eid);
-                }
-                let mut scratch = String::new();
-                let mut path_ready = false;
-                if query.root.eval_with_io(
-                    index,
-                    eid,
-                    options.pinyin_enabled,
-                    &child_sets,
-                    &parent_sets,
-                    &mut scratch,
-                    &mut path_ready,
-                    cancel,
-                ) {
-                    Some(eid)
-                } else {
-                    None
-                }
-            })
-            .collect();
+                flat
+            }
+        };
         if cancel.is_cancelled() {
             return SearchResult {
                 hits: Vec::new(),
@@ -3424,6 +3847,191 @@ mod tests {
         assert!(names.contains(&"b.bin"));
         assert!(names.contains(&"c.bin"));
 
+        // ContentIoPolicy::Deny blocks disk reads cleanly.
+        let r_deny = search_volume_with_options(
+            &idx,
+            &CompiledQuery::parse("ext:bin content:cross_boundary_token"),
+            SearchOptions {
+                content_io: ContentIoPolicy::Deny,
+                ..Default::default()
+            },
+            &token,
+        );
+        assert_eq!(r_deny.total_matches, 0);
+
+        // ContentIoPolicy::WithThreadGuard acquires and drops per chunk, failing closed on Err.
+        let entered = Arc::new(AtomicU64::new(0));
+        let entered_clone = Arc::clone(&entered);
+        struct CountDrop(Arc<AtomicU64>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_clone = Arc::clone(&dropped);
+        let r_guarded = search_volume_with_options(
+            &idx,
+            &CompiledQuery::parse("ext:bin content:cross_boundary_token"),
+            SearchOptions {
+                content_io: ContentIoPolicy::WithThreadGuard(Arc::new(move || {
+                    entered_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(CountDrop(Arc::clone(&dropped_clone))) as Box<dyn std::any::Any>)
+                })),
+                ..Default::default()
+            },
+            &token,
+        );
+        assert_eq!(r_guarded.total_matches, 1);
+        assert_eq!(entered.load(Ordering::SeqCst), dropped.load(Ordering::SeqCst));
+        assert!(entered.load(Ordering::SeqCst) >= 1);
+
+        let r_fail_closed = search_volume_with_options(
+            &idx,
+            &CompiledQuery::parse("ext:bin content:cross_boundary_token"),
+            SearchOptions {
+                content_io: ContentIoPolicy::WithThreadGuard(Arc::new(|| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "impersonation denied",
+                    ))
+                })),
+                ..Default::default()
+            },
+            &token,
+        );
+        assert_eq!(r_fail_closed.total_matches, 0);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_query_spec_flags_and_scoped_dupe_boolean_logic() {
+        let index = VolumeIndex::from_mft_entries(
+            VolumeIdentity {
+                mount_point: "C:".into(),
+                device_path: r"\\.\C:".into(),
+                volume_guid: "g-dupe-spec".into(),
+                label: "Test".into(),
+                serial_number: 1,
+            },
+            None,
+            vec![
+                MftEntry {
+                    file_ref: FileRef::new(5, 5),
+                    parent_ref: FileRef::new(5, 5),
+                    name: ".".into(),
+                    is_dir: true,
+                    file_attributes: FILE_ATTR_DIRECTORY,
+                    size: 0,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(10, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "SubDir".into(),
+                    is_dir: true,
+                    file_attributes: FILE_ATTR_DIRECTORY,
+                    size: 0,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(20, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "dup.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 100,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(21, 1),
+                    parent_ref: FileRef::new(10, 1),
+                    name: "dup.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 200,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(22, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "unique File.rs".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 300,
+                    mtime: 100,
+                    ctime: 100,
+                },
+                MftEntry {
+                    file_ref: FileRef::new(23, 1),
+                    parent_ref: FileRef::new(5, 5),
+                    name: "UPPER.txt".into(),
+                    is_dir: false,
+                    file_attributes: FILE_ATTR_ARCHIVE,
+                    size: 200,
+                    mtime: 100,
+                    ctime: 100,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let tok = QueryCancelToken::never();
+
+        // `!dupe:` must NOT promote global dupe_mode; it should return non-duplicate names!
+        let r_not_dupe = search_volume(&index, &CompiledQuery::parse("file: !dupe:"), None, &tok);
+        let nd_names: Vec<&str> = r_not_dupe.hits.iter().map(|&i| index.name_of(i)).collect();
+        assert_eq!(nd_names.len(), 2);
+        assert!(nd_names.contains(&"unique File.rs"));
+        assert!(nd_names.contains(&"UPPER.txt"));
+
+        // `ext:rs | sizedupe:` must keep `unique File.rs` (size 300, unique) AND the two 200B files!
+        let r_or_dupe =
+            search_volume(&index, &CompiledQuery::parse("ext:rs | sizedupe:"), None, &tok);
+        let od_names: Vec<&str> = r_or_dupe.hits.iter().map(|&i| index.name_of(i)).collect();
+        assert_eq!(od_names.len(), 3);
+        assert!(od_names.contains(&"unique File.rs"));
+        assert!(od_names.contains(&"dup.txt"));
+        assert!(od_names.contains(&"UPPER.txt"));
+
+        // Structured QuerySpec with MatchFlags::case_sensitive and multi-word regex.
+        let r_case = search_volume(
+            &index,
+            &CompiledQuery::compile(&QuerySpec {
+                text: "UPPER".into(),
+                filter: BuiltInFilter::All,
+                dupe_mode: DupeMode::None,
+                flags: MatchFlags {
+                    case_sensitive: true,
+                    ..Default::default()
+                },
+            }),
+            None,
+            &tok,
+        );
+        assert_eq!(r_case.total_matches, 1);
+
+        let r_regex = search_volume(
+            &index,
+            &CompiledQuery::compile(&QuerySpec {
+                text: r"^unique\s+File\.rs$".into(),
+                filter: BuiltInFilter::Document,
+                dupe_mode: DupeMode::None,
+                flags: MatchFlags {
+                    case_sensitive: true,
+                    is_regex: true,
+                    ..Default::default()
+                },
+            }),
+            None,
+            &tok,
+        );
+        assert_eq!(r_regex.total_matches, 1);
+        assert_eq!(index.name_of(r_regex.hits[0]), "unique File.rs");
     }
 }
